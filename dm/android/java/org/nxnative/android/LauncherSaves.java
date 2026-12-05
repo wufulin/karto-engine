@@ -8,10 +8,13 @@
 //   one swapped in. Never while the game runs: its host would commit its own save over the new one, so the player is asked to close it first.
 package org.nxnative.android;
 
+import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.ContentResolver;
+import android.content.Context;
 import android.content.DialogInterface;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.database.Cursor;
 import android.net.Uri;
 import android.provider.DocumentsContract;
@@ -24,6 +27,7 @@ import android.view.View;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -368,4 +372,165 @@ final class LauncherSaves {
     }
     void done(final String title, final String msg) { then(new Runnable() { public void run() { info(title, msg); } }); }
     void info(String title, String msg) { new AlertDialog.Builder(l, DIALOG).setTitle(title).setMessage(msg).setPositiveButton("OK", null).show(); }
+}
+
+// Standalone Karto Game App save export/import helper (D-004 / P0.3).
+// Exports internal saves/<tid> to permission-free Android/media/<pkg>/export/
+// and applies confirmed imports from Android/media/<pkg>/import/ on a fresh GameStart before libdmhost loads.
+final class GameAppSaves {
+    static final String TAG = "KartoSaves";
+    static final String PREF_PENDING_IMPORT = "pending_save_import";
+    static final int DIALOG = android.R.style.Theme_DeviceDefault_Dialog_Alert;
+
+    static File mediaRoot(Context c) {
+        File[] dirs = c.getExternalMediaDirs();
+        File root = (dirs != null && dirs.length > 0 && dirs[0] != null) ? dirs[0] : c.getExternalFilesDir(null);
+        if (root == null) root = c.getFilesDir();
+        new File(root, "export").mkdirs();
+        new File(root, "import").mkdirs();
+        return root;
+    }
+
+    static File exportDir(Context c) { File d = new File(mediaRoot(c), "export"); d.mkdirs(); return d; }
+    static File importDir(Context c) { File d = new File(mediaRoot(c), "import"); d.mkdirs(); return d; }
+
+    static boolean hasSave(Context c, String tid) {
+        File saves = new File(c.getFilesDir(), "saves");
+        return Saves.hasFiles(new File(saves, tid)) || Saves.hasFiles(new File(saves, tid + "_device"));
+    }
+
+    static String stamp() {
+        return new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.ROOT).format(new Date());
+    }
+
+    static String exportToFile(Context c, String tid, String name, File outZip) throws IOException {
+        String readme = "Karto save export: " + name + " (" + tid + "), " + stamp() + ".\n"
+            + "saves/" + tid + "/ holds the account save; saves/" + tid + "_device/ holds device save if present.\n";
+        outZip.getParentFile().mkdirs();
+        int n;
+        try (OutputStream o = new FileOutputStream(outZip)) {
+            n = Saves.export(c.getFilesDir(), tid, o, readme, LauncherSaves.XA);
+        }
+        Log.i(TAG, "exported " + n + " save file(s) of " + tid + " to " + outZip);
+        return String.format(Locale.ROOT, "Exported %d file(s) to %s", n, outZip.getPath());
+    }
+
+    static String exportNow(Context c, String tid, String name) throws IOException {
+        if (!hasSave(c, tid)) return "No save data found yet for " + name + " (" + tid + "). Save in-game first.";
+        File dir = exportDir(c);
+        File stamped = new File(dir, tid + "-" + stamp() + ".zip");
+        String msg = exportToFile(c, tid, name, stamped);
+        File latest = new File(dir, "latest.zip");
+        try (FileInputStream in = new FileInputStream(stamped); FileOutputStream out = new FileOutputStream(latest)) {
+            byte[] buf = new byte[1 << 16];
+            for (int k; (k = in.read(buf)) > 0; ) out.write(buf, 0, k);
+        }
+        return msg + "\n(also updated export/latest.zip)";
+    }
+
+    static File findImportSource(Context c) {
+        File dir = importDir(c);
+        File[] kids = Saves.list(dir);
+        if (kids.length == 0) return null;
+        for (File k : kids) if (k.isFile() && k.getName().toLowerCase(Locale.ROOT).endsWith(".zip")) return k;
+        return dir;
+    }
+
+    static String applyPendingImportIfSet(Activity a, String tid, String name) {
+        SharedPreferences sp = a.getSharedPreferences("game", Context.MODE_PRIVATE);
+        if (!sp.getBoolean(PREF_PENDING_IMPORT, false)) return null;
+        sp.edit().putBoolean(PREF_PENDING_IMPORT, false).commit();
+        File src = findImportSource(a);
+        if (src == null) return "Import skipped: Android/media/" + a.getPackageName() + "/import/ is empty.";
+        File stage = new File(a.getFilesDir(), "import-staging");
+        Saves.deleteTree(stage);
+        try {
+            File scanRoot;
+            if (src.isFile()) {
+                stage.mkdirs();
+                Saves.unzip(src, stage, 512L << 20);
+                scanRoot = stage;
+            } else {
+                scanRoot = src;
+            }
+            File savesDir = new File(a.getFilesDir(), "saves");
+            List<Saves.Found> found = Saves.find(scanRoot, tid, Saves.names(new File(savesDir, tid)), Saves.names(new File(savesDir, tid + "_device")));
+            if (found.isEmpty()) return "Import failed: no save files found in " + src.getPath();
+            Saves.Found pick = found.get(0);
+            if (hasSave(a, tid)) {
+                exportToFile(a, tid, name, new File(exportDir(a), "pre-import-" + tid + "-" + stamp() + ".zip"));
+            }
+            Saves.install(a.getFilesDir(), tid, pick, LauncherSaves.XA);
+            String ok = String.format(Locale.ROOT, "Imported %d save file(s) (%s) for %s", pick.files, pick.format, tid);
+            Log.i(TAG, ok);
+            return ok;
+        } catch (Exception e) {
+            Log.e(TAG, "pending import failed", e);
+            return "Import failed: " + e.getMessage();
+        } finally {
+            Saves.deleteTree(stage);
+        }
+    }
+
+    static void openDialog(final Activity a, final String tid, final String name) {
+        if (tid == null || tid.isEmpty()) {
+            new AlertDialog.Builder(a, DIALOG).setTitle("Save Data").setMessage("Title ID unavailable.").setPositiveButton("OK", null).show();
+            return;
+        }
+        final String pkg = a.getPackageName();
+        final String mediaRel = "Android/media/" + pkg + "/";
+        final boolean exists = hasSave(a, tid);
+        final File imp = findImportSource(a);
+        String msg = "Title: " + name + " (" + tid + ")\n"
+            + "Internal save: " + (exists ? "Present" : "None yet") + "\n\n"
+            + "Export folder: " + mediaRel + "export/\n"
+            + "Import folder: " + mediaRel + "import/" + (imp != null ? " (ready: " + imp.getName() + ")" : " (empty)") + "\n\n"
+            + "Note: Uninstalling this app deletes internal saves. Export first to back up.";
+        new AlertDialog.Builder(a, DIALOG)
+            .setTitle("Save Data")
+            .setMessage(msg)
+            .setPositiveButton("Export", new DialogInterface.OnClickListener() {
+                public void onClick(DialogInterface d, int w) {
+                    new Thread(new Runnable() {
+                        public void run() {
+                            String res;
+                            try { res = exportNow(a, tid, name); }
+                            catch (Exception e) { res = "Export failed: " + e.getMessage(); Log.e(TAG, res, e); }
+                            final String out = res;
+                            a.runOnUiThread(new Runnable() {
+                                public void run() {
+                                    new AlertDialog.Builder(a, DIALOG).setTitle("Export").setMessage(out).setPositiveButton("OK", null).show();
+                                }
+                            });
+                        }
+                    }, "save-export").start();
+                }
+            })
+            .setNeutralButton("Import", new DialogInterface.OnClickListener() {
+                public void onClick(DialogInterface d, int w) {
+                    final File src = findImportSource(a);
+                    if (src == null) {
+                        new AlertDialog.Builder(a, DIALOG)
+                            .setTitle("No save to import")
+                            .setMessage("Place a save ZIP or folder into " + mediaRel + "import/ on this device, then tap Import.")
+                            .setPositiveButton("OK", null).show();
+                        return;
+                    }
+                    new AlertDialog.Builder(a, DIALOG)
+                        .setTitle("Confirm Import")
+                        .setMessage("Import save from " + src.getPath() + "?\nCurrent save will be backed up to " + mediaRel + "export/ first.\nThe game will close cleanly and apply the new save on next launch.")
+                        .setPositiveButton("Import & Close", new DialogInterface.OnClickListener() {
+                            public void onClick(DialogInterface d2, int w2) {
+                                a.getSharedPreferences("game", Context.MODE_PRIVATE).edit().putBoolean(PREF_PENDING_IMPORT, true).commit();
+                                Log.i(TAG, "pending_save_import set for " + tid + "; closing host cleanly");
+                                a.finishAffinity();
+                                System.exit(0);
+                            }
+                        })
+                        .setNegativeButton("Cancel", null).show();
+                }
+            })
+            .setNegativeButton("Close", null)
+            .show();
+    }
 }

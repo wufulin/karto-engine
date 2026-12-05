@@ -75,6 +75,9 @@ public class GameStart extends Activity {
             String stamp = Long.toString(getPackageManager().getPackageInfo(getPackageName(), 0).lastUpdateTime);
             File mark = new File(dir, ".unpacked");
             if (!stamp.equals(readFile(mark)) || !new File(dir, "code/main.fixups.tsv").isFile()) unpack(mark, stamp);
+            GameAppSaves.mediaRoot(this);
+            String impMsg = GameAppSaves.applyPendingImportIfSet(this, id, name);
+            if (impMsg != null) say(impMsg);
             ui(new Runnable() { public void run() { romfs(); } });
         } catch (Exception e) { fail("Couldn't unpack " + name + ": " + e); }
     }
@@ -276,6 +279,8 @@ public class GameStart extends Activity {
 
     void start(int fd, long off, long len) throws Exception {
         Os.setenv("DM_ROMFS", "fd:" + fd + ":" + off + ":" + len, true);
+        Os.setenv("DM_GAME_ID", id, true);
+        Os.setenv("DM_GAME_NAME", name, true);
         String d = readFile(new File(dir, "defaults.txt"));
         if (d != null) for (String line : d.split("\n")) {
             int eq = line.indexOf('='); if (line.startsWith("#") || eq <= 0) continue;

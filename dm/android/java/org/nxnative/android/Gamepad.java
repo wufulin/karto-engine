@@ -375,9 +375,9 @@ public final class Gamepad extends View {
     // ---- The pause menu: ≡ (or a controller's Mode / Menu key, front_android.c) opens it and the game is held under it (nativePause) until it closes ----
     // Rows that every device and game has: nothing here is saved but the touch layout, which the layout button saves too. Touch: a row is chosen where the finger lifts
     // on the row it went down on, ≡ again resumes. A controller: up / down, A chooses, left / right change a row's value, B resumes (menuKey, from the native input queue)
-    static final int M_RESUME = 0, M_LAYOUT = 1, M_FPS = 2, M_SAVE = 3, M_LEAVE = 4;   // M_SAVE is the launcher's screen: a game app, which has none, has no such row
-    int menuN() { return hasLauncher() ? 5 : 4; }
-    int menuId(int row) { return row < M_SAVE || hasLauncher() ? row : row + 1; }
+    static final int M_RESUME = 0, M_LAYOUT = 1, M_FPS = 2, M_SAVE = 3, M_LEAVE = 4;   // M_SAVE opens LauncherSaves when a launcher exists, or GameAppSaves in a standalone Karto game app
+    int menuN() { return 5; }
+    int menuId(int row) { return row; }
     static final int MK_TOGGLE = 0, MK_UP = 1, MK_DOWN = 2, MK_LEFT = 3, MK_RIGHT = 4, MK_OK = 5, MK_BACK = 6;   // front_android.c's
     static final float K_MENU_W = 300, K_MENU_HEAD = 48, K_MENU_ROW = 46, K_MENU_PAD = 10;
     boolean menuOpen; int menuSel, menuDown = -1; Paint menuPaint;
@@ -409,7 +409,13 @@ public final class Gamepad extends View {
         if (i == M_RESUME) menuSet(false);
         else if (i == M_LAYOUT) nextLayout();
         else if (i == M_FPS) fpsSet(!fpsOn);
-        else if (i == M_SAVE) { menuSet(false); toLauncher(true); }   // the game's screen there has the Save rows (LauncherSaves.java), which ask before closing the game: a save is never swapped under a running host
+        else if (i == M_SAVE) {
+            if (hasLauncher()) { menuSet(false); toLauncher(true); }
+            else if (getContext() instanceof Activity) {
+                String tid = nativeEnv("DM_GAME_ID"), gname = nativeEnv("DM_GAME_NAME");
+                GameAppSaves.openDialog((Activity) getContext(), tid, gname != null ? gname : tid);
+            }
+        }
         else if (i == M_LEAVE) { menuSet(false); toLauncher(); }   // as ≡ did: the game goes on behind the launcher, and Play there comes back to it
         invalidate();
     }
