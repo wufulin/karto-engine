@@ -370,7 +370,7 @@ static int cloud_file(const char *title, char *out, size_t n) {
             else SLOG("off: iCloud Drive is not on for this Mac (no %s)", drive);
             return 0;
         }
-        snprintf(dir, sizeof dir, "%s/nxnative Saves", drive);
+        snprintf(dir, sizeof dir, "%s/Karto Saves", drive);
 #else
         SLOG("off: DM_SAVE_SYNC=icloud is the Mac's iCloud Drive folder; on this device, choose the folder in the launcher (Cloud saves)");
         return 0;

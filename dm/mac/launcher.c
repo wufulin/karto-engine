@@ -167,8 +167,8 @@ int main(int argc, char **argv) {
     snprintf(contents, sizeof contents, "%s", exe); *strrchr(contents, '/') = 0; *strrchr(contents, '/') = 0;   // .../Contents/MacOS/<launcher> → .../Contents
     snprintf(res, sizeof res, "%s/Resources", contents); snprintf(host, sizeof host, "%s/MacOS/dmhost", contents);
     snprintf(dm, sizeof dm, "%s/dm", res); snprintf(romfs, sizeof romfs, "%s/romfs", res);
-    char name[256] = "nxnative", id[64] = "", marker[512] = "", lang[32] = "";
-    if (!info_string("CFBundleName", name, sizeof name)) snprintf(name, sizeof name, "nxnative");
+    char name[256] = "Karto", id[64] = "", marker[512] = "", lang[32] = "";
+    if (!info_string("CFBundleName", name, sizeof name)) snprintf(name, sizeof name, "Karto");
     info_string("DMRomfsMarker", marker, sizeof marker); info_string("DMLanguage", lang, sizeof lang);
     if (!info_string("DMTitleID", id, sizeof id) || strchr(id, '/')) { alert(name, "This app has no title ID in its Info.plist (DMTitleID): pack it again with build_ipa_from_nsp.py --platform mac-app."); return 1; }
     struct stat st; snprintf(p, sizeof p, "%s/romfs.img", res);
@@ -182,10 +182,12 @@ int main(int argc, char **argv) {
         return 1;
     }
     const char *home = getenv("HOME"); if (!home || !*home) return 1;
+    const char *data_dir = getenv("KARTO_DATA_DIR");
     char sup[PATH_MAX], save[PATH_MAX], temp[PATH_MAX], logs[PATH_MAX], log[PATH_MAX], prev[PATH_MAX];
-    snprintf(sup, sizeof sup, "%s/Library/Application Support/nxnative/%s", home, id);
+    if (data_dir && *data_dir) snprintf(sup, sizeof sup, "%s/saves/%s", data_dir, id);
+    else snprintf(sup, sizeof sup, "%s/Library/Application Support/Karto/saves/%s", home, id);
     snprintf(save, sizeof save, "%s/save", sup); snprintf(temp, sizeof temp, "%s/temp", sup);
-    snprintf(logs, sizeof logs, "%s/Library/Logs/nxnative", home);
+    snprintf(logs, sizeof logs, "%s/Library/Logs/Karto", home);
     snprintf(log, sizeof log, "%s/%s.log", logs, id); snprintf(prev, sizeof prev, "%s/%s.prev.log", logs, id);
     mkdirs(save); mkdirs(temp); mkdirs(logs);
     rename(log, prev);
