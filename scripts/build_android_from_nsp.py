@@ -1839,6 +1839,10 @@ def scan(src, keys, env, nsz=True, want=None):
         say(f'a NUP: {nup.name}, {app:016X}, {len(fam["updates"])} update(s), {len(fam["dlc"])} DLC')
         if fam['base'] is None: say(bi.pack_nup.NO_BASE)
         return folder, app, fam, 'nup'
+    if bi.seed_folder(folder):
+        app, fam = bi.scan_seed(folder, want)
+        say(f'a build seed: {app:016X}, {len(fam["updates"])} update(s), {len(fam["dlc"])} DLC')
+        return folder, app, fam, 'seed'
     if bi.dump_folder(folder):
         app, fam = bi.scan_dump(folder, want)
         say(f'a dump folder: {app:016X}, {len(fam["updates"])} update(s), {len(fam["dlc"])} DLC')
@@ -1922,6 +1926,8 @@ def main(argv):
     ap.add_argument('--romfs-beside', action='store_true', help="with --game-apk: the RomFS beside the APK as <name>.romfs whatever the game's size, "
                                                                  'so the APK stays small; the player puts it anywhere on the device and picks it once')
     ap.add_argument('--out', help='with --game-apk: the folder for the app (default: the NSP folder)')
+    ap.add_argument('--save-seed', nargs='?', const='', default=None, metavar='DIR',
+                    help='persist extracted ExeFS/RomFS.img/DLC into a reusable Karto build-seed folder (defaults to KARTO_BUILD_SEEDS_DIR or Karto data dir)')
     ap.add_argument('--setup', action='store_true', help='install what --check finds missing (Windows and x86_64 Linux: the JDK, the .NET SDK and the Android SDK, into your user folders)')
     ap.add_argument('--accept-android-licenses', action='store_true', help="with --setup: you accept the Android SDK License (https://developer.android.com/studio/terms)")
     a = ap.parse_args(argv)
@@ -2067,9 +2073,10 @@ def main(argv):
         bi.PROG.plan(4 + (not kind) + 2 * bool(sv) + len(set(sv) - {pkg_ver}) + bool(fam['dlc']) + (not a.no_push) + (not a.keep_hosts and not a.game_apk))   # an extraction per other shader version, the DLC's, the other games' hosts
         nx = None
         if not kind: bi.PROG.stage('build nx_extract'); nx = build_nx_extract(work, logs, env); bi.PROG.end()   # a NUP or a dump folder is read without it
-        def extract(v):   # one version into extract/<v>, as build_ipa_from_nsp.py's main does: a NUP's packages, a dump's folders, or the NSPs through nx_extract
+        def extract(v):   # one version into extract/<v>, as build_ipa_from_nsp.py's main does: a NUP's packages, a build seed, a dump's folders, or the NSPs through nx_extract
             b, u = picks[v]
             if kind == 'nup': return bi.extract_nup(ex, v, u or b, b, app, fam['nup'])
+            if kind == 'seed': return bi.extract_seed(ex, v, u or b)
             if kind == 'folder': return bi.extract_dump(ex, v, u or b, app)
             return bi.extract(nx, keys, ex, v, b, u, None, logs, g, app)
         game = extract(pkg_ver)
@@ -2097,6 +2104,16 @@ def main(argv):
         # the DLC in the folder, as for iOS: <id>_build/aoc/<index>.img, which push_game copies to the game's aoc/ and the host mounts and reports as owned (DM_AOC_DIR).
         # It was not extracted for Android: The Binding of Isaac's Repentance (DLC 010021C000B6B001) started as Afterbirth+
         aoc = bi.extract_aoc(nx, keys, REPO, work, app, fam, logs)
+        if kind != 'seed' and (a.save_seed is not None or os.environ.get('KARTO_BUILD_SEEDS_DIR', '').strip()):
+            sys.path.insert(0, str(REPO / 'dm/tools'))
+            import build_seed   # pyright: ignore[reportMissingImports]
+            seed_root = Path(a.save_seed).expanduser() if a.save_seed else None
+            seed_out = build_seed.save_seed(
+                g.id, pkg_ver, game, aoc_dir=aoc, seed_root=seed_root,
+                app_name=nacp.name(game / 'control.nacp') or g.get('name', ''),
+                app_version=nacp.version(game / 'control.nacp') or '',
+            )
+            say(f'build seed saved: {seed_out}')
         if prov and serial: pull_captures(serial, g.id, capture_dir, logs)
         dlc_roms = sorted(p for p in aoc.iterdir() if p.is_dir() or p.suffix == '.img') if aoc else []
         sdirs = {v: (game if v == pkg_ver else extract(v)) for v in sv}

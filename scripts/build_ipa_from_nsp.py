@@ -743,6 +743,7 @@ def code_modules(fam, k, dst):   # the ExeFS of a NUP package or a dump's versio
 
 
 def package_size(fam, k):   # (name, bytes) of a package for the survey report: an NSP file, a NUP package (its files' size), or a dump's folder (its code and RomFS: the folder of a flat dump also holds the build)
+    if fam.get('seed'): return k.name, (k / 'RomFS.img').stat().st_size if (k / 'RomFS.img').is_file() else 0
     if fam.get('nup'): return k.name, fam['nup'].tree_bytes(k.root)
     if fam.get('dump'): return k.name, sum(tree_size(d)[1] for d in (k / 'exefs', k / 'romfs')) or tree_size(k)[1]
     return k.name, k.stat().st_size
@@ -1260,6 +1261,36 @@ def extract_html(nx, keys, dst, base, upd, logs, app):
     swap_in(tmp, out)
 
 
+def seed_folder(folder):   # a Karto build-seed directory (dm/tools/build_seed.py), with no game packages beside it
+    try:
+        sys.path.insert(0, str(find_repo(Path(__file__).resolve()) / 'dm/tools'))
+        import build_seed   # pyright: ignore[reportMissingImports]
+        return build_seed.is_seed_dir(folder) and not files_with_suffix(folder, *PACKAGE_SUFFIXES)
+    except Exception:
+        return False
+
+
+def scan_seed(folder, want=None):
+    sys.path.insert(0, str(find_repo(Path(__file__).resolve()) / 'dm/tools'))
+    import build_seed   # pyright: ignore[reportMissingImports]
+    try:
+        return build_seed.scan_seed(folder, want)
+    except build_seed.SeedError as e:
+        raise BuildError(str(e)) from e
+
+
+def extract_seed(ex, name, src):
+    sys.path.insert(0, str(find_repo(Path(__file__).resolve()) / 'dm/tools'))
+    import build_seed   # pyright: ignore[reportMissingImports]
+    PROG.stage(f'load seed {name}', step='cloning extracted files')
+    try:
+        dst = build_seed.materialize_version(src, ex / name)
+    except (build_seed.SeedError, OSError) as e:
+        raise BuildError(str(e)) from e
+    PROG.end(amount((dst / 'RomFS.img').stat().st_size, 'B') + ', from build seed')
+    return dst
+
+
 def dump_folder(folder):   # a folder of the game's files (pack_dump.py), with no game package beside them: NSPs in the folder are what the player asked for
     return pack_dump.is_dump(folder) and not files_with_suffix(folder, *PACKAGE_SUFFIXES)
 
@@ -1345,6 +1376,13 @@ def extract_aoc(nx, keys, repo, work, app, fam, logs):
     Returns None without DLC. Reused when the DLC NSPs (names, sizes and times) and nx_extract's sources are as at the last extraction (Monster Hunter Rise: 250 DLC, 30 s),
     and aoc/ holds the files that extraction wrote (names, sizes and times): a NUP or a dump folder packs its DLC into the same aoc/"""
     if not fam['dlc']: return None
+    if fam.get('seed'):
+        sys.path.insert(0, str(repo / 'dm/tools'))
+        import build_seed   # pyright: ignore[reportMissingImports]
+        PROG.stage('load seed DLC', step='cloning DLC images')
+        dst = build_seed.materialize_aoc(fam['seed'], work / 'aoc')
+        PROG.end(f'{len(fam["dlc"])} DLC, from build seed')
+        return dst
     if fam.get('nup'):
         PROG.stage('unpack DLC', step='unpacking')
         try: pack_nup.pack_dlc(fam['nup'], app, {tid: k for tid, _, k in fam['dlc']}, work / 'aoc', say=lambda s: None)
@@ -2878,6 +2916,8 @@ def parse_args(argv):
     ap.add_argument('--profile-out', help='where the provisional profile goes (default: <build folder>/profile: <NSP folder>/<title ID>_build/profile, or under --work-dir)')
     ap.add_argument('--provisional', action='store_true', help='build from a provisional profile even when dm/games has one for the game (tests the guesses)')
     ap.add_argument('--no-heap-check', action='store_true', help='a provisional profile: skip the heap check and the address region check on the Mac (the alias / heap split stays a guess); a derived profile: skip the address region check')
+    ap.add_argument('--save-seed', nargs='?', const='', default=None, metavar='DIR',
+                    help='persist extracted ExeFS/RomFS.img/DLC into a reusable Karto build-seed folder (defaults to KARTO_BUILD_SEEDS_DIR or ~/Library/Application Support/Karto/build-seeds)')
     ap.add_argument('--progress', choices=('auto', 'bar', 'lines', 'json', 'off'), help='stage lines on the console: bar = one line per stage, redrawn in place; lines = a plain line every BEAT seconds; json = newline-delimited JSON events (no prompts); off = only each stage\'s start and end '
                     '(default: the PROGRESS setting; auto = bar in a terminal or Spyder, lines when the output goes to a file or a pipe)')
     return ap.parse_args(argv)
@@ -2993,7 +3033,7 @@ def main(args=None):
     nup = nup_file(nsp_dir)   # a NUP file given in place of the folder: its folder is the NSP folder (the build folder and the IPA go there)
     if nsp_dir.is_file(): nsp_dir = nsp_dir.parent
     global NSP_FOLDER; NSP_FOLDER = nsp_dir
-    dump = 'nup' if nup else 'folder' if dump_folder(nsp_dir) else None   # their files are not encrypted, so they need no keys
+    dump = 'nup' if nup else 'seed' if seed_folder(nsp_dir) else 'folder' if dump_folder(nsp_dir) else None   # their files are not encrypted, so they need no keys
     keys = None if dump else Path(os.path.expanduser(args.keys or PROD_KEYS or ask('path of prod.keys: ', 'prod.keys (-k)'))).resolve()
     if keys and not keys.is_file(): raise BuildError(f'no such file: {keys}')
     user_icon = Path(os.path.expanduser(args.icon or ICON)).resolve() if args.icon or ICON else None   # checked now, not after the extraction: build_ipa.sh would only log a missing one
@@ -3017,6 +3057,9 @@ def main(args=None):
         app, fam = scan_nup(nup, int(want, 16) if want else None)
         say(f'a NUP: {nup.name}, {app:016X}, {len(fam["updates"])} update(s), {len(fam["dlc"])} DLC')
         if fam['base'] is None: say(pack_nup.NO_BASE)
+    elif dump == 'seed':
+        app, fam = scan_seed(nsp_dir, int(want, 16) if want else None)
+        say(f'a build seed: {app:016X}, {len(fam["updates"])} update(s), {len(fam["dlc"])} DLC')
     elif dump:
         app, fam = scan_dump(nsp_dir, int(want, 16) if want else None)
         say(f'a dump folder: {app:016X}, {len(fam["updates"])} update(s), {len(fam["dlc"])} DLC')
@@ -3108,7 +3151,7 @@ def main(args=None):
     dirs = {}
     for ver in versions:   # each merged version streams directly into its own image
         b, u = picks[ver]
-        dirs[ver] = extract_nup(ex, ver, u or b, b, app, fam['nup']) if nup else extract_dump(ex, ver, u or b, app) if dump else extract(nx, keys, ex, ver, b, u, None, logs, g, app)
+        dirs[ver] = extract_nup(ex, ver, u or b, b, app, fam['nup']) if nup else extract_seed(ex, ver, u or b) if dump == 'seed' else extract_dump(ex, ver, u or b, app) if dump else extract(nx, keys, ex, ver, b, u, None, logs, g, app)
         if not nup and not dump: extract_html(nx, keys, dirs[ver], b, u, logs, app)
     check_formats(dirs)
     check_versions_aarch64(dirs, logs, g, nacp.name(dirs[versions[0]] / 'control.nacp') or f'{app:016X}')   # before build_mismatch, derive_profile and build_sources read the modules
@@ -3143,6 +3186,16 @@ def main(args=None):
         if on: say(src[k][1])
     PROG.add(glslc + vkcap + glcap + uedec + (gfx == 'nvn'))
     aoc = extract_aoc(nx, keys, repo, work, app, fam, logs)
+    if dump != 'seed' and (args.save_seed is not None or os.environ.get('KARTO_BUILD_SEEDS_DIR', '').strip()):
+        sys.path.insert(0, str(repo / 'dm/tools'))
+        import build_seed   # pyright: ignore[reportMissingImports]
+        seed_root = Path(args.save_seed).expanduser() if args.save_seed else None
+        seed_out = build_seed.save_seed(
+            f'{app:016X}', pkg_ver, game, aoc_dir=aoc, seed_root=seed_root,
+            app_name=nacp.name(game / 'control.nacp') or g.get('name', ''),
+            app_version=nacp.version(game / 'control.nacp') or '',
+        )
+        say(f'build seed saved: {seed_out}')
     dlc_roms = sorted(p for p in aoc.iterdir() if p.is_dir() or p.suffix == '.img') if aoc else []
     base = next((dirs[v] for v in versions if picks[v][1] is None), dirs[versions[0]])   # the folder the base game was extracted to alone
     # the app name and bundle ID both come from the base NSP: the game name in its control data, and a bundle ID from its title ID; a setting / the command line overrides them
