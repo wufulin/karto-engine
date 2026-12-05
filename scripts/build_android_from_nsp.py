@@ -1398,6 +1398,109 @@ def install(serial, apk, logs):   # an update (-r): the app's data, saves includ
         raise
 
 
+def file_sha256(path):
+    h = hashlib.sha256()
+    with open(path, 'rb') as f:
+        for chunk in iter(lambda: f.read(4 << 20), b''):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _push_verified_slice(serial, buf, offset, chunk_local, chunk_remote, part_remote, logs, max_retries=8, use_brotli=True):
+    want_sha = hashlib.sha256(buf).hexdigest()
+    chunk_local.write_bytes(buf)
+    for attempt in range(1, max_retries + 1):
+        adb(serial, 'shell', f'rm -f {sh_quote(chunk_remote)}', check=False)
+        push_args = (['push', '-z', 'brotli', str(chunk_local), chunk_remote]
+                     if (use_brotli or attempt >= 3) else ['push', str(chunk_local), chunk_remote])
+        adb(serial, *push_args, log=logs / 'adb_push_game_apk.log', timeout=600)
+        got = adb(serial, 'shell', f'sha256sum {sh_quote(chunk_remote)}', check=False).strip().split()
+        if got and got[0].lower() == want_sha:
+            adb(serial, 'shell', f'cat {sh_quote(chunk_remote)} >> {sh_quote(part_remote)} && rm -f {sh_quote(chunk_remote)}',
+                log=logs / 'adb_push_game_apk.log', timeout=600)
+            return True
+        got_prefix = got[0][:12] if got else 'none'
+        say(f'chunk checksum mismatch at {offset:,} B (attempt {attempt}/{max_retries}, got {got_prefix} != {want_sha[:12]}); retrying')
+    return False
+
+
+def adb_push_verified(serial, local_path, remote_path, logs, chunk_mb=16, max_retries=8):
+    """Push a large file in SHA-256-verified chunks to guard against silent USB/adb bit-flips."""
+    local_path = Path(local_path)
+    total = local_path.stat().st_size
+    chunk_bytes = chunk_mb << 20
+    parent = os.path.dirname(remote_path)
+    adb(serial, 'shell', f'mkdir -p {sh_quote(parent)}', log=logs / 'adb_push_game_apk.log')
+    part_remote = remote_path + '.part'
+    chunk_remote = f'/data/local/tmp/karto_chunk_{os.getpid()}.bin'
+    adb(serial, 'shell', f': > {sh_quote(part_remote)}', log=logs / 'adb_push_game_apk.log')
+    started = time.monotonic()
+    with tempfile.TemporaryDirectory(prefix='karto-chunk-') as td:
+        chunk_local = Path(td) / 'chunk.bin'
+        sent = 0
+        with open(local_path, 'rb') as src:
+            while True:
+                buf = src.read(chunk_bytes)
+                if not buf:
+                    break
+                ok = _push_verified_slice(serial, buf, sent, chunk_local, chunk_remote, part_remote, logs, max_retries=4)
+                if not ok and len(buf) > (4 << 20):
+                    # Noisy USB link fallback: split this chunk into 4 MiB brotli-framed slices
+                    sub_ok = True
+                    sub_step = 4 << 20
+                    for sub_off in range(0, len(buf), sub_step):
+                        sub = buf[sub_off:sub_off + sub_step]
+                        if not _push_verified_slice(serial, sub, sent + sub_off, chunk_local, chunk_remote, part_remote, logs,
+                                                    max_retries=max_retries, use_brotli=True):
+                            sub_ok = False
+                            break
+                    ok = sub_ok
+                if not ok:
+                    adb(serial, 'shell', f'rm -f {sh_quote(chunk_remote)} {sh_quote(part_remote)}', check=False)
+                    raise BuildError(f'verified push failed for {local_path.name} at offset {sent:,}')
+                sent += len(buf)
+                rate = (sent / (1 << 20)) / max(time.monotonic() - started, 0.05)
+                bi.PROG.set(step=f'pushing {local_path.name} ({sent / (1 << 20):.0f}/{total / (1 << 20):.0f} MiB, {rate:.1f} MiB/s)',
+                            done=sent, total=total, unit='B')
+    adb(serial, 'shell', f'mv -f {sh_quote(part_remote)} {sh_quote(remote_path)}', log=logs / 'adb_push_game_apk.log')
+
+
+def install_game_apk(serial, pkg, apk, romfs_path, logs):
+    """Install a standalone game APK via verified adb push + pm install -r, and push external .romfs to Android/media/<pkg>/."""
+    if not KEYSTORE.is_file():
+        raise BuildError(f'no signing key {KEYSTORE}: cannot install {apk.name}')
+    remote_tmp = f'/data/local/tmp/{pkg}.apk'
+    bi.PROG.set(step=f'transferring {apk.name} (SHA-256 verified)')
+    adb_push_verified(serial, apk, remote_tmp, logs)
+    try:
+        bi.PROG.set(step='installing APK (confirm on phone if ColorOS/OEM prompt appears)')
+        out = adb(serial, 'shell', f'pm install -r {sh_quote(remote_tmp)}', log=logs / 'adb_install_game_apk.log', check=False, timeout=600)
+        if 'Success' not in out:
+            if 'INSTALL_FAILED_UPDATE_INCOMPATIBLE' in out:
+                raise BuildError(f'{pkg} on the phone was signed with a different key than {KEYSTORE}. Export its save in-game before uninstalling.')
+            if '[-99]' in out:
+                raise BuildError(f'phone installation confirmation timed out ({out.strip()}). Unlock the phone, approve the install prompt, and retry.')
+            raise BuildError(f'pm install failed for {pkg}: {out.strip()}')
+    finally:
+        adb(serial, 'shell', f'rm -f {sh_quote(remote_tmp)}', check=False)
+    if romfs_path and Path(romfs_path).is_file():
+        romfs_path = Path(romfs_path)
+        media_dir = f'/sdcard/Android/media/{pkg}'
+        remote_romfs = f'{media_dir}/{romfs_path.name}'
+        receipt = f'{media_dir}/.romfs.sha256'
+        bi.PROG.set(step=f'checking {romfs_path.name} receipt on phone')
+        local_sha = file_sha256(romfs_path)
+        local_size = romfs_path.stat().st_size
+        remote_sha = adb(serial, 'shell', f'cat {sh_quote(receipt)} 2>/dev/null', check=False).strip().split()[:1]
+        remote_sz = adb(serial, 'shell', f'stat -c %s {sh_quote(remote_romfs)} 2>/dev/null', check=False).strip()
+        if remote_sha == [local_sha] and remote_sz == str(local_size):
+            say(f'external data unchanged (SHA-256 {local_sha[:12]} matches): skipped pushing {romfs_path.name}')
+        else:
+            adb_push_verified(serial, romfs_path, remote_romfs, logs)
+            adb(serial, 'shell', f'printf "%s\\n" {sh_quote(local_sha)} > {sh_quote(receipt)}', log=logs / 'adb_push_game_apk.log')
+            say(f'pushed {romfs_path.name} to {remote_romfs} (SHA-256 {local_sha[:12]})')
+
+
 def remote_exists(serial, path): return adb(serial, 'shell', f'[ -e {sh_quote(path)} ] && echo yes', check=False).strip() == 'yes'
 
 
@@ -1814,6 +1917,7 @@ def main(argv):
     ap.add_argument('--progress', choices=('auto', 'bar', 'lines', 'json', 'off'), default='auto', help='stage lines on the console; json = newline-delimited JSON events')
     ap.add_argument('--allow-damaged', action='store_true', help='pack files that fail the NCA hash check as read')
     ap.add_argument('--game-apk', action='store_true', help='the game in an app of its own, to install on any device (no phone needed; the DroidPlay app is left as it is)')
+    ap.add_argument('--install-game-apk', action='store_true', help='with --game-apk: install the standalone APK via verified adb transfer and push external .romfs to Android/media/<pkg>/ (skips push if hash matches)')
     ap.add_argument('--xapk', action='store_true', help='with --game-apk: one .xapk (the APK with the RomFS as its OBB file) for an XAPK installer')
     ap.add_argument('--romfs-beside', action='store_true', help="with --game-apk: the RomFS beside the APK as <name>.romfs whatever the game's size, "
                                                                  'so the APK stays small; the player puts it anywhere on the device and picks it once')
@@ -1831,10 +1935,12 @@ def main(argv):
         _hint[a.serial] = a.phone_id
     if a.romfs_beside and (a.xapk or not a.game_apk):
         raise BuildError('--romfs-beside goes with --game-apk, without --xapk (an XAPK carries the RomFS as its OBB file)')
+    if a.install_game_apk and (a.xapk or not a.game_apk):
+        raise BuildError('--install-game-apk goes with --game-apk, without --xapk')
     if a.xapk: a.game_apk = True
     if a.game_apk:
         if a.push_only or a.update_shaders or a.apk_only or a.migrate: raise BuildError('--game-apk builds the game; it goes with none of --push-only, --update-shaders, --apk-only, --migrate')
-        a.no_push = True   # a game app goes to no phone from here
+        a.no_push = True   # legacy launcher push stays off; --install-game-apk handles standalone APK install + media .romfs push
     if a.no_romfs and not a.romfs_dir: raise BuildError('--no-romfs goes with --romfs-dir: the folder on the phone you copy RomFS.img into yourself')
     if a.romfs_dir and (a.no_push or a.apk_only or a.update_shaders or a.migrate):
         raise BuildError('--romfs-dir is for a game copied to a phone (a build that installs it, or --push-only); a game app keeps its RomFS beside it or inside')
@@ -2028,9 +2134,18 @@ def main(argv):
         made, inside = make_game_app(sdk, g, game, patched, spv, font, work / 'aoc', defaults, so, meta, work, logs, env,
                                      Path(a.out).expanduser().resolve() if a.out else nsp_dir, a.xapk, a.romfs_beside)
         bi.PROG.end(str(made[0]))
-        if a.xapk: say(f'done: {made[0]}. Install it with an XAPK installer on the device; it puts the game data in Android/obb. Or unzip it, install the APK and copy Android/obb/ to the device')
+        if a.install_game_apk:
+            sys.path.insert(0, str(REPO / 'dm/android/tools')); import build_apk   # pyright: ignore[reportMissingImports]
+            game_pkg = build_apk.game_package(g.id)
+            target_serial = a.serial or os.environ.get('ANDROID_SERIAL') or pick_device()
+            bi.PROG.stage('install standalone game APK')
+            with phone(target_serial, f'build_android_from_nsp.py: installing {label} ({game_pkg})'):
+                install_game_apk(target_serial, game_pkg, made[0], None if inside else made[1], logs)
+            bi.PROG.end(game_pkg)
+            say(f'done: installed {game_pkg} on {target_serial}. Launch "{label}" directly on the phone.')
+        elif a.xapk: say(f'done: {made[0]}. Install it with an XAPK installer on the device; it puts the game data in Android/obb. Or unzip it, install the APK and copy Android/obb/ to the device')
         elif inside: say(f'done: {made[0]}, the game with its data inside. Install it on any Android device (arm64, Vulkan)')
-        else: say(f'done: {made[0]} and {made[1].name}. Install the APK, put {made[1].name} anywhere on the device or its SD card, and pick it when the app first opens')
+        else: say(f'done: {made[0]} and {made[1].name}. Install the APK, put {made[1].name} in Android/media/<package>/ (or anywhere on the device), and launch the app')
         return
     apk = app_with_hosts(sdk, logs, env, a.keep_hosts)   # this game's host is built from this checkout already: the others' that aren't
     if a.no_push:

@@ -135,8 +135,32 @@ public class GameStart extends Activity {
             int fd = ParcelFileDescriptor.dup(a.getFileDescriptor()).detachFd();
             long off = a.getStartOffset(), len = a.getLength(); a.close();
             start(fd, off, len); return;
-        } catch (java.io.FileNotFoundException none) {   // not in the APK: the app's OBB file (an XAPK's), else the file the player picked
+        } catch (java.io.FileNotFoundException none) {   // not in the APK: check Android/media/<pkg>/ first, then OBB, then manual file picker
         } catch (Exception e) { fail("Couldn't open " + name + "'s data in the app: " + e); return; }
+        String mediaErr = null;
+        try {
+            File[] mdirs = getExternalMediaDirs();
+            if (mdirs != null) {
+                String expected = dataName();
+                for (File d : mdirs) {
+                    if (d == null || !d.isDirectory()) continue;
+                    File exact = new File(d, expected);
+                    if (exact.isFile()) {
+                        mediaErr = open(ParcelFileDescriptor.open(exact, ParcelFileDescriptor.MODE_READ_ONLY), exact.getPath());
+                        if (mediaErr == null) return;
+                    }
+                    File[] kids = d.listFiles();
+                    if (kids != null) {
+                        java.util.Arrays.sort(kids);
+                        for (File f : kids) {
+                            if (!f.isFile() || f.equals(exact) || !f.getName().toLowerCase(Locale.ROOT).endsWith(".romfs")) continue;
+                            mediaErr = open(ParcelFileDescriptor.open(f, ParcelFileDescriptor.MODE_READ_ONLY), f.getPath());
+                            if (mediaErr == null) return;
+                        }
+                    }
+                }
+            }
+        } catch (Exception e) { mediaErr = "The game data in Android/media/" + getPackageName() + " can't be read: " + e.getMessage(); }
         String obb = null;
         try {
             String file = "main." + getPackageManager().getPackageInfo(getPackageName(), 0).getLongVersionCode() + "." + getPackageName() + ".obb";
@@ -154,7 +178,8 @@ public class GameStart extends Activity {
             catch (Exception e) { why = "The game data you picked before can't be opened: " + e.getMessage(); }
             if (why == null) return;
         }
-        if (why != null || obb != null) say((why != null ? why : obb) + "\n\nPick " + dataName() + " again.");
+        String err = why != null ? why : (mediaErr != null ? mediaErr : obb);
+        if (err != null) say(err + "\n\nPick " + dataName() + " again.");
         else say("Pick " + name + "'s game data: the file " + dataName() + " that came with this app (" + gb(dataBytes) + "). Put it anywhere on this device or its SD card first; the app reads it where it is.");
         choose.setVisibility(View.VISIBLE);
     }
