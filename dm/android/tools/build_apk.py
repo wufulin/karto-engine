@@ -13,14 +13,58 @@
 #   stored entry, which GameStart hands to the host where it lies in the APK. The APK stays a plain ZIP (no ZIP64, which apksigner can't read): Python's zipfile
 #   keeps it under 2 GiB, so a bigger game ships its RomFS, and its DLC if need be, beside the APK (build_android_from_nsp.py --game-apk, make_game_app).
 # The keystore is made on first use (keytool, a debug key: alias nxnative, password "android"); keep it outside the repository.
-import argparse, os, shutil, subprocess, sys, tempfile, zipfile
+import argparse, os, re, shutil, subprocess, sys, tempfile, zipfile
 from xml.sax.saxutils import quoteattr
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
+DEFAULT_GAME_PKG_PREFIX = 'app.karto.game.t'
+DEFAULT_LABEL = 'Karto'
+
 
 def game_package(title_id):   # a game app's package: a name segment may not start with a digit, as a title ID does
-    return 'org.nxnative.game.t' + title_id.lower()
+    prefix = os.environ.get('KARTO_GAME_PKG_PREFIX', DEFAULT_GAME_PKG_PREFIX).strip() or DEFAULT_GAME_PKG_PREFIX
+    return prefix + title_id.lower()
+
+
+def rewrite_manifest_package(manifest, new_pkg, old_pkg=None):
+    """Rewrite package and all package-derived attributes (permissions, authorities, taskAffinity).
+
+    Guarantees two standalone game APKs never collide on DUPLICATE_PERMISSION or CONFLICTING_PROVIDER.
+    """
+    m = re.search(r'\bpackage="([^"]+)"', manifest)
+    detected = old_pkg or (m.group(1) if m else '@PACKAGE@')
+    out = manifest.replace('@PACKAGE@', new_pkg)
+    if detected and detected != '@PACKAGE@' and detected != new_pkg:
+        out = re.sub(r'(\bpackage=")' + re.escape(detected) + r'"', r'\1' + new_pkg + '"', out)
+        # Rewrite package-derived permission names, provider authorities, and taskAffinity values.
+        for attr in ('android:authorities', 'android:taskAffinity'):
+            out = re.sub(
+                r'(' + re.escape(attr) + r'=")([^"]*)"',
+                lambda mm: mm.group(1) + ';'.join(
+                    (new_pkg + part[len(detected):]) if part == detected or part.startswith(detected + '.') else part
+                    for part in mm.group(2).split(';')
+                ) + '"',
+                out,
+            )
+        out = re.sub(
+            r'(<(?:permission|uses-permission)\b[^>]*\bandroid:name=")([^"]+)"',
+            lambda mm: mm.group(1) + (
+                (new_pkg + mm.group(2)[len(detected):])
+                if mm.group(2).startswith(detected + '.')
+                else (new_pkg + '.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION')
+                if mm.group(2).endswith('.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION')
+                else mm.group(2)
+            ) + '"',
+            out,
+        )
+    else:
+        out = re.sub(
+            r'(<(?:permission|uses-permission)\b[^>]*\bandroid:name=")([^"]+\.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION)"',
+            lambda mm: mm.group(1) + new_pkg + '.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION"',
+            out,
+        )
+    return out
 
 # Why a game app's ZIP stopped: zipfile raises the same LargeZipFile for each limit of a ZIP without ZIP64 ("Files count", or the bytes: "Filesize", "Zipfile size",
 # "Central directory offset" / "size" … would require ZIP64 extensions), and the message once said 2 GiB for all of them, so a game with too many files was told its RomFS was too big (droidplay-core
@@ -63,28 +107,41 @@ def main():
     elif not (a.loader and a.selftest): sys.exit('the launcher app needs --loader and --selftest')
     bt = os.path.join(a.sdk, 'build-tools', a.build_tools); exe = '.exe' if os.name == 'nt' else ''; bat = '.bat' if os.name == 'nt' else ''
     jar = os.path.join(a.sdk, 'platforms', a.platform, 'android.jar')
+    ks_pass = os.environ.get('KARTO_KEYSTORE_PASS', 'android')
+    ks_alias = os.environ.get('KARTO_KEY_ALIAS', 'karto')
     if not os.path.exists(a.keystore):
-        run('keytool', '-genkeypair', '-keystore', a.keystore, '-storepass', 'android', '-keypass', 'android', '-alias', 'nxnative',
-            '-keyalg', 'RSA', '-keysize', '2048', '-validity', '10000', '-dname', 'CN=nxnative debug')
+        os.makedirs(os.path.dirname(os.path.abspath(a.keystore)), exist_ok=True)
+        is_p12 = a.keystore.lower().endswith('.p12')
+        run('keytool', '-genkeypair', '-keystore', a.keystore,
+            *(['-storetype', 'PKCS12'] if is_p12 else []),
+            '-storepass', ks_pass, '-keypass', ks_pass, '-alias', ks_alias,
+            '-keyalg', 'RSA', '-keysize', '2048', '-validity', '10000', '-dname', 'CN=Karto User')
     with tempfile.TemporaryDirectory() as d:
         base = os.path.join(d, 'base.apk'); aapt2 = os.path.join(bt, 'aapt2' + exe)
         # the manifest with the app's label and icon: the application element's label replaced, an icon attribute added beside it (a drawable compiled by aapt2)
         with open(os.path.join(HERE, '..', 'apk', 'AndroidManifest.game.xml' if a.game_app else 'AndroidManifest.xml'), encoding='utf-8') as f: manifest = f.read()
-        if a.game_app: manifest = manifest.replace('@PACKAGE@', game_package(a.game_app)).replace('@LIB@', f'dmhost_{a.game_app.upper()}')
-        # the label always: the application element's is replaced whole, and an app with none shows its package name (org.nxnative.android)
-        attrs, res = f' android:label={quoteattr(a.label or "DroidPlay")}', []
+        if a.game_app:
+            manifest = rewrite_manifest_package(manifest, game_package(a.game_app)).replace('@LIB@', f'dmhost_{a.game_app.upper()}')
+        else:
+            manifest = rewrite_manifest_package(manifest, 'app.karto.android')
+        # the label always: the application element's is replaced whole, and an app with none shows its package name
+        attrs, res = f' android:label={quoteattr(a.label or DEFAULT_LABEL)}', []
         if a.icon:
             ext = os.path.splitext(a.icon)[1].lower()
             if ext not in ('.jpg', '.jpeg', '.png'): sys.exit(f'--icon must be a JPEG or PNG: {a.icon}')
             rd = os.path.join(d, 'res', 'drawable'); os.makedirs(rd); shutil.copyfile(a.icon, os.path.join(rd, 'icon' + ('.jpg' if ext == '.jpeg' else ext)))
             run(aapt2, 'compile', '--dir', os.path.join(d, 'res'), '-o', os.path.join(d, 'res.zip')); res = ['-R', os.path.join(d, 'res.zip'), '--auto-add-overlay']
             attrs += ' android:icon="@drawable/icon" android:roundIcon="@drawable/icon"'
-        else:   # the app's own adaptive icon (apk/res: DroidPlay's controller on its light green, vector drawables, with a monochrome layer for themed icons)
+        else:   # the app's own adaptive icon (apk/res)
             run(aapt2, 'compile', '--dir', os.path.join(HERE, '..', 'apk', 'res'), '-o', os.path.join(d, 'res.zip')); res = ['-R', os.path.join(d, 'res.zip'), '--auto-add-overlay']
             attrs += ' android:icon="@mipmap/ic_launcher" android:roundIcon="@mipmap/ic_launcher"'
         if attrs:
-            if '<application android:label="DroidPlay"' not in manifest: sys.exit('AndroidManifest.xml: no <application android:label="DroidPlay"> to name the app in')
-            manifest = manifest.replace('<application android:label="DroidPlay"', '<application' + attrs, 1)
+            for placeholder in ('<application android:label="Karto"', '<application android:label="DroidPlay"'):
+                if placeholder in manifest:
+                    manifest = manifest.replace(placeholder, '<application' + attrs, 1)
+                    break
+            else:
+                sys.exit('AndroidManifest.xml: no <application android:label="..."> placeholder to name the app in')
         mf = os.path.join(d, 'AndroidManifest.xml')
         with open(mf, 'w', encoding='utf-8') as f: f.write(manifest)
         # the version name only: the version code stays 1, as a lower code than the installed app's would make adb refuse the update
@@ -109,9 +166,11 @@ def main():
         try:
             with zipfile.ZipFile(base, 'a', zipfile.ZIP_DEFLATED, allowZip64=not a.game_app) as z:
                 put(z, os.path.join(d, 'classes.dex'), 'classes.dex')
-                if a.loader: put(z, a.loader, 'lib/arm64-v8a/libnxloader.so')
-                for so in sorted(set(a.so)): put(z, so, f'lib/arm64-v8a/{os.path.basename(so)}')
-                for lib in sorted(set(a.lib), key=os.path.basename): put(z, lib, f'lib/arm64-v8a/{os.path.basename(lib)}')
+                # Store every .so uncompressed so zipalign -P 16 aligns them on 16 KiB page boundaries (Android 15+/16+ requirement),
+                # while keeping extractNativeLibs="true" for libadrenotools hook extraction on Adreno devices.
+                if a.loader: put(z, a.loader, 'lib/arm64-v8a/libnxloader.so', compress_type=zipfile.ZIP_STORED)
+                for so in sorted(set(a.so)): put(z, so, f'lib/arm64-v8a/{os.path.basename(so)}', compress_type=zipfile.ZIP_STORED)
+                for lib in sorted(set(a.lib), key=os.path.basename): put(z, lib, f'lib/arm64-v8a/{os.path.basename(lib)}', compress_type=zipfile.ZIP_STORED)
                 if a.selftest:
                     n = 0
                     for f in sorted(os.listdir(a.selftest)):
@@ -130,7 +189,7 @@ def main():
             sys.exit(zip64_message(a.out, why, writing))
         aligned = os.path.join(d, 'aligned.apk')
         run(os.path.join(bt, 'zipalign' + exe), '-f', '-P', '16', '4', base, aligned)   # stored entries (a game app's RomFS) on 4 bytes, the libraries on 16 KiB pages
-        run(os.path.join(bt, 'apksigner' + bat), 'sign', '--ks', a.keystore, '--ks-pass', 'pass:android', '--key-pass', 'pass:android', '--out', a.out, aligned)
+        run(os.path.join(bt, 'apksigner' + bat), 'sign', '--ks', a.keystore, '--ks-pass', f'pass:{ks_pass}', '--key-pass', f'pass:{ks_pass}', '--out', a.out, aligned)
     print(f'{a.out}: {os.path.getsize(a.out):,} bytes')
 
 if __name__ == '__main__':

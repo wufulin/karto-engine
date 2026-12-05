@@ -44,9 +44,12 @@ if os.name == 'nt': os.environ.setdefault('DM_REWRITE_J', '1')   # patch_nso.py'
 import build_ipa_from_nsp as bi   # noqa: E402
 from build_ipa_from_nsp import BuildError, say   # noqa: E402
 
-PKG = 'org.nxnative.android'
-# One signing key for every build on this computer: an update must be signed like the installed app, and uninstalling it would delete the saves and the game files on the phone
-KEYSTORE = Path.home() / '.android' / 'nxnative-debug.jks'
+sys.path.append(str(REPO / 'dm/android/tools'))
+import data_home   # noqa: E402  # pyright: ignore[reportMissingImports]
+
+PKG = 'app.karto.android'
+# Karto isolated signing key (never touches upstream debug keystores): override via KARTO_KEYSTORE
+KEYSTORE = data_home.default_keystore()
 # DejaVu Sans, which DroidPlay for Linux carries (dm/android/linux/stage.sh puts it here; a checkout has none): the last of both lists below, so a Linux without
 # DejaVu or Liberation at the paths listed, such as Fedora's Atomic desktops, still builds. Its hinting makes it a standard font too
 BUNDLED_FONTS = REPO / 'dm/android/fonts'
@@ -834,6 +837,7 @@ def make_game_app(sdk, g, game, patched, spv, font, aoc, defaults, so, meta, wor
     files = sorted(Path(r, f).relative_to(stage).as_posix() for r, _, fs in os.walk(stage, followlinks=True) for f in fs)
     (stage / 'files.txt').write_text(''.join(f + '\n' for f in files + ['files.txt']), encoding='utf-8', newline='\n')
     out_dir.mkdir(parents=True, exist_ok=True)
+    KEYSTORE.parent.mkdir(parents=True, exist_ok=True)
     base = safe_name(meta.get('name') or g.id) or g.id
     apk = (work / f'{pkg}.apk') if xapk else out_dir / f'{base}.apk'
     icon = game / 'icon.jpg'
