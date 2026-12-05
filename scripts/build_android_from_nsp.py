@@ -758,10 +758,10 @@ def game_app_plan(parts, dlc, rom, xapk, limit=GAME_APP_LIMIT, files=None, dlc_f
     return False, dlc_fits
 
 
-def pack_spv(spv, dst):   # the spv folder → one stored ZIP (SPV_ZIP), its files named as in the folder; → how many
+def pack_spv(spv, dst):   # the spv folder → one deflated ZIP (SPV_ZIP), stored uncompressed in the APK so games with >2 GiB raw SPIR-V stay under the non-ZIP64 APK cap
     import zipfile
     n = 0
-    with zipfile.ZipFile(dst, 'w', zipfile.ZIP_STORED, allowZip64=True) as z:   # stored: the APK deflates its entries itself
+    with zipfile.ZipFile(dst, 'w', zipfile.ZIP_DEFLATED, compresslevel=1, allowZip64=True) as z:
         for r, ds, fs in os.walk(spv, followlinks=True):
             ds.sort()
             for f in sorted(fs): p = Path(r, f); z.write(p, p.relative_to(spv).as_posix()); n += 1
