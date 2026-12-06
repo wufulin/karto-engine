@@ -84,16 +84,19 @@ def run(*a):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('--sdk', required=True); ap.add_argument('--selftest', help='the self test module (the launcher app; not a game app)')
+    ap.add_argument('--sdk', help='Android SDK root (optional for --game-app when JDK-free DEX template is available)')
+    ap.add_argument('--selftest', help='the self test module (the launcher app; not a game app)')
     ap.add_argument('--so', action='append', required=True, help='a game host, libdmhost_<title ID>.so (once per game)'); ap.add_argument('--loader', help='libnxloader.so (the launcher app; not a game app)')
     ap.add_argument('--lib', action='append', default=[], help='another native library for lib/arm64-v8a/ (libadrenotools.so and its hooks)')
     ap.add_argument('--game-app', metavar='TITLE_ID', help='a game app: that game alone, entered through GameStart (its host is the one --so)')
     ap.add_argument('--game-dir', help="a game app's files, the launcher's games/<title ID>/ layout, for assets/game/"); ap.add_argument('--romfs', help="a game app's RomFS image, stored in assets/game/")
     ap.add_argument('--demo', help='folder for assets/demo: the synthetic shaders and their SPIR-V (tests/synth_shaders.py, tools/spv_android.py)')
     ap.add_argument('--keystore', required=True); ap.add_argument('-o', '--out', required=True)
-    ap.add_argument('--label', help="the app's name in the launcher (default DroidPlay)"); ap.add_argument('--icon', help="the app's launcher icon: a JPEG or PNG (the game's icon.jpg)")
+    ap.add_argument('--label', help="the app's name in the launcher (default Karto)"); ap.add_argument('--icon', help="the app's launcher icon: a JPEG or PNG (the game's icon.jpg)")
     ap.add_argument('--build-tools', default='36.0.0'); ap.add_argument('--platform', default='android-35')
-    ap.add_argument('--version-name', help="the app's version, as Android's settings and DroidPlay's Phones page show it (the manifest's 0.1 otherwise)")
+    ap.add_argument('--version-name', help="the app's version, as Android's settings and Karto show it (the manifest's 0.1 otherwise)")
+    ap.add_argument('--dex-template', help='precompiled classes.dex template for JDK-free / build-tools-free game APK packaging')
+    ap.add_argument('--legacy-sdk-pack', action='store_true', help='force legacy aapt2 + javac + d8 + zipalign + apksigner path')
     a = ap.parse_args()
     for so in a.so:
         n = os.path.basename(so)
@@ -101,14 +104,45 @@ def main():
     for lib in a.lib:
         n = os.path.basename(lib)
         if not (n.startswith('lib') and n.endswith('.so')) or n.startswith('libdmhost_') or n == 'libnxloader.so': sys.exit(f'--lib takes another lib<name>.so than a host or the loader: {lib}')
+    ks_pass = os.environ.get('KARTO_KEYSTORE_PASS', 'android')
+    ks_alias = os.environ.get('KARTO_KEY_ALIAS', 'karto')
     if a.game_app:
         if len(set(a.so)) != 1 or os.path.basename(a.so[0]) != f'libdmhost_{a.game_app.upper()}.so': sys.exit(f'--game-app {a.game_app} takes one --so, libdmhost_{a.game_app.upper()}.so')
         if not a.game_dir or not os.path.isfile(os.path.join(a.game_dir, 'game.json')): sys.exit('--game-app needs --game-dir with the game\'s files (game.json among them)')
+        if not a.legacy_sdk_pack:
+            from pathlib import Path
+            sys.path.insert(0, HERE)
+            import mkapk  # pyright: ignore[reportMissingImports]
+            engine_root = Path(HERE).resolve().parents[2]
+            dex_tpl, fallback_icon = mkapk.find_precompiled_dex(engine_root, explicit=a.dex_template)
+            if dex_tpl is not None:
+                try:
+                    apk_size, cert_fp = mkapk.pack_game_apk(
+                        title_id=a.game_app,
+                        package_name=game_package(a.game_app),
+                        so_path=a.so[0],
+                        extra_libs=a.lib,
+                        game_dir=a.game_dir,
+                        dex_path=dex_tpl,
+                        keystore_path=a.keystore,
+                        out_apk=a.out,
+                        label=a.label or DEFAULT_LABEL,
+                        icon_path=a.icon,
+                        fallback_icon_path=fallback_icon,
+                        romfs_path=a.romfs,
+                        version_name=a.version_name or '0.1',
+                        keystore_password=ks_pass,
+                        keystore_alias=ks_alias,
+                    )
+                except zipfile.LargeZipFile as why:
+                    sys.exit(zip64_message(a.out, why, [a.out, 0, 0, 0]))
+                print(f'{a.out}: {apk_size:,} bytes (mkapk/apksign v2, signer SHA-256 {cert_fp[:16]}...)')
+                return
     elif not (a.loader and a.selftest): sys.exit('the launcher app needs --loader and --selftest')
+    if not a.sdk:
+        sys.exit('--sdk is required when precompiled classes.dex template is unavailable or --legacy-sdk-pack is set')
     bt = os.path.join(a.sdk, 'build-tools', a.build_tools); exe = '.exe' if os.name == 'nt' else ''; bat = '.bat' if os.name == 'nt' else ''
     jar = os.path.join(a.sdk, 'platforms', a.platform, 'android.jar')
-    ks_pass = os.environ.get('KARTO_KEYSTORE_PASS', 'android')
-    ks_alias = os.environ.get('KARTO_KEY_ALIAS', 'karto')
     if not os.path.exists(a.keystore):
         os.makedirs(os.path.dirname(os.path.abspath(a.keystore)), exist_ok=True)
         is_p12 = a.keystore.lower().endswith('.p12')

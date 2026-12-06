@@ -1726,18 +1726,28 @@ def check(sdk_arg):
     try: sdk = sdk_dir(sdk_arg)
     except BuildError: sdk = None; row('Android SDK', False, *sdk_not_found())
     else: row('Android SDK', True, str(sdk))
+    sys.path.insert(0, str(REPO / 'dm/android/tools'))
+    try:
+        import mkapk   # pyright: ignore[reportMissingImports]
+        dex_tpl, _ = mkapk.find_precompiled_dex(REPO)
+    except Exception:
+        dex_tpl = None
     if sdk:
         for what, d in (('NDK', sdk / 'ndk'), ('CMake', sdk / 'cmake')):
             try: row(what, True, str(newest(d, what)))
             except BuildError as e: row(what, False, str(e), f'sdkmanager "{f"ndk;{NDK}" if what == "NDK" else f"cmake;{CMAKE}"}"')
-        row(f'build-tools {BUILD_TOOLS}', (sdk / 'build-tools' / BUILD_TOOLS).is_dir(), str(sdk / 'build-tools' / BUILD_TOOLS), f'sdkmanager "build-tools;{BUILD_TOOLS}"')
-        row(f'platform {PLATFORM}', (sdk / 'platforms' / PLATFORM / 'android.jar').is_file(), str(sdk / 'platforms' / PLATFORM), f'sdkmanager "platforms;{PLATFORM}"')
+        if dex_tpl is not None:
+            row('JDK-free APK packer (mkapk + DEX template)', True, str(dex_tpl))
+        else:
+            row(f'build-tools {BUILD_TOOLS}', (sdk / 'build-tools' / BUILD_TOOLS).is_dir(), str(sdk / 'build-tools' / BUILD_TOOLS), f'sdkmanager "build-tools;{BUILD_TOOLS}"')
+            row(f'platform {PLATFORM}', (sdk / 'platforms' / PLATFORM / 'android.jar').is_file(), str(sdk / 'platforms' / PLATFORM), f'sdkmanager "platforms;{PLATFORM}"')
     a = tool_version(['adb', 'version'])
     row('adb', a, a.splitlines()[0] if a else 'not found', 'install the Android SDK platform-tools and put them on PATH')
-    for t in ('keytool', 'javac'):
-        v = shutil.which(t)
-        if v and os.name == 'nt': v = str(Path(v).with_suffix(Path(v).suffix.lower()))   # which() spells the extension as PATHEXT does (javac.EXE), not as the file is named
-        row(f'JDK {t}', v, v or 'not found', 'install a JDK (17 or newer) and put its bin folder on PATH')
+    if dex_tpl is None:
+        for t in ('keytool', 'javac'):
+            v = shutil.which(t)
+            if v and os.name == 'nt': v = str(Path(v).with_suffix(Path(v).suffix.lower()))   # which() spells the extension as PATHEXT does (javac.EXE), not as the file is named
+            row(f'JDK {t}', v, v or 'not found', 'install a JDK (17 or newer) and put its bin folder on PATH')
     row('signing key', True, f'{KEYSTORE}' + ('' if KEYSTORE.is_file() else ' (made at the first build)'))
     hosts = library(); row('game hosts', True, f'{len(hosts)} in {data_dir() / "hosts"}' + (': ' + ', '.join(hosts) if hosts else ''))
     return rows
