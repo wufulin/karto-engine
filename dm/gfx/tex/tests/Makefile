@@ -8,8 +8,12 @@ $(O)t_tex: t_tex.c ../nvn_deswizzle.c ../nvn_deswizzle.h ../../nvn/nvn_tex.c ../
 	$(CLANG) $(CFLAGS) -o $@ t_tex.c ../nvn_deswizzle.c ../../nvn/nvn_tex.c -lm
 $(O)t_fmt_mtl: t_fmt_mtl.m ../nvn_fmt_mtl.c ../nvn_fmt_mtl.h
 	$(CLANG) $(CFLAGS) -fobjc-arc -o $@ t_fmt_mtl.m ../nvn_fmt_mtl.c -framework Metal -framework Foundation
-run: t_tex t_fmt_mtl
-	./t_fmt_mtl && ./t_tex
+$(O)t_bcdec: t_bcdec.c ../nvn_bcdec.c ../nvn_bcdec.h ../../../third_party/bcdec/bcdec.h
+	$(CLANG) $(CFLAGS) -o $@ t_bcdec.c ../nvn_bcdec.c -lm -lpthread
+$(O)t_bc2astc: t_bc2astc.c ../nvn_bc2astc.c ../nvn_bc2astc.h ../bc2astc_core.h ../bc2astc_body.inc ../../../third_party/bcdec/bcdec.h
+	$(CLANG) $(CFLAGS) -o $@ t_bc2astc.c ../nvn_bc2astc.c -lm -lpthread
+run: t_tex t_fmt_mtl t_bcdec t_bc2astc
+	./t_fmt_mtl && ./t_tex && ./t_bcdec && ./t_bc2astc
 .PHONY: run
 # ASan and UBSan (../../../sanitizers/sanitizers.mk): the CPU test t_tex, built into asan/ (t_fmt_mtl creates Metal textures and stays local)
 include ../../../sanitizers/sanitizers.mk
