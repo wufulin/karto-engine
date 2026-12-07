@@ -22,6 +22,8 @@
 #include "../nvn/host_msl.h"
 #import <Metal/Metal.h>
 #include <CommonCrypto/CommonDigest.h>
+#include "../msl_mount.h"
+#include <unistd.h>
 #include <mach/mach.h>
 #include <mach-o/getsect.h>
 #include <mach-o/ldsyms.h>
@@ -160,10 +162,14 @@ static shinfo *g_sh; static int g_nsh;
 static int sh_cmp(const void *a, const void *b) { int c = memcmp(((const shinfo *)a)->key, ((const shinfo *)b)->key, 16); return c ? c : ((const shinfo *)a)->frag - ((const shinfo *)b)->frag; }
 static void sh_load(void) {
     const char *d = getenv("DM_MSL_DIR"); char p[1024];
-    if (!d) { GLOG("[RED] DM_MSL_DIR not set: the GL shader library cannot be found"); return; }
-    snprintf(p, sizeof p, "%s/gl/gl_shaders.tsv", d);
-    FILE *f = fopen(p, "r");
-    if (!f) { GLOG("[RED] cannot open %s (run dm/gfx/tools/gl_shaders.py first)", p); return; }
+    void *tbuf = NULL; int from_tr = 0;
+    FILE *f = dm_msl_open_shader_tsv(d, "gl/gl_shaders.tsv", 1, p, sizeof p, &tbuf, &from_tr);
+    if (!f) {
+        if (d && *d) GLOG("[RED] cannot open %s (run dm/gfx/tools/gl_shaders.py first)", p);
+        else if (from_tr) GLOG("[RED] cannot read the shader table of the RomFS trailer");
+        else GLOG("[RED] DM_MSL_DIR not set and DM_ROMFS has no gl/gl_shaders.tsv trailer");
+        return;
+    }
     static char line[65536]; int cap = 0;
     while (fgets(line, sizeof line, f)) {
         if (line[0] == '#' || line[0] == '\n') continue;
@@ -185,12 +191,20 @@ static void sh_load(void) {
         }
         if (s->ub_slot >= 15) GLOG("[RED] shader %s: uniform block at buffer slot %d meets the vertex buffer slots", s->key, s->ub_slot);
     }
-    fclose(f);
+    fclose(f); free(tbuf);
     qsort(g_sh, g_nsh, sizeof *g_sh, sh_cmp);
-    snprintf(p, sizeof p, "%s/gl/gl_shaders.metallib", d);
     NSError *err = nil;
-    g_lib = [g_dev newLibraryWithURL:[NSURL fileURLWithPath:@(p)] error:&err];
-    if (!g_lib) GLOG("[RED] shader library failed to load %s: %s", p, err.localizedDescription.UTF8String);
+    if (d && *d) snprintf(p, sizeof p, "%s/gl/gl_shaders.metallib", d);
+    if (d && *d && !access(p, F_OK)) {
+        g_lib = [g_dev newLibraryWithURL:[NSURL fileURLWithPath:@(p)] error:&err];
+        if (!g_lib) GLOG("[RED] shader library failed to load %s: %s", p, err.localizedDescription.UTF8String);
+    } else {
+        int mapped = 0;
+        g_lib = dm_msl_trailer_new_library(g_dev, "gl/gl_shaders.metallib", &mapped, &err);
+        if (mapped && !g_lib) GLOG("[RED] shader library failed to load trailer gl/gl_shaders.metallib: %s", err.localizedDescription.UTF8String);
+        else if (!mapped && d && *d) GLOG("[RED] shader library failed to open %s", p);
+        else if (!mapped) GLOG("[RED] DM_MSL_DIR not set and DM_ROMFS has no gl/gl_shaders.metallib trailer");
+    }
 }
 static const shinfo *sh_find(const char *key, int frag) { shinfo k; memcpy(k.key, key, 16); k.frag = frag; return g_nsh ? bsearch(&k, g_sh, g_nsh, sizeof *g_sh, sh_cmp) : NULL; }
 

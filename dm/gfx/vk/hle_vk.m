@@ -22,6 +22,8 @@
 #include <vulkan/vulkan_vi.h>
 #import <Metal/Metal.h>
 #include <CommonCrypto/CommonDigest.h>
+#include "../msl_mount.h"
+#include <unistd.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <mach-o/getsect.h>
 #include <mach-o/ldsyms.h>
@@ -142,10 +144,14 @@ static id<MTLLibrary> g_lib;
 static int sh_cmp(const void *a, const void *b) { return memcmp(((const shinfo *)a)->key, ((const shinfo *)b)->key, 16); }
 static void sh_load(void) {
     const char *d = getenv("DM_MSL_DIR"); char p[1024];
-    if (!d) { LOG("[vk] [RED] DM_MSL_DIR not set: the Vulkan shader library cannot be found"); return; }
-    snprintf(p, sizeof p, "%s/vk/vk_shaders.tsv", d);
-    FILE *f = fopen(p, "r");
-    if (!f) { LOG("[vk] [RED] cannot open %s (run dm/gfx/tools/vk_shaders.py first)", p); return; }
+    void *tbuf = NULL; int from_tr = 0;
+    FILE *f = dm_msl_open_shader_tsv(d, "vk/vk_shaders.tsv", 0, p, sizeof p, &tbuf, &from_tr);
+    if (!f) {
+        if (d && *d) LOG("[vk] [RED] cannot open %s (run dm/gfx/tools/vk_shaders.py first)", p);
+        else if (from_tr) LOG("[vk] [RED] cannot read the shader table of the RomFS trailer");
+        else LOG("[vk] [RED] DM_MSL_DIR not set and DM_ROMFS has no vk/vk_shaders.tsv trailer");
+        return;
+    }
     char line[4096]; int cap = 0;
     while (fgets(line, sizeof line, f)) {
         if (line[0] == '#' || line[0] == '\n') continue;
@@ -160,12 +166,20 @@ static void sh_load(void) {
             s->res[s->nres++] = (shres){k, (uint8_t)st, (uint8_t)sl, (uint8_t)n, (uint16_t)b};
         }
     }
-    fclose(f);
+    fclose(f); free(tbuf);
     qsort(g_sh, g_nsh, sizeof *g_sh, sh_cmp);   // looked up by key (Super Mario Galaxy creates over 3,000 modules at boot)
-    snprintf(p, sizeof p, "%s/vk/vk_shaders.metallib", d);
     NSError *err = nil;
-    g_lib = [g_dev newLibraryWithURL:[NSURL fileURLWithPath:@(p)] error:&err];
-    if (!g_lib) LOG("[vk] [RED] shader library failed to load %s: %s", p, err.localizedDescription.UTF8String);
+    if (d && *d) snprintf(p, sizeof p, "%s/vk/vk_shaders.metallib", d);
+    if (d && *d && !access(p, F_OK)) {
+        g_lib = [g_dev newLibraryWithURL:[NSURL fileURLWithPath:@(p)] error:&err];
+        if (!g_lib) LOG("[vk] [RED] shader library failed to load %s: %s", p, err.localizedDescription.UTF8String);
+    } else {
+        int mapped = 0;
+        g_lib = dm_msl_trailer_new_library(g_dev, "vk/vk_shaders.metallib", &mapped, &err);
+        if (mapped && !g_lib) LOG("[vk] [RED] shader library failed to load trailer vk/vk_shaders.metallib: %s", err.localizedDescription.UTF8String);
+        else if (!mapped && d && *d) LOG("[vk] [RED] shader library failed to open %s", p);
+        else if (!mapped) LOG("[vk] [RED] DM_MSL_DIR not set and DM_ROMFS has no vk/vk_shaders.metallib trailer");
+    }
 }
 static const shinfo *sh_find(const char *key) { shinfo k; memcpy(k.key, key, 16); return g_nsh ? bsearch(&k, g_sh, g_nsh, sizeof *g_sh, sh_cmp) : NULL; }
 
