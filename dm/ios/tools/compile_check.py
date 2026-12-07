@@ -25,18 +25,26 @@ for toks in lines:
         elif t.endswith(('.c', '.m', '.S')): srcs.append(os.path.normpath(os.path.join(host, t)))
 assert srcs, 'no source files in the compile commands'
 ios_src = os.path.normpath(f'{ios}/Sources')
+fw_src = os.path.normpath(f'{ios}/framework')
 srcs = [s for s in dict.fromkeys(srcs) if not os.path.splitext(s)[0].endswith('_mac') and os.path.dirname(s) != ios_src]
 srcs += sorted(os.path.join(ios_src, f) for f in os.listdir(ios_src) if f.endswith(('.c', '.m')))
-dirs = list(dict.fromkeys(os.path.dirname(s) for s in srcs))
+fw_files = sorted(os.path.join(fw_src, f) for f in os.listdir(fw_src) if f.endswith(('.c', '.m'))) if os.path.isdir(fw_src) else []
+dirs = list(dict.fromkeys(os.path.dirname(s) for s in srcs + fw_files))
 flags = ['-arch', 'arm64', '-miphoneos-version-min=26.0', '-mcpu=apple-m1', '-fobjc-arc', '-O1', '-w'] + defs + [f'-I{d}' for d in incs + dirs]
-def one(s):
-    c = ['xcrun', '-sdk', 'iphoneos', 'clang'] + flags + (['-Dmain=dm_main'] if s == os.path.join(host, 'main.c') else []) + ['-c', s, '-o', '/dev/null']
+def one(s, extra=()):
+    c = ['xcrun', '-sdk', 'iphoneos', 'clang'] + flags + list(extra) + (['-Dmain=dm_main'] if s == os.path.join(host, 'main.c') else []) + ['-c', s, '-o', '/dev/null']
     if s.endswith('.c'): c[4:4] = ['-std=gnu11']
     p = subprocess.run(c, capture_output=True, text=True)
     return s, p.returncode, p.stderr
-bad = 0
-with concurrent.futures.ThreadPoolExecutor(os.cpu_count()) as ex:
-    for s, rc, err in ex.map(one, srcs):
-        if rc: bad += 1; print(f'FAIL {os.path.relpath(s, repo)}\n{err}', file=sys.stderr)
-print(f'iOS compile check: {len(srcs)} files, {bad} failed')
+def run_pass(label, file_list, extra=()):
+    bad = 0
+    with concurrent.futures.ThreadPoolExecutor(os.cpu_count()) as ex:
+        for s, rc, err in ex.map(lambda s: one(s, extra), file_list):
+            if rc: bad += 1; print(f'FAIL ({label}) {os.path.relpath(s, repo)}\n{err}', file=sys.stderr)
+    print(f'iOS compile check ({label}): {len(file_list)} files, {bad} failed')
+    return bad
+bad = run_pass('default', srcs)
+if fw_files:
+    mh_files = [s for s in srcs if os.path.basename(s) in ('hle.c', 'hle_jit.c', 'loader.c', 'hle_vk.m', 'hle_gl.m', 'hle_nvn.c')]
+    bad += run_pass('shell-framework', fw_files + mh_files, ['-D_mh_execute_header=_mh_dylib_header'])
 sys.exit(1 if bad else 0)
