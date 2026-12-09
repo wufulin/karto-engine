@@ -266,21 +266,220 @@ def rewrite_x64_modules(exefs_dir: Path, out_code_dir: Path, tid: str, progress_
     return out_code_dir
 
 
-def ensure_fonts(work_dir: Path) -> Path:
-    font_dir = work_dir / "font"
+CJK_PROBE_CODEPOINTS = (0x4E2D, 0x6587, 0x5B9D, 0x53EF)   # 中 文 宝 可
+
+STANDARD_FONT_CANDIDATES = (
+    r"C:\Windows\Fonts\arialuni.ttf",
+    r"C:\Windows\Fonts\msyh.ttc",
+    r"C:\Windows\Fonts\msjh.ttc",
+    r"C:\Windows\Fonts\Deng.ttf",
+    r"C:\Windows\Fonts\simhei.ttf",
+    r"C:\Windows\Fonts\simsun.ttc",
+    r"C:\Windows\Fonts\YuGothR.ttc",
+    r"C:\Windows\Fonts\malgun.ttf",
+    r"C:\Windows\Fonts\arial.ttf",
+    "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+    "/System/Library/Fonts/Supplemental/Arial.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+)
+
+WIN_LANGID_TO_DM_LANG = {
+    0x0804: "zh-Hans",  # zh-CN
+    0x1004: "zh-Hans",  # zh-SG
+    0x0404: "zh-Hant",  # zh-TW
+    0x0C04: "zh-Hant",  # zh-HK
+    0x1404: "zh-Hant",  # zh-MO
+    0x0411: "ja",
+    0x0412: "ko",
+    0x040C: "fr",
+    0x0C0C: "fr-CA",
+    0x0407: "de",
+    0x040A: "es",
+    0x080A: "es-419",
+    0x0410: "it",
+    0x0413: "nl",
+    0x0419: "ru",
+    0x0416: "pt-BR",
+    0x0816: "pt",
+    0x0809: "en-GB",
+}
+
+
+def map_locale_to_dm_lang(tag: str | None) -> str:
+    """Map an OS locale tag (e.g. zh_CN, zh-Hans-CN, ja_JP) to a Horizon DM_LANG code."""
+    if not tag:
+        return "en-US"
+    norm = tag.split(".", 1)[0].split("@", 1)[0].replace("_", "-").strip().lower()
+    if not norm or norm in ("c", "posix"):
+        return "en-US"
+    if norm.startswith("zh"):
+        if any(tok in norm for tok in ("hant", "-tw", "-hk", "-mo")):
+            return "zh-Hant"
+        return "zh-Hans"
+    if norm.startswith("ja"):
+        return "ja"
+    if norm.startswith("ko"):
+        return "ko"
+    if norm.startswith("fr-ca"):
+        return "fr-CA"
+    if norm.startswith("fr"):
+        return "fr"
+    if norm.startswith("de"):
+        return "de"
+    if norm.startswith("it"):
+        return "it"
+    if norm.startswith("nl"):
+        return "nl"
+    if norm.startswith("ru"):
+        return "ru"
+    if norm.startswith("pt-br"):
+        return "pt-BR"
+    if norm.startswith("pt"):
+        return "pt"
+    if norm.startswith("es-419") or norm.startswith("es-mx") or norm.startswith("es-ar"):
+        return "es-419"
+    if norm.startswith("es"):
+        return "es"
+    if norm.startswith("en-gb"):
+        return "en-GB"
+    return "en-US"
+
+
+def detect_default_dm_lang(explicit: str | None = None) -> str:
+    if explicit and explicit.strip():
+        return explicit.strip()
+    env_lang = os.environ.get("DM_LANG", "").strip()
+    if env_lang:
+        return env_lang
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            lang_id = int(ctypes.windll.kernel32.GetUserDefaultUILanguage())
+            if lang_id in WIN_LANGID_TO_DM_LANG:
+                return WIN_LANGID_TO_DM_LANG[lang_id]
+            primary = lang_id & 0x3FF
+            if primary == 0x04:  # LANG_CHINESE
+                sub = (lang_id >> 10) & 0x3F
+                return "zh-Hans" if sub in (0x02, 0x04) else "zh-Hant"
+            if primary == 0x11:
+                return "ja"
+            if primary == 0x12:
+                return "ko"
+        except Exception:
+            pass
+    import locale
+
+    loc = locale.getlocale()[0] or os.environ.get("LC_ALL") or os.environ.get("LANG")
+    return map_locale_to_dm_lang(loc)
+
+
+def _inspect_ttf(path: Path) -> tuple[bool, bool] | None:
+    """Return (is_hinted, has_cjk) using fontTools, or None if fontTools is unavailable."""
+    try:
+        from fontTools.ttLib import TTCollection, TTFont
+    except ImportError:
+        return None
+    try:
+        if path.suffix.lower() == ".ttc":
+            ttc = TTCollection(path, lazy=True)
+            try:
+                if not ttc.fonts:
+                    return False, False
+                f = ttc.fonts[0]
+                ok_hint = "glyf" in f and "fpgm" in f and "prep" in f
+                cm = f.getBestCmap() or {}
+                return ok_hint, all(cp in cm for cp in CJK_PROBE_CODEPOINTS)
+            finally:
+                for font in ttc.fonts:
+                    font.close()
+        with TTFont(path, lazy=True) as f:
+            ok_hint = "glyf" in f and "fpgm" in f and "prep" in f
+            cm = f.getBestCmap() or {}
+            return ok_hint, all(cp in cm for cp in CJK_PROBE_CODEPOINTS)
+    except Exception:
+        return False, False
+
+
+def _extract_ttc_face0(src: Path, dst: Path) -> bool:
+    try:
+        from fontTools.ttLib import TTCollection
+    except ImportError:
+        return False
+    tmp = dst.with_name(f".{dst.name}.{os.getpid()}.tmp")
+    ttc = TTCollection(src)
+    try:
+        if not ttc.fonts:
+            return False
+        ttc.fonts[0].save(tmp)
+    finally:
+        for font in ttc.fonts:
+            font.close()
+    try:
+        info = _inspect_ttf(tmp)
+        if info is not None and not info[0]:
+            tmp.unlink(missing_ok=True)
+            return False
+        os.replace(tmp, dst)
+        return True
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        return False
+
+
+def ensure_fonts(font_dir: Path, candidates: tuple[str, ...] | list[str] | None = None) -> Path:
+    """Ensure font_dir/standard.ttf is a hinted standalone TrueType font with CJK coverage when available."""
     font_dir.mkdir(parents=True, exist_ok=True)
     std = font_dir / "standard.ttf"
-    if not std.is_file():
-        cands = [
-            Path(r"C:\Windows\Fonts\arialuni.ttf"),
-            Path(r"C:\Windows\Fonts\arial.ttf"),
-            Path("/System/Library/Fonts/Supplemental/Arial Unicode.ttf"),
-            Path("/System/Library/Fonts/Supplemental/Arial.ttf"),
-            Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
-        ]
-        src = find_first([p for p in cands if p.is_file()])
-        if src:
-            shutil.copy2(src, std)
+
+    named = os.environ.get("STD_FONT", "").strip()
+    raw_cands = [Path(named)] if named else [Path(p) for p in (candidates if candidates is not None else STANDARD_FONT_CANDIDATES)]
+    existing_cands = [p for p in raw_cands if p.is_file()]
+
+    std_info = _inspect_ttf(std) if std.is_file() else None
+    if not named and std.is_file() and std_info is not None and std_info[0] and std_info[1]:
+        return font_dir
+
+    selected: Path | None = None
+    selected_cjk = False
+    for cand in existing_cands:
+        info = _inspect_ttf(cand)
+        if info is None:
+            # fontTools unavailable: only standalone .ttf can be copied directly
+            if cand.suffix.lower() != ".ttc":
+                selected = cand
+                selected_cjk = cand.stat().st_size >= 4 * 1024 * 1024
+                break
+            continue
+        is_hinted, has_cjk = info
+        if not is_hinted:
+            continue
+        if selected is None or (has_cjk and not selected_cjk):
+            selected = cand
+            selected_cjk = has_cjk
+            if has_cjk:
+                break
+
+    if selected is None:
+        return font_dir
+
+    if not named and std.is_file():
+        if std_info is not None:
+            if std_info[0] and (std_info[1] or not selected_cjk):
+                return font_dir
+        elif not selected_cjk or std.stat().st_size >= 4 * 1024 * 1024:
+            return font_dir
+
+    if selected.suffix.lower() == ".ttc":
+        _extract_ttc_face0(selected, std)
+    elif not std.is_file() or std.stat().st_size != selected.stat().st_size:
+        tmp = std.with_name(f".{std.name}.{os.getpid()}.tmp")
+        try:
+            shutil.copy2(selected, tmp)
+            os.replace(tmp, std)
+        except Exception:
+            tmp.unlink(missing_ok=True)
+            raise
     return font_dir
 
 
@@ -384,6 +583,7 @@ def pack_output(
     cache_file: Path,
     portable: bool,
     progress_mode: str,
+    default_lang: str = "en-US",
 ) -> Path:
     out_dir.mkdir(parents=True, exist_ok=True)
     emit(progress_mode, {"ev": "step", "step": "pack", "pct": 88, "msg": f"Packing Windows bundle → {out_dir}"})
@@ -432,6 +632,7 @@ def pack_output(
         "aocDir": "aoc" if (out_dir / "aoc").is_dir() else None,
         "saveDir": str(save_dir),
         "pipelineCachePath": str(cache_file),
+        "defaultLang": default_lang,
         "saveCompat": "四端同源 · 与 Mac / iOS / Android (DM_SAVE) 存档互通",
         "disclaimer": "仅限自用 — 由您合法拥有的游戏备份在本地生成，禁止分享或二次分发。",
     }
@@ -449,6 +650,7 @@ set "DM_SAVE={save_dir}"
 set "DM_PIPELINE_CACHE={cache_file}"
 set "DM_AUDIO=1"
 set "DM_OPMODE=1"
+if not defined DM_LANG set "DM_LANG={default_lang}"
 "%ROOT%{out_exe.name}" "%ROOT%code" %*
 """
     (out_dir / "Launch.bat").write_text(bat, encoding="utf-8", newline="\r\n")
@@ -480,6 +682,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     ap.add_argument("--ninja", help="Path to ninja executable")
     ap.add_argument("--glslc", help="Path to glslc shader compiler")
     ap.add_argument("--gfx", choices=("vk", "null"), default="vk", help="Graphics replay backend (default: vk)")
+    ap.add_argument("--lang", help="Default Horizon DM_LANG written to Launch.bat (default: auto-detect host UI language)")
     ap.add_argument("--portable", action="store_true", help="Copy RomFS.img and spv/ instead of hardlinking/junctioning")
     ap.add_argument("--no-build", action="store_true", help="Only inspect/check toolchain without compiling")
     ap.add_argument("--check", action="store_true", help="Print discovered Windows x64 toolchain JSON and exit")
@@ -546,7 +749,8 @@ def main(argv: list[str] | None = None) -> int:
             raise RuntimeError(f"No game profile dm/games/{tid}; pass --experimental if using a provisional profile")
 
     code_dir = rewrite_x64_modules(info["exefs_dir"], work_dir / f"patched_x64_{info['version']}", tid, args.progress)
-    font_dir = info["font_dir"] or ensure_fonts(work_dir)
+    font_dir = ensure_fonts(info["font_dir"] or (work_dir / "font"))
+    default_lang = detect_default_dm_lang(args.lang)
 
     if args.no_build:
         emit(args.progress, {"ev": "done", "pct": 100, "msg": f"Dry check complete for {game_name} ({tid})"})
@@ -573,6 +777,7 @@ def main(argv: list[str] | None = None) -> int:
         cache_file=cache_file,
         portable=args.portable,
         progress_mode=args.progress,
+        default_lang=default_lang,
     )
     return 0
 
