@@ -6,7 +6,9 @@
 #include "nvn_bcdec.h"
 #include <math.h>
 #include <string.h>
+#if defined(__APPLE__) && defined(__BLOCKS__)
 #include <dispatch/dispatch.h>
+#endif
 #include <unistd.h>
 
 enum { R8Unorm = 10, R8Snorm = 12, RG8Unorm = 30, RG8Snorm = 32, RGBA8Unorm = 70, RGBA8Unorm_sRGB = 71, RGB9E5Float = 93, RGBA16Float = 115 };
@@ -96,6 +98,7 @@ int nvn_bc_decode_par(uint32_t f, const uint8_t *src, size_t pitch, uint32_t w, 
     uint32_t pf; int bpp; if (!nvn_bc_unpacked(f, &pf, &bpp)) return -1;
     uint32_t rows = (h + 3) / 4;
     if ((uint64_t)w * h < 256 * 256 || rows < 32) return nvn_bc_decode(f, src, pitch, w, h, dst, dpitch);
+#if defined(__APPLE__) && defined(__BLOCKS__)
     long ncpu = sysconf(_SC_NPROCESSORS_ONLN); if (ncpu < 1) ncpu = 1; if (ncpu > 16) ncpu = 16;
     uint32_t per = (rows + (uint32_t)ncpu * 4 - 1) / ((uint32_t)ncpu * 4); if (per < 16) per = 16;
     uint32_t bands = (rows + per - 1) / per;
@@ -104,4 +107,7 @@ int nvn_bc_decode_par(uint32_t f, const uint8_t *src, size_t pitch, uint32_t w, 
         nvn_bc_decode(f, src + (size_t)r0 * pitch, pitch, w, bh, dst + (size_t)y0 * dpitch, dpitch);
     });
     return 0;
+#else
+    return nvn_bc_decode(f, src, pitch, w, h, dst, dpitch);
+#endif
 }

@@ -72,6 +72,7 @@ list(REMOVE_ITEM HOST_C ${DM}/host/hle_movie_avc.c ${DM}/host/hle_movie_av1.c)  
 list(REMOVE_ITEM HOST_C ${DM}/host/hle_cheats.c)
 # Graphics: the NVN interface layer and texture code (the Metal replay layer, the Vulkan and GL layers are Objective-C on Metal: backend_*.c stand in)
 file(GLOB GFX_C ${DM}/gfx/*.c ${DM}/gfx/nvn/*.c ${DM}/gfx/tex/*.c)
+list(FILTER GFX_C EXCLUDE REGEX "/nvn_bcdec\\.c$")
 file(GLOB_RECURSE VPX_C ${DM}/third_party/libvpx/*.c)
 
 # The NVN replay: gfx_vk.c (Vulkan) by default; -DDM_GFX=null builds gfx_null.c (no GPU: submissions completed on the CPU, nothing drawn)

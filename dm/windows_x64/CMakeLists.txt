@@ -60,6 +60,7 @@ list(REMOVE_ITEM HOST_C
   ${DM}/host/hle_movie_av1.c
   ${DM}/host/hle_cheats.c)
 file(GLOB GFX_C ${DM}/gfx/*.c ${DM}/gfx/nvn/*.c ${DM}/gfx/tex/*.c)
+list(FILTER GFX_C EXCLUDE REGEX "/nvn_bcdec\\.c$")
 file(GLOB_RECURSE VPX_C ${DM}/third_party/libvpx/*.c)
 list(FILTER VPX_C EXCLUDE REGEX "/arm/|arm_cpudetect\\.c$")
 
