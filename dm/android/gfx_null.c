@@ -100,7 +100,8 @@ void mtl_drain(void) {}
 
 // ---- Presents: paced to the window's period, so the game's frame loop runs at its own rate ----
 static uint64_t g_pace_per; static int g_pace_due;   // the period of the present mtl_present_pace sleeps after (both on the replay thread)
-uint64_t mtl_present(const tex_t *t, double period_s, const int crop[4]) {
+uint64_t mtl_present(const tex_t *t, double period_s, const int crop[4], uint64_t *copy) {
+    if (copy) *copy = 0;
     g_pace_per = period_s > 0 ? (uint64_t)(period_s * 1e9) : 16666667ull; g_pace_due = 1;
     void front_android_present(const tex_t *t, const int crop[4]); front_android_present(t, crop);
     return atomic_fetch_add(&g_presents, 1) + 1;
@@ -114,6 +115,7 @@ void mtl_present_pace(void) {   // out of g_sub_mu (nvn_obj.h)
     next += g_pace_per;
 }
 void mtl_present_wait(uint64_t ticket) { (void)ticket; }
+void mtl_present_wait_texture(uint64_t ticket, uint64_t copy) { (void)ticket; (void)copy; }
 void mtl_present_flush(void) {}
 double mtl_presented_time(uint64_t n) { (void)n; return 0; }
 int mtl_display_hz(void) { return 60; }
@@ -157,7 +159,17 @@ int mtl_pso_prebuild_tool(void) { return 0; }
 // ---- Statistics the interface layer reads for its log lines: nothing measured ----
 void mtl_vbuf_stats(uint64_t *a, uint64_t *b, uint64_t *c, uint64_t *d, uint64_t *e, uint64_t *f) { *a = *b = *c = *d = *e = *f = 0; }
 void mtl_stats(uint64_t *passes, uint64_t *draws) { *passes = *draws = 0; }
-void mtl_args_stats(uint64_t *a, uint64_t *b) { *a = *b = 0; }
+void mtl_args_stats(uint64_t *a, uint64_t *b, uint64_t *c) { *a = *b = *c = 0; }
+void mtl_set_samp_pool_n(int n) { (void)n; }
+void mtl_dispatch_barrier_stats(uint64_t *g, uint64_t *c, uint64_t *u, uint64_t *n) { *g = *c = *u = *n = 0; }
+void mtl_tf_stats(uint64_t v[4]) { memset(v, 0, 4 * sizeof(uint64_t)); }
+void mtl_gsb_stats(uint64_t *n, uint64_t *bytes) { *n = *bytes = 0; }
+void mtl_tex_linear_cpu_written(const tex_t *t) { mtl_tex_cpu_written(t); }
+void mtl_pool_replace(const void *const *del, int ndel, const void *const *add, const uint64_t *size, int nadd) {
+    for (int i = 0; i < ndel; i++) mtl_pool_del(del[i]);
+    for (int i = 0; i < nadd; i++) mtl_pool_add(add[i], size[i]);
+}
+void dm_gfx_bufsnap(const char *key, uint64_t a, size_t n, const char *path) { (void)key; (void)a; (void)n; (void)path; }
 void mtl_use_stats(uint64_t *a, uint64_t *b) { *a = *b = 0; }
 uint64_t mtl_ds_omit(void) { return 0; }
 uint64_t mtl_drawable_ns_take(void) { return 0; }

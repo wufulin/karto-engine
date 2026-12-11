@@ -24,8 +24,11 @@ struct mav1 { int unused; };
 mav1 *mav1_new(void) { return (mav1 *)calloc(1, sizeof(mav1)); }
 void mav1_free(mav1 *a) { free(a); }
 void mav1_reset(mav1 *a) { (void)a; }
-int mav1_decode(mav1 *a, const uint8_t *data, size_t n, mav1_picture *out) {
-    (void)a; (void)data; (void)n; (void)out; return 0;
+int mav1_decode(mav1 *a, const uint8_t *data, size_t n, int64_t ts, mav1_picture *out) {
+    (void)a; (void)data; (void)n; (void)ts; (void)out; return 0;
+}
+int mav1_next(mav1 *a, int drain, mav1_picture *out) {
+    (void)a; (void)drain; (void)out; return 0;
 }
 const char *mav1_backend(const mav1 *a) { (void)a; return "null"; }
 int mav1_av1c(const uint8_t *obu, size_t n, uint8_t c[4], int *w, int *h) {

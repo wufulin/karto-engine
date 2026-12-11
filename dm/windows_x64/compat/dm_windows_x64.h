@@ -329,6 +329,12 @@ typedef int *thread_state_t, *thread_info_t, *vm_region_info_t, *task_info_t;
 #define THREAD_BASIC_INFO_COUNT 10
 #define THREAD_EXTENDED_INFO 5
 #define THREAD_EXTENDED_INFO_COUNT 40
+#define THREAD_IDENTIFIER_INFO 4
+#define THREAD_IDENTIFIER_INFO_COUNT 6
+typedef struct { uint64_t thread_id, thread_handle, dispatch_qaddr; } thread_identifier_info_data_t;
+#define THREAD_STANDARD_POLICY 1
+#define THREAD_STANDARD_POLICY_COUNT 0
+typedef struct { int no_data; } thread_standard_policy_data_t;
 #define VM_REGION_BASIC_INFO_64 9
 #define VM_REGION_BASIC_INFO_COUNT_64 9
 #define TASK_VM_INFO 22
@@ -351,7 +357,7 @@ static inline kern_return_t mach_port_deallocate(mach_port_t t, mach_port_t p) {
 kern_return_t vm_read_overwrite(mach_port_t task, vm_address_t addr, vm_size_t size, vm_address_t data, vm_size_t *out);
 kern_return_t vm_allocate(mach_port_t task, vm_address_t *addr, vm_size_t size, int flags);
 kern_return_t vm_deallocate(mach_port_t task, vm_address_t addr, vm_size_t size);
-typedef struct { vm_prot_t protection, max_protection; } vm_region_basic_info_data_64_t;
+typedef struct { vm_prot_t protection, max_protection; int shared, reserved; } vm_region_basic_info_data_64_t;
 kern_return_t vm_region_64(mach_port_t t, vm_address_t *a, vm_size_t *s, int f, vm_region_info_t i, mach_msg_type_number_t *n, mach_port_t *o);
 #define mach_vm_region(t, a, s, f, i, n, o) vm_region_64(t, (vm_address_t *)(a), (vm_size_t *)(s), f, i, n, o)
 typedef struct { struct { int seconds, microseconds; } user_time, system_time; int cpu_usage, policy, run_state, flags, suspend_count, sleep_time; } thread_basic_info_data_t;

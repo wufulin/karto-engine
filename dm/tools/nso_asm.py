@@ -4,6 +4,10 @@ import os
 def B(frm, to):
     off = to - frm; assert -(1 << 27) <= off < (1 << 27) and off % 4 == 0
     return 0x14000000 | ((off >> 2) & 0x3FFFFFF)
+def BL(frm, to): return B(frm, to) | 0x80000000
+def CBNZW(t, frm, to):   # cbnz wt, to
+    off = to - frm; assert -(1 << 20) <= off < (1 << 20) and off % 4 == 0
+    return 0x35000000 | (((off >> 2) & 0x7FFFF) << 5) | t
 def STP(t, t2, n, off): return 0xA9000000 | (((off // 8) & 0x7F) << 15) | (t2 << 10) | (n << 5) | t
 def LDP(t, t2, n, off): return 0xA9400000 | (((off // 8) & 0x7F) << 15) | (t2 << 10) | (n << 5) | t
 def STP_PRE(t, t2, n, off): return 0xA9800000 | (((off // 8) & 0x7F) << 15) | (t2 << 10) | (n << 5) | t
@@ -12,6 +16,7 @@ def STUR(t, n, off): return 0xF8000000 | ((off & 0x1FF) << 12) | (n << 5) | t   
 def LDUR(t, n, off): return 0xF8400000 | ((off & 0x1FF) << 12) | (n << 5) | t   # ldur xt,[xn,#off]
 def LDRX(t, n, imm12=0): return 0xF9400000 | (imm12 << 10) | (n << 5) | t
 def STRX(t, n, imm12=0): return 0xF9000000 | (imm12 << 10) | (n << 5) | t
+def MOVX(dd, m): return 0xAA0003E0 | (m << 16) | dd   # mov xd, xm (orr xd, xzr, xm)
 # The base of the thread slots. Apple: mrs xt, tpidrro_el0 (the pthread TSD). Android (DM_TARGET=android): mov xt, x18, the slot block the host points x18 at
 # (dm.h dm_slot_get; Linux preserves x18, and every guest use of x18 is rewritten to slot K18, so the guest never changes it)
 TARGET = os.environ.get('DM_TARGET', 'apple')

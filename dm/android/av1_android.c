@@ -109,7 +109,7 @@ static void send_out(mav1 *a) {   // the decoder's finished pictures to the read
         return;
     }
 }
-int mav1_decode(mav1 *a, const uint8_t *data, size_t n, mav1_picture *out) {
+int mav1_decode(mav1 *a, const uint8_t *data, size_t n, int64_t pts, mav1_picture *out) {
     if (!a->seq) { if (!has_seq_header(data, n)) return 0; a->seq = 1; }
     if (!a->mc && !open_codec(a)) return -1;
     int queued = 0;
@@ -118,7 +118,7 @@ int mav1_decode(mav1 *a, const uint8_t *data, size_t n, mav1_picture *out) {
         if (i < 0) { send_out(a); continue; }
         size_t cap = 0; uint8_t *b = AMediaCodec_getInputBuffer(a->mc, (size_t)i, &cap);
         if (!b || cap < n) { if (!a->red++) LOG("[RED] movie: AV1 temporal unit of %zu bytes over the decoder's %zu", n, cap); AMediaCodec_queueInputBuffer(a->mc, (size_t)i, 0, 0, 0, 0); return -1; }
-        memcpy(b, data, n); AMediaCodec_queueInputBuffer(a->mc, (size_t)i, 0, n, 0, 0); queued = 1;
+        memcpy(b, data, n); AMediaCodec_queueInputBuffer(a->mc, (size_t)i, 0, n, (uint64_t)pts, 0); queued = 1;
     }
     if (!queued) { if (!a->red++) LOG("[RED] movie: the AV1 decoder took no input for 2 s"); return -1; }
     send_out(a);
@@ -130,6 +130,17 @@ int mav1_decode(mav1 *a, const uint8_t *data, size_t n, mav1_picture *out) {
     if (!a->nq) { pthread_mutex_unlock(&a->mu); return 0; }
     free(a->cur.buf); a->cur = a->q[0]; memmove(a->q, a->q + 1, --a->nq * sizeof a->q[0]);
     pthread_mutex_unlock(&a->mu);
-    *out = (mav1_picture){a->cur.buf, a->cur.buf + (size_t)a->cur.w * a->cur.h, (size_t)a->cur.w, (size_t)a->cur.w, a->cur.w, a->cur.h, a->cur.h >= 720 ? 2 : 1, 0};
+    *out = (mav1_picture){a->cur.buf, a->cur.buf + (size_t)a->cur.w * a->cur.h, (size_t)a->cur.w, (size_t)a->cur.w, a->cur.w, a->cur.h, a->cur.h >= 720 ? 2 : 1, 0, pts};
+    return 1;
+}
+int mav1_next(mav1 *a, int drain, mav1_picture *out) {
+    (void)drain;
+    if (!a || !a->mc) return 0;
+    send_out(a);
+    pthread_mutex_lock(&a->mu);
+    if (!a->nq) { pthread_mutex_unlock(&a->mu); return 0; }
+    free(a->cur.buf); a->cur = a->q[0]; memmove(a->q, a->q + 1, --a->nq * sizeof a->q[0]);
+    pthread_mutex_unlock(&a->mu);
+    *out = (mav1_picture){a->cur.buf, a->cur.buf + (size_t)a->cur.w * a->cur.h, (size_t)a->cur.w, (size_t)a->cur.w, a->cur.w, a->cur.h, a->cur.h >= 720 ? 2 : 1, 0, 0};
     return 1;
 }

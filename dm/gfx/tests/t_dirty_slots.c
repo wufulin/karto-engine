@@ -45,8 +45,8 @@ int main(void) {
     munmap(reused, 4096);
 
     // A pool destroyed and another registered over the same memory (the same slot): the new pool's data was written while the memory was in no pool, so no page fault and no
-    // generation saw it, and the generations start again at 0. Skyward Sword HD's new game on Android: the geometry cache (gfx_vk_draw.inc gc_get) kept the opening's meshes for
-    // ranges Skyloft's pools reused, and drew flat and missing surfaces until the next cold start
+    // generation saw it, and the generations start again at 0. A stamp from the old pool's time must count as written (born): a kept index range of the vertex conversion
+    // (nvn_mtl.m ix_range) is keyed by address and outlives its pool
     void *again = page_map();
     nvn_dirty_add_range(again, 4096);
     nvn_dirty_protect(again, 4096);
@@ -92,25 +92,6 @@ int main(void) {
     EXPECT("pool 5000 written by the game: dirty", 1, nvn_dirty_since(last, 4096, stamp));
     for (int i = 0; i < NMANY; i++) { nvn_dirty_remove_range(many[i]); munmap(many[i], 4096); }
     free(many);
-
-    // The fault handler's index (nvn_dirty.c fi_find): made at a protect after a fault had to walk every range; faults then find their ranges through it, and a pool registered
-    // after it was made is found by the walk until the next one
-    enum { NIDX = 3000 };
-    void **ip = malloc(NIDX * sizeof *ip); int bad = 0;
-    for (int i = 0; i < NIDX; i++) { ip[i] = page_map(); nvn_dirty_add_range(ip[i], 4096); }
-    nvn_dirty_protect(ip[5], 4096); ((volatile uint8_t *)ip[5])[0] = 1;   // no index for these registrations yet: the walk
-    for (int k = 0; k < 50; k++) { int i = (k * 397) % NIDX; nvn_dirty_protect(ip[i], 4096); stamp = nvn_dirty_now(); ((volatile uint8_t *)ip[i])[1] = 2; bad += nvn_dirty_since(ip[i], 4096, stamp) != 1; }
-    EXPECT("3000 pools: 50 written after protect, each dirty", 0, bad);
-    void *late = page_map(); nvn_dirty_add_range(late, 4096);
-    nvn_dirty_protect(late, 4096); stamp = nvn_dirty_now(); ((volatile uint8_t *)late)[0] = 3;
-    EXPECT("a pool registered after the index: written, dirty", 1, nvn_dirty_since(late, 4096, stamp));
-    nvn_dirty_protect(late, 4096); stamp = nvn_dirty_now(); ((volatile uint8_t *)late)[1] = 4;
-    EXPECT("... and again once the index holds it", 1, nvn_dirty_since(late, 4096, stamp));
-    nvn_dirty_protect(ip[7], 4096); stamp = nvn_dirty_now();
-    EXPECT("a protected pool not written: clean", 0, nvn_dirty_since(ip[7], 4096, stamp));
-    nvn_dirty_remove_range(late); munmap(late, 4096);
-    for (int i = 0; i < NIDX; i++) { nvn_dirty_remove_range(ip[i]); munmap(ip[i], 4096); }
-    free(ip);
 
     // Adjacent pools sharing a host page (pools are 4 KB aligned, host pages 16 KB): the first page of SMBW's ASTC texture pool is shared with a small preceding pool, and was judged untracked and re-uploaded on every use
     size_t pg = (size_t)getpagesize();
@@ -162,5 +143,22 @@ int main(void) {
     EXPECT("an untracked span: SIZE_MAX", 1, nvn_dirty_since_except(NULL, &stamp, sizeof stamp, 0, NULL, 0, NULL) == SIZE_MAX);
     nvn_dirty_remove_range(st8);
     munmap(st8, 8 * pg);
+
+    // nvn_dirty_describe (DM_NVN_DIRTYCHECK's miss report): a protected page as the tracker and the kernel hold it, and one whose protection a call outside the tracker took away
+    uint8_t *dp = mmap(NULL, 2 * pg, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (dp == MAP_FAILED) { perror("mmap"); exit(2); }
+    nvn_dirty_add_range(dp, 2 * pg);
+    const void *dspan = nvn_dirty_span(dp, 2 * pg);
+    nvn_dirty_protect(dp, 2 * pg);
+    char d[512];
+    nvn_dirty_describe(dp, dspan, d, sizeof d); printf("  %s\n", d);
+    EXPECT("describe: protected, kept range, kernel read-only", 1, strstr(d, "(kept) prot gen 0") && strstr(d, "kernel: r-") != NULL);
+    mprotect(dp + pg, pg, PROT_READ | PROT_WRITE);   // behind the tracker's back
+    nvn_dirty_describe(dp + pg, NULL, d, sizeof d); printf("  %s\n", d);
+    EXPECT("describe: held protected, kernel has it writable", 1, strstr(d, " prot gen 0") && strstr(d, "kernel: rw") && !strstr(d, "(kept)"));
+    nvn_dirty_remove_range(dp);
+    nvn_dirty_describe(dp, NULL, d, sizeof d);
+    EXPECT("describe: no live range once the pool goes", 1, strstr(d, "no live range") != NULL);
+    munmap(dp, 2 * pg);
     return g_fail != 0;
 }

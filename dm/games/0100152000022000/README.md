@@ -4,23 +4,22 @@ Updates 4.0.0 (v1441792) and 4.0.1 (v1507328) over the base game, SDK 4.4.0, the
 
 The 4.0.1 build has the same `subsdk0` and `sdk` build IDs as 4.0.0 and a different `main` build ID. This profile has no build-specific function patches. [A 4.0.1 iPhone report](https://github.com/seedds/nxnative/issues/281) covers the title, menus and a complete three-lap Grand Prix race after the shared notification-wait fix. A second 4.0.1 build from current upstream, with Booster Course DLC and a derived profile, completed a full race on an iPhone 15 Pro Max (iOS 27.0.1) and on a Mac. The registered profile's combined shader tables and Mac build passed shader and pipeline prebuild checks; gameplay on a build made from this registered profile has not yet been tested. A build from the registered profile needs both update NSPs in the input folder.
 
-On Android it plays two 50cc races at 60 fps on a Pixel 9 Pro XL, steered by the game's Smart Steering, and races were steered by hand on a Galaxy Z Fold 8; on a Moto Razr Plus 2023 (Adreno 730) at about 45 fps, since a crash at every course load was fixed; on a OnePlus Pad 3 (Adreno 830) at 60 fps ([Android](#android)).
-
 Brought up on the Mac from 4.0.0: boot, the title with its demo race, the Mii pick, the menus (their movie previews play), a 50cc Grand Prix race at Mario Kart Stadium to its results, and a second boot that loads the save. 60 fps (p50 16.7 ms), sound; about 2.4 GB resident and 1.26 GB of Metal allocations in the race, flat over minutes.
 
 ## What it needs
 
 | Setting | Where | Why |
 |---|---|---|
-| `render_cond on` | [`game.tsv`](game.tsv) | the race records `SetRenderEnableConditional` as a course loads: evaluated at replay, as on the GPU (drawn anyway, the same race route at the same frames looked the same; evaluated is NVN's behaviour) |
 | 4 GB layout: `mem_reserve 0x100000000`, `mem_alias 0x10000000`, `mem_stack 0x10000000`, `app_pool 0xCD500000` | `game.tsv` | no virtual address memory: the game sets a 3.03 GB heap (pool − 64 MB) in the 3.25 GB heap region |
 | `sys_resource 0x0` | `game.tsv` | the NPDM declares 0 MB of system resource: `IsVirtualAddressMemoryEnabled` is false, as on Horizon |
 | `modules main subsdk0 sdk` | `game.tsv` | every module `main` imports from |
 | `shader_groups` (`/MapObj/`, `/Course/`, `/UI/`, `/Kart/`, `/Driver/`, …) | `game.tsv` | the shader split's groups; see [Files and shaders](#files-and-shaders) |
 
+Render conditions, which the host evaluates for every game ([Conditional rendering evaluated at replay](../../../docs/reference/rendering.md#conditional-rendering-evaluated-at-replay); until 2026-11-12 the profile key `render_cond`): the race records `SetRenderEnableConditional` as a course loads: evaluated at replay, as on the GPU (drawn anyway, the same race route at the same frames looked the same; evaluated is NVN's behaviour).
+
 ## Miis
 
-The game builds Mii heads from the console's MiiModel system data, starting at boot for the title's demo race, and lists the six default Miis for its "Select a Mii". Firmware content is not the host's to ship, so Mii heads draw nothing while bodies and favourite colours show.
+The game builds Mii heads from the console's MiiModel system data, starting at boot for the title's demo race, and lists the six default Miis for its "Select a Mii". Firmware content is not the host's to ship, so without the player's own archive Mii heads draw nothing while bodies and favourite colours show.
 
 - **Current: the Mii database** (`hle_mii.c`). The first boot logged `[RED] sf: the game connects to service mii:e … mii:u itself`, then aborted: `nn::mii::Database` keeps an `IDatabaseService` of the mii service at +0 (`Database::Initialize`, `sdk+0x1c5664`), and `AppendMii` / `ShowMiiEdit` start the MiiEdit applet. The host takes over the public methods: a console with no Mii of its own (an empty database: no index, nothing to update) that still has the six default Miis every console has. The game asks for those with `Get(…, 6, SourceFlag 2)` and never reads the count (`main+0x81e954`): its boot-time list of Mii icons (`main+0x419dc8`) builds a head model for each of the six, and zeroed entries failed the model's `CharInfoAccessor::IsValid` (`CharModel::Initialize` returned 0xd67e, `main+0x8f15b0`) and crashed at `main+0x8f152c`. A CharInfo the host builds is the default Mii's parameters with Switch common colours, a create ID with version 4 and variant bits (fixed per default Mii, so a saved choice finds the same Mii; fresh for `BuildRandom`, which the title's demo race calls for 12 racers) and the nickname "no name"; every field is within `CharInfoRaw::Verify`'s ranges (`sdk+0x1b68c8`). The Mii editor is cancelled (0xE7E, which `ShowMiiEdit` itself treats as success).
 - **Current: the MiiModel stand-in** (`dm_mii_standin` in `hle_mii.c`, mounted by `hle_fs.c` `MountSystemData`; any other system data answers "target not found"). The game aborted in `fs::detail::GetFileSystemProxyServiceObject` under `fs::QueryMountSystemDataCacheSize` (`main+0x8f23bc`): it mounts system data 0100000000000802, MiiModel, as `MiiResource:` and reads `NXTexture{Low,Mid}{Linear,SRGB}.dat` and `Shape{Mid,High}.dat` whole; the SDK's Mii rendering is linked into `main` (`main+0x8f1400`–`+0x8fc000`). The host writes a stand-in of the same layout with every part empty. The layout as the code reads it:
@@ -43,7 +42,7 @@ The game builds Mii heads from the console's MiiModel system data, starting at b
 ## Rendering
 
 - **Resolved: a 2D array in a cube slot.** As a race loads, the game binds a one-layer 2D array (format 0x44) at slot 10 of two pixel shaders that declare a cube there, and it was bound as is (`texture type mismatch … declares slot 10 as Metal type 5, texture … is type 3`). The zero cube is now bound for a 2D array of fewer than six layers in a cube slot (`tex_fit`).
-- The race records conditional rendering as a course loads; `render_cond on` evaluates it at replay.
+- The race records conditional rendering as a course loads; the host evaluates it at replay.
 
 ## Files and shaders
 
@@ -61,52 +60,10 @@ The game builds Mii heads from the console's MiiModel system data, starting at b
 - From a fresh save, L+R at the title opens "Select a Mii" (Right, A takes the first default Mii).
 - 2P: from a save past the Mii pick, L+R at the title, Down, A (2P), A (Grand Prix), A (50cc) opens the controller applet; 1.5–4 s between presses, or the menu fades drop them. Headless runs report one player; two players need a second controller.
 
-## Android
-
-Played on a Google Pixel 9 Pro XL (Mali-G715, Android 16) on 2026-11-10, from `main` at `0d83f7df`, as a game app (`build_android_from_nsp.py --game-apk`), with adb button input:
-
-- **The build:** the folder held the base game and 4.0.1 (v1507328), not 4.0.0, so the packing script used a profile derived from 4.0.1, with 4.0.1's own shaders: 29,651, all translated for Vulkan, none failed. The RomFS (12.1 GB) went beside the APK, as the app's OBB file.
-- **Played:** from a new save: boot, the title and its demo race, L+R, Select a Mii (the six default Miis, their heads blank as on the Mac; see [Miis](#miis)), the menus with their movie previews, then Grand Prix, 50cc, Mario in the Standard Kart and the Mushroom Cup. Mario Kart Stadium's three laps, won (1st).
-- **The steering:** the game's Smart Steering, on by default (the kart's antenna), with accelerate held over adb; no Auto-Accelerate switch was found on the kart screen.
-- **Steered by hand:** the project's owner steered Mario Kart 8 Deluxe races by hand on their own Samsung Galaxy Z Fold 8 (2026-11-11) and reports that the steering controls work as expected. No frame times, log or sound check were taken from that run.
-- **Save:** six save commits by the end of the race. After the app was stopped and started again, L+R at the title went straight to the main menu with no Mii pick, so the save loaded. A second race from there was won too (15 points).
-- **Frame rate:** 60 fps. Over each race the median frame time was 16.6 ms, with a p95 of about 20 ms. The worst 30 s was 56.6 fps on the first start (pipelines building, and the results menu after the race) and 59.1 on the second. GPU 9–11 ms a frame, 600–740 draws (1,262 at most), about 10 ms of replay CPU; on the title, GPU about 11 ms.
-- **Memory:** 4.3–4.4 GB resident, against 2.4 GB on the Mac: the Mali-G715 has no BC textures, so they are decoded on the CPU.
-- **Sound:** 390 s of the audio renderer's stereo output from the cold start through the second race (`DM_AUDIO_DUMP`), as long as the run took: −26 to −37 dBFS, spectra like music, no clipping. 3 underruns on the first start, in the menus; none on the second.
-- **Red lines:** two, from the title on. Nothing wrong showed on screen; the picture was not compared with the Mac.
-  - `[vk] a GPU block encoder draws into a BC texture decoded on the CPU (format 137): only BC4 and BC5 are decoded on the GPU, the pass draws into the decoded image`: a GPU without BC textures only (Mali, Xclipse).
-  - `[vk] texture view in format 107 over an image of format 37, which lists only its own and its sRGB twin …: read in the image's format`.
-- **Pipelines:** 2,290 draws on the first start and 481 on the second were left out while their pipelines built in the background.
-- **Not tried:** items used by hand, other cups and courses, 100cc and up, other Mali devices.
-
-On a Moto Razr Plus 2023 (Adreno 730, Qualcomm driver V@0615.98, Vulkan 1.1, Android 16) on 2026-11-10, the same game app:
-
-- **The title and menus:** 60 fps (p50 16.6 ms, p95 18.9 ms), GPU about 8 ms a frame, 1.8–1.9 GB resident with the BC textures native (the Pixel was at 2.1 GB on the title). The Mii pick and the menus through the cup select worked.
-- **Resolved: every course load crashed**, until [#243](https://github.com/enjoyerofslop/droidplay-core/pull/243): `CRASH sig=11 addr=0x4 pc=…(vulkan.adreno.so+0x16ff5c)` on the replay thread, in `vkCmdEndRenderPass` (`rp_end`). The title's demo race crashed at about frame 2,100 in every boot, and a 50cc race as Mario Kart Stadium loaded. The pass: one full-screen draw, colour slots 0–2 empty and an A2B10G10R10 target alone in slot 3, 480×270 to 640×360 with the dynamic resolution. A scratch target in slot 0 stops it: [A render pass with colour slot 0 empty hangs or crashes Qualcomm's Adreno driver](../../../docs/reference/rendering.md#a-render-pass-with-colour-slot-0-empty-hangs-or-crashes-qualcomms-adreno-driver-android).
-- **With the fix** (a game app from `main` 0d83f7df with #243's change, no switches; 2026-11-11):
-  - the demo race played through to the title again;
-  - a 50cc Grand Prix race at Mario Kart Stadium ran to its results (5th, Smart Steering with accelerate held over adb);
-  - the save loaded after a cold start, with no Mii pick.
-- **Frame rate in the race:** about 45 fps (median frame 22.1 ms, p95 30.6 ms, worst 30 s 42.7 fps), against 60 on the title and menus. The GPU takes 10.9 ms a frame and the replay's CPU 19 ms (the Pixel's: 10 ms), with about 760 draws, so the race is CPU-bound on this phone. Thermal status 0.
-- **Memory:** 1.6 GB resident in the race with the BC textures native, against the Pixel's 4.3 GB.
-- **Sound:** 613 s from boot through the race (`DM_AUDIO_DUMP`), stereo, −26 to −40 dBFS, no clipping, 0 underruns.
-- **Red lines:** none. The Pixel's two came in its first 5 s, so both are Mali's only.
-
-On a OnePlus Pad 3 (Snapdragon 8 Elite, Adreno 830 with Qualcomm's driver 0x8032004a, Vulkan 1.3.284, Android 16) on 2026-11-11, a game app from `main` e8feb01a (with #243), no switches. Two launches, about 17 minutes:
-
-- **Played:** boot, two of the title's demo races, the Mii pick, the menus, then Grand Prix, 50cc, Mario in the Standard Kart and the Mushroom Cup. Mario Kart Stadium and Water Park ran to their results: 9th and 7th, with Smart Steering and accelerate held over adb (the hold ran out once near each race's end). After a cold start, L+R at the title went to the main menu with no Mii pick, so the save loaded.
-- **#243's scratch target in slot 0:** on, since the log names Qualcomm's driver (driver ID 8). 35,544 render passes of the first launch's 52,201 frames got it, about one a frame in a race; its targets were 512×512 and 1024×512. No course load crashed.
-- **Frame rate:** 60 fps.
-  - Title, menus and demo races: every log window's median frame time 16.6–17.5 ms, GPU about 7.4 ms.
-  - The races: median frame time 16.7 ms at Mario Kart Stadium and 17.1 ms at Water Park; window medians up to 19.0 ms, p95 about 23–25 ms, worst 30 s about 56.5 fps.
-  - GPU 7.2–9.7 ms a frame (median 8.2 and 8.6 ms), NVN submit+present about 9.5 ms.
-- **Memory:** 2.6 GB at most in the log's resident count (1.8 GB on the title), 2.65 GB PSS at the second race's results, with the BC textures native. The Razr: 1.6 GB; the Pixel: 4.3 GB; the Mac: 2.4 GB.
-- **Sound:** stereo. One underrun in the first launch, three at the second's boot. A `DM_AUDIO_DUMP` holds sound.
-- **Red lines:** none in either launch.
-- **The picture:** the courses, karts, items and HUD looked right in screenshots; not compared with the Mac. Mario looked black and glossy at the first race's results: the Blooper's ink. The second race showed the same look while he was inked, and he was clean at its results.
-
 ## Found on this game
 
+- [Offline HTML startup overflows a small guest stack](../../../docs/reference/services.md#offline-html-startup-overflows-a-small-guest-stack): the Info screen (main menu, bottom row) crashed on 4.0.1. Checked on the Mac with 4.0.0 (2026-11-13): the page (`htmlcontents.htdocs/html/USen/index.html`) shows, B closes it (exit reason 1), it opens again and the menu takes input after.
+- [Offline pages moved by the Switch browser's focus navigation](../../../docs/reference/services.md#offline-pages-moved-by-the-switch-browsers-focus-navigation) (resolved): the Info page's D-pad and A did nothing (its entries are `tabindex` elements the Switch browser's spatial navigation moves), its clicks threw on `window.nx.playReport`, its footer icon drew as an empty square, and after a subpage B no longer closed it. Checked on the Mac with 4.0.0 (2026-11-13): the D-pad moves through Driving Techniques, Items and Battle with the page's own wraps, A opens each, the Items grid moves both ways, B goes back and from the index closes the page (exit reason 1), and the menu takes input after. The page's sounds (`nx.playSystemSe`) stay silent.
 - **Display sleep during controller play on the Mac (resolved, player-confirmed):** [Mac display sleep during controller play](../../../docs/reference/services.md#mac-display-sleep-during-controller-play).
 - **Resolved in the sanitizer audit:** [Unaligned command headers during layout probing](../../../docs/reference/audio.md#unaligned-command-headers-during-layout-probing), reproduced with the SDK 4 command-list fixture.
 
@@ -126,5 +83,4 @@ General host changes first needed here; each applies to every game:
 
 ## Open
 
-- On the Moto Razr Plus 2023 (Adreno 730) a race runs at about 45 fps: the replay takes 19 ms of CPU a frame, against 10 ms on the Pixel 9 Pro XL ([Android](#android)).
-- Mii heads draw nothing: the host ships no MiiModel firmware data (the player README notes "no Mii heads").
+- Mii heads draw nothing unless the player supplies their console's MiiModel archive (`0100000000000802`) under `DM_SYSTEM_DIR` ([A console's own Mii database and system data](../../../docs/reference/services.md#a-consoles-own-mii-database-and-system-data)); not run with one, as no console files are on hand.

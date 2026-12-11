@@ -7,27 +7,31 @@
 static int fail, checks;
 static void check(int ok, const char *what) { checks++; fail += !ok; printf("%-78s %s\n", what, ok ? "✓" : "✗"); }
 
-typedef struct { nvn_fstep s; double real, game; int next, slow; double gpu; } sim;   // gpu: the frames' GPU time in vsyncs (0 = not known), for the soft-late rule and the GPU-fit trial
+typedef struct { nvn_fstep s; double real, game; int next, slow; } sim;
 // n frames of work w (vsyncs) each; GPU-or-CPU cost = w; slow: the CPU is reported slowed for reasons other than heat (probes)
 static void run(sim *m, int n, double w, int kmin, int kmax, int fixed) {
     for (int i = 0; i < n; i++) {
         int k = m->s.k ? m->s.k : kmin, step = m->next ? m->next : kmin;
         double shown = w > k ? w : k;
-        m->real += shown; m->game += step; m->s.gpu = m->gpu;
+        m->real += shown; m->game += step;
         m->next = nvn_fstep_next(&m->s, shown, w, kmin, kmax, fixed, m->slow);
     }
 }
 
+// A hitch that steps hold 1 up: six frames of 1.6 vsyncs (pipeline compiles), 3.6 vsyncs behind in the last 30 frames, more than FSTEP_LATE a frame on average. Three such
+// frames among frames on time are paid back by the step and keep hold 1 (below)
+static void hitch(sim *m) { run(m, 6, 1.6, 1, 3, 0); }
+
 int main(void) {
     {   // 120 fps (hle_nvn.c fps_high): kmin 1, kmax 2, in ticks of 1/120 s. The target follows the hold, so a hold above what frames take is the game at the right speed
-        sim m = {0}; m.s.per_vsync = 2;
+        sim m = {0}; m.s.per_vsync = 2; m.s.no_payback = 1;
         run(&m, 120, 0.7, 1, 2, 0); check(m.s.k == 1, "120 fps: frames of 5.8 ms hold 120");
         check(m.s.hold == FSTEP_HOLD0 * 2, "120 fps: the wait before a trial is the same real time");
         run(&m, 10, 1.6, 1, 2, 0); check(m.s.k == 2, "120 fps: frames of 13 ms step down to 60");
         run(&m, 600, 1.6, 1, 2, 0); check(m.s.k == 2, "120 fps: they stay at 60 while they do not fit");
         run(&m, 60, 4.0, 1, 2, 0); check(m.s.k == 2, "120 fps: 33 ms frames stop at 60, never a longer hold");
         run(&m, 1200, 0.7, 1, 2, 0); check(m.s.k == 1, "120 fps: frames that fit return to 120");
-        sim c = {0}; c.s.per_vsync = 2;
+        sim c = {0}; c.s.per_vsync = 2; c.s.no_payback = 1;
         run(&c, 120, 0.7, 1, 2, 0); run(&c, 30, 0.7, 2, 2, 0); check(c.s.k == 2, "120 fps: a cap of 60 (a movie, a 60 Hz screen) holds two ticks");
         run(&c, 120, 0.7, 1, 2, 0); check(c.s.k == 1, "120 fps: the cap's end returns to 120");
     }
@@ -40,6 +44,37 @@ int main(void) {
         check(m.s.k == 2 && m.s.ups == 1 && m.s.downs == 0, b);
         snprintf(b, sizeof b, "  game time %.0f against real time %.2f (debt %.2f)", m.game, m.real, m.s.debt);
         check(m.real - m.game - m.s.debt > -1.01 && m.real - m.game - m.s.debt < 1.01 && m.s.debt < 1, b);
+    }
+    {   // Mario Kart World on an M4 Max (issue #1823): frames scattered around one vsync, three in a row late by 4 ms every 20 frames, the rest on time. The rate holds 60
+        // and the step pays the late frames back, so hold 1 stays (three late frames alone stepped to 30 every second)
+        sim m = {0}; run(&m, 120, 0.5, 1, 3, 0);
+        for (int i = 0; i < 3000; i++) run(&m, 1, i % 20 < 3 ? 1.25 : 0.9, 1, 3, 0);
+        snprintf(b, sizeof b, "near-misses, 3 of every 20 frames late by 4 ms: hold 1 (k %d, ups %llu, late %llu)", m.s.k, (unsigned long long)m.s.ups, (unsigned long long)m.s.late);
+        check(m.s.k == 1 && m.s.ups == 0 && m.s.late >= 400, b);
+        snprintf(b, sizeof b, "  game time %.0f against real time %.2f (debt %.2f, paid %llu)", m.game, m.real, m.s.debt, (unsigned long long)m.s.paid);
+        check(m.real - m.game - m.s.debt > -1.01 && m.real - m.game - m.s.debt < 1.01 && m.s.paid > 0, b);
+        sim h = {0}; run(&h, 120, 0.5, 1, 3, 0); run(&h, 600, 0.9, 1, 3, 0); run(&h, 3, 1.6, 1, 3, 0); run(&h, 60, 0.9, 1, 3, 0);
+        check(h.s.k == 1 && h.s.ups == 0, "  a hitch of three 27 ms frames among frames on time: hold 1");
+    }
+    {   // a scene at 1.3 vsyncs whose eleventh late frame is a 50 ms hitch: the step goes to the cheapest of the last three (2), not to the hitch (3)
+        sim m = {0}; run(&m, 120, 0.5, 1, 3, 0); run(&m, 10, 1.3, 1, 3, 0);
+        check(m.s.k == 1, "scene at 1.3 vsyncs: ten late frames are 3 vsyncs behind, not yet short of hold 1");
+        run(&m, 1, 3.0, 1, 3, 0);
+        snprintf(b, sizeof b, "  a 3-vsync frame then: hold 2, not 3 (k %d)", m.s.k);
+        check(m.s.k == 2 && m.s.ups == 1, b);
+    }
+    {   // a game whose stub takes steps up to 2 (Mario Kart World's STEP_MAX): frames of 2.6 vsyncs stop at hold 2, and no step above 2 is handed out
+        sim m = {0}; m.s.smax = 2; int over = 0;
+        run(&m, 120, 0.5, 1, 3, 0);
+        for (int i = 0; i < 600; i++) { run(&m, 1, i < 300 ? 2.6 : 1.3, 1, 3, 0); over += m.next > 2; }
+        snprintf(b, sizeof b, "step cap 2: frames of 2.6 then 1.3 vsyncs hold 2 at most, steps at most 2 (k %d, steps over 2: %d)", m.s.k, over);
+        check(m.s.k == 2 && over == 0, b);
+        sim f = {0}; f.s.smax = 2; run(&f, 10, 0.5, 1, 3, 3);
+        check(f.s.k == 2 && f.next == 2, "  a step the game fixes at 3 is held at the cap");
+    }
+    {   // 120 fps (no payback: the game steps by its target, so a late frame is slow motion): three late frames step down to 60 whatever the average
+        sim m = {0}; m.s.per_vsync = 2; m.s.no_payback = 1; run(&m, 120, 0.7, 1, 2, 0); run(&m, 3, 1.25, 1, 2, 0);
+        check(m.s.k == 2, "120 fps, no payback: three frames late by 2 ms step down to 60");
     }
     {   sim m = {0}; run(&m, 120, 0.5, 1, 3, 0); run(&m, 300, 1.12, 1, 3, 0);   // 18.7 ms frames: 53 fps
         check(m.s.k == 2 && m.s.ups == 1, "steady 18.7 ms frames (53 fps): 30 fps, not 53 with a payback every 8 frames");
@@ -152,36 +187,16 @@ int main(void) {
         snprintf(b, sizeof b, "  game time %.0f against real time %.2f (debt %.2f, dropped %.0f)", m.game, m.real, m.s.debt, m.s.dropped);
         check(m.real - m.game - m.s.debt > -1.01 && m.real - m.game - m.s.debt < 1.01 && m.s.dropped == 0, b);
     }
-    {   // probe_near (Android): from hold 3 the probe goes to hold 2, not to kmin; its frames take 2.4 vsyncs for 20 frames while the clock rises, then 1.7, and it holds
-        sim m = {0}; run(&m, 60, 0.5, 1, 3, 0); run(&m, 300, 2.3, 1, 3, 0); m.slow = 1; m.s.probe_near = 1; m.gpu = 2.2;
-        int at2 = 0, at1 = 0; uint64_t ups = m.s.ups;
-        for (int i = 0; i < 400; i++) {
-            double w = m.s.k == 2 ? (at2++ < 20 ? 2.4 : 1.7) : m.s.k == 1 ? 1.4 : 2.3; m.gpu = m.s.k == 2 ? (at2 < 20 ? 2.2 : 1.6) : m.s.k == 1 ? 1.3 : 2.2;
-            run(&m, 1, w, 1, 3, 0); if (m.s.k == 1) at1++;
-        }
-        snprintf(b, sizeof b, "probe_near: the probe from hold 3 goes to 2 and holds (k %d, probes %llu, failed %llu, frames at hold 1 %d)", m.s.k, (unsigned long long)m.s.probes, (unsigned long long)m.s.failed, at1);
-        check(m.s.k == 2 && m.s.probes == 1 && m.s.failed == 0 && m.s.ups == ups && at1 == 0, b);
-    }
-    {   // probe_near's headroom rule: at hold 2 with a GPU of 1.6 vsyncs (busy 80 %: the clock could fall its time to 1.28 at best, past 0.85), no probe to hold 1 is made;
-        // with a GPU of 1.2 (its time could fall to 0.72) the probe is
-        sim m = {0}; run(&m, 60, 0.5, 1, 2, 0); run(&m, 300, 1.7, 1, 2, 0); m.slow = 1; m.s.probe_near = 1; m.gpu = 1.6;
-        uint64_t probes = m.s.probes; run(&m, 600, 1.7, 1, 2, 0);
-        snprintf(b, sizeof b, "probe_near, GPU 1.6 at hold 2: no probe to hold 1 (probes %llu, k %d)", (unsigned long long)(m.s.probes - probes), m.s.k);
-        check(m.s.probes == probes && m.s.k == 2, b);
-        m.gpu = 1.2; run(&m, 600, 1.7, 1, 2, 0);
-        snprintf(b, sizeof b, "  GPU 1.2 at hold 2: a probe to hold 1 is made (probes %llu)", (unsigned long long)(m.s.probes - probes));
-        check(m.s.probes > probes, b);
-    }
     {   // slowed, hold 1 holds for a while: a probe that holds but whose run at hold 1 ends within 8 s counts as failed, and the next waits twice as long
         sim m = {0}; run(&m, 60, 0.5, 1, 3, 0); run(&m, 300, 1.3, 1, 3, 0); m.slow = 1;
         for (int i = 0; i < 1000 && m.s.probe != 2; i++) run(&m, 1, m.s.k == 1 ? 0.6 : 1.2, 1, 3, 0);
         double hold0 = m.s.hold; uint64_t failed = m.s.failed;
-        run(&m, 120, 0.6, 1, 3, 0); run(&m, 3, 1.5, 1, 3, 0);
+        run(&m, 120, 0.6, 1, 3, 0); hitch(&m);
         snprintf(b, sizeof b, "slowed, hold 1 lasts 2 s after the probe: counted as failed (failed %llu, hold-off %.0f → %.0f vsyncs)", (unsigned long long)m.s.failed, hold0, m.s.hold);
         check(m.s.k == 2 && m.s.failed == failed + 1 && m.s.hold == 2 * hold0 && m.s.probe == 0, b);
         for (int i = 0; i < 2000 && m.s.probe != 2; i++) run(&m, 1, m.s.k == 1 ? 0.6 : 1.2, 1, 3, 0);
         hold0 = m.s.hold; failed = m.s.failed;
-        run(&m, 600, 0.6, 1, 3, 0); run(&m, 3, 1.5, 1, 3, 0);
+        run(&m, 600, 0.6, 1, 3, 0); hitch(&m);
         snprintf(b, sizeof b, "  hold 1 lasts 10 s after the next probe: the hold-off returns to 1 s (failed %llu, hold-off %.0f → %.0f vsyncs)", (unsigned long long)m.s.failed, hold0, m.s.hold);
         check(m.s.k == 2 && m.s.failed == failed && hold0 == 120 && m.s.hold == FSTEP_HOLD0, b);
     }
@@ -195,7 +210,7 @@ int main(void) {
         for (int i = 0; i < 2000; i++) {
             double w = i < 600 ? 0.86 : i < 603 ? 1.25 : m.s.k >= 2 ? 1.5 : at1++ < 20 ? 1.5 : 0.86;
             stepped |= i >= 603 && m.s.k == 2;
-            m.slow = nvn_fstep_gpu_slowed(&g, w, m.s.k ? m.s.k : 1, 1, nvn_fstep_probe_phase(&m.s));
+            m.slow = nvn_fstep_gpu_slowed(&g, w, m.s.k ? m.s.k : 1, 1, m.s.probe);
             run(&m, 1, w, 1, 3, 0);
         }
         snprintf(b, sizeof b, "GPU clock follows the hold (BotW): one probe back to hold 1 that holds (k %d, probes %llu, failed %llu)", m.s.k, (unsigned long long)m.s.probes, (unsigned long long)m.s.failed);
@@ -205,92 +220,75 @@ int main(void) {
     }
     {   // a heavier scene at the same clock: 0.86 at hold 1, then 1.12 (19 ms) for good, which is 1.3 times less than enough to call the GPU slowed
         sim m = {0}; nvn_fgpu g = {0};
-        for (int i = 0; i < 2000; i++) { double w = i < 600 ? 0.86 : 1.12; m.slow = nvn_fstep_gpu_slowed(&g, w, m.s.k ? m.s.k : 1, 1, nvn_fstep_probe_phase(&m.s)); run(&m, 1, w, 1, 3, 0); }
+        for (int i = 0; i < 2000; i++) { double w = i < 600 ? 0.86 : 1.12; m.slow = nvn_fstep_gpu_slowed(&g, w, m.s.k ? m.s.k : 1, 1, m.s.probe); run(&m, 1, w, 1, 3, 0); }
         check(m.s.k == 2 && m.s.probes == 0, "heavier scene, GPU 0.86 → 1.12 at hold 2: not slowed, no probe");
     }
     {   // a loading screen: the GPU at 0.03, then lag on the CPU steps to 2, where the GPU takes 0.17 (5.7 times as much but 3 ms): the CPU holds the frame back, not the GPU
         sim m = {0}; nvn_fgpu g = {0}; int slowed = 0;
-        for (int i = 0; i < 1200; i++) { double gp = i < 600 || m.s.k == 1 ? 0.03 : 0.17, w = i < 600 ? 0.5 : 1.3; m.slow = nvn_fstep_gpu_slowed(&g, gp, m.s.k ? m.s.k : 1, 1, nvn_fstep_probe_phase(&m.s)); slowed |= m.slow; run(&m, 1, w, 1, 3, 0); }
+        for (int i = 0; i < 1200; i++) { double gp = i < 600 || m.s.k == 1 ? 0.03 : 0.17, w = i < 600 ? 0.5 : 1.3; m.slow = nvn_fstep_gpu_slowed(&g, gp, m.s.k ? m.s.k : 1, 1, m.s.probe); slowed |= m.slow; run(&m, 1, w, 1, 3, 0); }
         check(m.s.k == 2 && !slowed && m.s.probes == 0, "GPU 0.03 → 0.17 under CPU lag: a GPU at 3 ms is not called slowed, no probe");
     }
-    {   // the GPU stays slow at hold 1 too: the probe fails, its frames after the grace become the reference, and no probe follows
-        sim m = {0}; nvn_fgpu g = {0};
-        for (int i = 0; i < 6000; i++) {
-            double w = i < 600 ? 0.86 : i < 603 ? 1.25 : 1.5;
-            m.slow = nvn_fstep_gpu_slowed(&g, w, m.s.k ? m.s.k : 1, 1, nvn_fstep_probe_phase(&m.s));
+    {   // Ocarina of Time on a Mac: GPU 0.75 at hold 1, an area's load steps to 3, where the clock falls: 1.3 with a frame of 2.0 in every 12 (no 30 frames in a row fit hold 2), and 1.0 at hold 2
+        sim m = {0}; nvn_fgpu g = {0}; int at1 = 0, at3 = 0, at2 = 0;
+        for (int i = 0; i < 3000; i++) {
+            int k = m.s.k ? m.s.k : 1;
+            double w = i < 600 ? 0.75 : i < 603 ? 3.4 : k == 3 ? (i % 12 ? 1.3 : 2.0) : k == 2 ? 1.0 : at1++ < 20 ? 1.0 : 0.75;
+            at3 += i >= 603 && k == 3; at2 += i >= 603 && k == 2;
+            m.slow = nvn_fstep_gpu_slowed(&g, i >= 600 && i < 603 ? 0.75 : w, k, 1, m.s.probe);   // the load's late frames are the CPU's
             run(&m, 1, w, 1, 3, 0);
         }
-        snprintf(b, sizeof b, "GPU slow at hold 1 too: one probe fails (%llu of %llu), the reference becomes %.2f", (unsigned long long)m.s.failed, (unsigned long long)m.s.probes, g.ref);
-        check(m.s.k == 2 && m.s.probes == 1 && m.s.failed == 1 && g.ref > 1.3, b);
-        snprintf(b, sizeof b, "  game time %.0f against real time %.2f (debt %.2f)", m.game, m.real, m.s.debt);
-        check(m.real - m.game - m.s.debt > -1.01 && m.real - m.game - m.s.debt < 1.01, b);
+        snprintf(b, sizeof b, "frames over the fit at hold 3 (OoT): a trial to 2, a probe to 1 (k %d, failed %llu, %d frames at hold 3, %d at hold 2)", m.s.k, (unsigned long long)m.s.failed, at3, at2);
+        check(m.s.k == 1 && m.s.probes == 1 && m.s.failed == 0 && at3 <= 40 && at2 <= 70, b);
+        sim c = {0};   // a mean that does not fit hold 2 keeps hold 3
+        run(&c, 600, 0.75, 1, 3, 0); run(&c, 3, 3.4, 1, 3, 0);
+        for (int i = 0; i < 2400; i++) run(&c, 1, i % 12 ? 1.75 : 2.0, 1, 3, 0);
+        check(c.s.k == 3 && c.s.downs == 0, "  a mean of 1.77 at hold 3 does not fit hold 2: no trial");
     }
-    {   // Tears of the Kingdom on the Y700 (2026-11-03): the title screen at 0.1, then the open world at 1.5 at every hold, three 2.3-vsync frames every 400 (hold 3, then a
-        // trial back to 2 that holds and sets the hold-off back to 1 s). A reference left at the title's 0.1 called the GPU slowed for good: a probe every second or two
-        sim m = {0}; nvn_fgpu g = {0}; uint64_t h3 = 0;
-        for (int i = 0; i < 7200; i++) {
-            double w = i < 600 ? 0.1 : (i % 400) < 3 ? 2.3 : 1.5;
-            m.slow = nvn_fstep_gpu_slowed(&g, w, m.s.k ? m.s.k : 1, 1, nvn_fstep_probe_phase(&m.s));
-            run(&m, 1, w, 1, 3, 0); h3 += m.s.k == 3;
+    {   // a scene at the edge that holds 60 (0.8, one frame in 10 at 1.05, none late at hold 1): a load's ten late frames step to 2 with nothing learned at hold 1 and the GPU as fast as before
+        sim m = {0}; int at2 = 0;
+        for (int i = 0; i < 3000; i++) {
+            double w = i >= 300 && i < 310 ? 1.4 : i % 10 ? 0.8 : 1.05;
+            at2 += i >= 310 && m.s.k == 2;
+            run(&m, 1, w, 1, 3, 0);
         }
-        snprintf(b, sizeof b, "title at 0.1, open world at 1.5 (TotK): probes stop after the first (probes %llu, frames at hold 3 %llu)", (unsigned long long)m.s.probes, (unsigned long long)h3);
-        check(m.s.probes <= 2 && m.s.k == 2, b);
+        snprintf(b, sizeof b, "edge scene after a hitch (OoT): frames of 1.05 among 0.8 do not keep hold 2 (k %d, ups %llu, failed %llu, %d frames at hold 2)", m.s.k, (unsigned long long)m.s.ups, (unsigned long long)m.s.failed, at2);
+        check(m.s.k == 1 && m.s.ups == 1 && m.s.failed == 0 && at2 <= 70, b);
     }
-    {   // Ocarina of Time on the Odin 3 (2026-11-10): the title screen at 0.27, then Kokiri Forest, whose GPU time follows the view at a clock that is at its maximum at
-        // every hold: 1.25 looking one way, 2.05 the other (here for a second in every 6.7). The first probe fails and leaves a reference of about 1.25, which does not fit hold 1; the heavy view is 1.6 times
-        // it, so every turn of the camera was a probe to hold 1: 60-90 late frames each, and hold 3 after them (358 late frames of 900, 4 probes in 17 s)
-        sim m = {0}; nvn_fgpu g = {0}; uint64_t h1 = 0;
-        for (int i = 0; i < 7200; i++) {
-            double w = i < 600 ? 0.27 : fmod(m.real, 400) < 60 ? 2.05 : 1.25;
-            m.slow = nvn_fstep_gpu_slowed(&g, w, m.s.k ? m.s.k : 1, 1, nvn_fstep_probe_phase(&m.s));
-            run(&m, 1, w, 1, 3, 0); h1 += i >= 1200 && m.s.k == 1;
-        }
-        snprintf(b, sizeof b, "GPU time follows the view, never fits hold 1 (OoT): one probe (probes %llu, frames at hold 1 after it %llu, reference %.2f)", (unsigned long long)m.s.probes, (unsigned long long)h1, g.ref);
-        check(m.s.probes <= 1 && h1 == 0, b);
-    }
-    {   // Ocarina of Time on a warm Galaxy S25 Edge (2026-11-18): the title at 0.54, then Kokiri Forest at 1.3 at holds 1 and 2; the probe from 2 to 1 fails and leaves a
-        // reference of about 1.2. A heat dip (2.2 at hold 2) steps to 3, where the governor keeps the clock down (2.2); once the phone has cooled, hold 2 takes 2.0 for 20
-        // frames while the clock rises, then 1.6. Held against kmin, the reference ruled out every probe and hold 3 stayed; held against the near probe's target (Android),
-        // one probe goes back to hold 2 and holds, and none goes to hold 1
-        for (int held_near = 0; held_near <= 1; held_near++) {
-            sim m = {0}; nvn_fgpu g = {0}; g.near_ref = held_near; m.s.probe_near = 1; int at2 = 0, h1 = 0; uint64_t probes = 0; double ref = 0;
-            for (int i = 0; i < 9000; i++) {
-                int k = m.s.k ? m.s.k : 1; double w;
-                if (i < 600) w = 0.54;
-                else if (i < 3000) w = 1.3;
-                else if (i < 3600) w = k >= 2 ? 2.2 : 1.3;
-                else { if (k != 2) at2 = 0; w = k == 3 ? 2.2 : k == 2 ? (at2++ < 20 ? 2.0 : 1.6) : 1.3; }
-                if (i == 3600) { probes = m.s.probes; ref = g.ref; }
-                m.gpu = w; m.slow = nvn_fstep_gpu_slowed(&g, w, k, 1, nvn_fstep_probe_phase(&m.s));
-                run(&m, 1, w, 1, 3, 0); h1 += i >= 3600 && m.s.k == 1;
-            }
-            if (!held_near) {
-                snprintf(b, sizeof b, "warm phone (OoT, S25), reference held against kmin: stuck at hold 3 (k %d, reference %.2f at the dip)", m.s.k, ref);
-                check(m.s.k == 3 && ref > 1 && m.s.probes == probes, b);
-            } else {
-                snprintf(b, sizeof b, "  held against the near probe's target: back to hold 2 (k %d, probes after the dip %llu, frames at hold 1 %d)", m.s.k, (unsigned long long)(m.s.probes - probes), h1);
-                check(m.s.k == 2 && m.s.probes - probes == 1 && h1 == 0, b);
-            }
+    {   // issue #2400 (OoT on an M4): 26 ms frames at hold 3 with every sixth at 30 or 31.7 ms, over the fit of hold 2 (28.3 ms) but all on time there
+        for (int v = 0; v < 2; v++) {
+            sim m = {0}; int at3 = 0; run(&m, 60, 0.5, 1, 3, 0); run(&m, 3, 3.5, 1, 3, 0);
+            for (int i = 0; i < 600; i++) { at3 += m.s.k == 3; run(&m, 1, i % 6 == 5 ? (v ? 1.9 : 1.8) : 1.56, 1, 3, 0); }
+            snprintf(b, sizeof b, "1.56 at hold 3, every sixth %.1f: hold 2 and it holds (k %d, %d frames at hold 3, failed %llu)", v ? 1.9 : 1.8, m.s.k, at3, (unsigned long long)m.s.failed);
+            check(m.s.k == 2 && at3 <= 120 && m.s.failed == 0, b);
         }
     }
-    {   // Saria's scene on a Galaxy S25 Edge (2026-11-18): the title at 0.54, the load steps to 3, where the governor keeps the GPU about 75 % busy (2.3 vsyncs, the clock at
-        // 389 of 1,200 MHz). FSTEP_FIT's headroom (2.26 at hold 3) made no probe for 15 minutes; FSTEP_NEAR_FIT's does, and hold 2 holds (2.05 for 20 frames, then 1.6)
-        sim m = {0}; nvn_fgpu g = {0}; g.near_ref = 1; m.s.probe_near = 1; int at2 = 0, h1 = 0;
-        for (int i = 0; i < 6000; i++) {
-            int k = m.s.k ? m.s.k : 1; double w;
-            if (i < 600) w = 0.54; else if (i < 603) w = 5.0;
-            else { if (k != 2) at2 = 0; w = k == 3 ? 2.3 : k == 2 ? (at2++ < 20 ? 2.05 : 1.6) : 1.3; }
-            m.gpu = w; m.slow = nvn_fstep_gpu_slowed(&g, w, k, 1, nvn_fstep_probe_phase(&m.s));
-            run(&m, 1, w, 1, 3, 0); h1 += i >= 603 && m.s.k == 1;
-        }
-        snprintf(b, sizeof b, "governor at 75 %% busy at hold 3 (OoT, S25): a probe to hold 2 that holds (k %d, probes %llu, failed %llu, at hold 1 %d)", m.s.k, (unsigned long long)m.s.probes, (unsigned long long)m.s.failed, h1);
-        check(m.s.k == 2 && m.s.probes == 1 && m.s.failed == 0 && h1 == 0, b);
+    {   // the cost of the mean: a scene at the edge whose mean fits hold 1 (0.7, a quarter of its frames at 1.3, late there) goes back and forth between holds 1 and 2,
+        // its trials held and the hold stepping up again later, about once per FSTEP_HOLD_MAX (the per-frame rule kept hold 2 for good); this pins that rate
+        sim m = {0}; uint32_t r = 1; run(&m, 10, 1.6, 1, 3, 0);
+        double t0 = m.real;
+        for (int i = 0; i < 36000; i++) { r = r * 1664525u + 1013904223u; run(&m, 1, (r >> 8) % 4 ? 0.7 : 1.3, 1, 3, 0); }
+        double cap = (m.real - t0) / FSTEP_HOLD_MAX;
+        snprintf(b, sizeof b, "  edge scene with a heavy tail: steps down at most once per 8 s (downs %llu, at most %.0f, failed %llu)", (unsigned long long)m.s.downs, cap, (unsigned long long)m.s.failed);
+        check(m.s.downs <= cap, b);
     }
-    {   // Breath of the Wild on an iPhone (2026-10-21): frames of 0.80 / 0.92 vsyncs at hold 1 for 20 s, three pipeline compiles step to 2, and the scene costs the same there:
+    {   // the GPU stays slow at hold 1 too: each probe fails, the reference stays the hold-1 time from before, and the probes spread out
+        sim m = {0}; nvn_fgpu g = {0}; double last = 0, gaps[4]; int ng = 0; uint64_t probes = 0;
+        for (int i = 0; i < 6000 && ng < 4; i++) {
+            double w = i < 600 ? 0.86 : i < 603 ? 1.25 : 1.5;
+            m.slow = nvn_fstep_gpu_slowed(&g, w, m.s.k ? m.s.k : 1, 1, m.s.probe);
+            run(&m, 1, w, 1, 3, 0);
+            if (m.s.probes != probes) { probes = m.s.probes; gaps[ng++] = m.real - last; last = m.real; }
+        }
+        snprintf(b, sizeof b, "GPU slow at hold 1 too: probes fail (%llu of %llu), reference kept at %.2f", (unsigned long long)m.s.failed, (unsigned long long)m.s.probes, g.ref);
+        check(ng == 4 && m.s.failed >= 3 && g.ref < 1.0, b);
+        snprintf(b, sizeof b, "  probes %.0f, %.0f, %.0f vsyncs apart; game time %.0f against real time %.2f (debt %.2f)", gaps[1], gaps[2], gaps[3], m.game, m.real, m.s.debt);
+        check(gaps[1] >= 120 && gaps[2] >= 240 && gaps[3] >= 480 && m.real - m.game - m.s.debt > -1.01 && m.real - m.game - m.s.debt < 1.01, b);
+    }
+    {   // Breath of the Wild on an iPhone (2026-10-21): frames of 0.80 / 0.92 vsyncs at hold 1 for 20 s, pipeline compiles step to 2, and the scene costs the same there:
         // every other frame is above FSTEP_FIT, so no 30 fit in a row; the cost that held hold 1 starts one probe, which holds
         sim m = {0};
         for (int i = 0; i < 1200; i++) run(&m, 1, i % 2 ? 0.92 : 0.80, 1, 3, 0);
-        run(&m, 3, 1.6, 1, 3, 0);
+        hitch(&m);
         int stepped = m.s.k == 2; double ref = m.s.cref;
         for (int i = 0; i < 600; i++) run(&m, 1, i % 2 ? 0.92 : 0.80, 1, 3, 0);
         snprintf(b, sizeof b, "hitch after 20 s at hold 1, same cost at hold 2 (BotW): one probe back that holds (k %d, probes %llu, failed %llu)", m.s.k, (unsigned long long)m.s.probes, (unsigned long long)m.s.failed);
@@ -309,13 +307,13 @@ int main(void) {
     {   // hold 1 held only 5 s before the hitch: that run proves nothing (a device that steps up every few seconds keeps 30 rather than flap)
         sim m = {0};
         for (int i = 0; i < 300; i++) run(&m, 1, i % 2 ? 0.92 : 0.80, 1, 3, 0);
-        run(&m, 3, 1.6, 1, 3, 0);
+        hitch(&m);
         for (int i = 0; i < 2000; i++) run(&m, 1, i % 2 ? 0.92 : 0.80, 1, 3, 0);
         check(m.s.k == 2 && m.s.probes == 0 && m.s.cref == 0, "hitch after 5 s at hold 1: no cost that held, no probe");
     }
     {   // the cost at hold 2 is what held, but hold 1 no longer fits (1.3 there): each probe fails, the probes spread out 1 → 2 → 4 → 8 s, and the cost that held is kept
         sim m = {0}; double last = 0, gaps[5]; int ng = 0; uint64_t probes = 0;
-        run(&m, 1200, 0.86, 1, 3, 0); run(&m, 3, 1.6, 1, 3, 0);
+        run(&m, 1200, 0.86, 1, 3, 0); hitch(&m);
         for (int i = 0; i < 6000 && ng < 5; i++) {
             run(&m, 1, m.s.k == 1 ? 1.3 : 0.86, 1, 3, 0);
             if (m.s.probes != probes) { probes = m.s.probes; gaps[ng++] = m.real - last; last = m.real; }
@@ -332,7 +330,7 @@ int main(void) {
         check(sustained ? m.s.cref_at[1] > 0.85 && m.s.cref_at[1] < 0.87 : m.s.cref_at[1] == 0,
               sustained ? "first movie after 20 s at 60: save the sustained run without an earlier hitch"
                         : "first movie after only 5 s at 60: no proven cost to save");
-        run(&m, 60, 0.86, 1, 3, 0); uint64_t probes = m.s.probes; run(&m, 3, 1.6, 1, 3, 0);
+        run(&m, 60, 0.86, 1, 3, 0); uint64_t probes = m.s.probes; hitch(&m);
         for (int i = 0; i < 1200; i++) run(&m, 1, m.s.k == 1 ? 0.86 : 0.9, 1, 3, 0);
         check(sustained ? m.s.k == 1 && m.s.probes > probes : m.s.k == 2 && m.s.probes == probes,
               sustained ? "  hitch 1 s after the first movie: the saved run brings 60 back"
@@ -345,17 +343,17 @@ int main(void) {
         run(&m, 1200, 0.6, 1, 3, 0); run(&m, 120, 0.5, 2, 2, 0);
         check(m.s.cref_at[1] > 0.59 && m.s.cref_at[1] < 0.61, "  another sustained run before a movie: update the proven cost");
     }
-    {   sim m = {0}; run(&m, 1200, 0.86, 1, 3, 0); run(&m, 3, 1.6, 1, 3, 0); double held = m.s.cref; run(&m, 1, 0.5, 2, 3, 0);
+    {   sim m = {0}; run(&m, 1200, 0.86, 1, 3, 0); hitch(&m); double held = m.s.cref; run(&m, 1, 0.5, 2, 3, 0);
         check(held > 0.85 && m.s.cref == 0 && m.s.run <= 2, "movie flag (kmin 2): the cost that held kmin 1 is set aside");
         run(&m, 120, 0.5, 2, 3, 0); run(&m, 1, 0.5, 1, 3, 0);
         check(m.s.cref == held, "  movie ends (kmin 1): the cost that held kmin 1 comes back");
     }
     {   // Tears of the Kingdom's prerendered movies set a 30 cap (kmin 2). A GPU-bound game at 0.86 vsyncs at hold 1 and 0.9 at hold 2 (the clock lowered for the longer hold)
-        // has learned the cost that held hold 1 from a hitch; after a 10 s movie, pipeline compiles 1 s in (three frames of 1.6) step it up before 8 s at hold 1 relearn it
-        sim m = {0}; run(&m, 1200, 0.86, 1, 3, 0); run(&m, 3, 1.6, 1, 3, 0);
+        // has learned the cost that held hold 1 from a hitch; after a 10 s movie, pipeline compiles 1 s in (hitch) step it up before 8 s at hold 1 relearn it
+        sim m = {0}; run(&m, 1200, 0.86, 1, 3, 0); hitch(&m);
         for (int i = 0; i < 1200; i++) run(&m, 1, m.s.k == 1 ? 0.86 : 0.9, 1, 3, 0);
         double held = m.s.cref; int at1 = 0;
-        run(&m, 600, 0.5, 2, 2, 0); run(&m, 60, 0.86, 1, 3, 0); run(&m, 3, 1.6, 1, 3, 0);
+        run(&m, 600, 0.5, 2, 2, 0); run(&m, 60, 0.86, 1, 3, 0); hitch(&m);
         for (int i = 0; i < 1200; i++) { run(&m, 1, m.s.k == 1 ? 0.86 : 0.9, 1, 3, 0); at1 += i >= 600 && m.s.k == 1; }
         snprintf(b, sizeof b, "  a hitch 1 s after a movie: the cost that held hold 1 starts a probe (k %d, at hold 1 %d of the last 600)", m.s.k, at1);
         check(held > 0.85 && m.s.k == 1 && at1 == 600, b);
@@ -438,213 +436,6 @@ int main(void) {
             }
             snprintf(b, sizeof b, what[c], first_len, (unsigned long long)m.s.failed);
             check(first_len == want[c] && m.s.k == 2 && m.s.failed == 1, b);
-        }
-    }
-    {   // A hold that held, then a longer one where the GPU's clock stretches the work (nvn_fstep.h kheld): Ocarina of Time on the Odin 3, 20-22 ms at hold 2, 26-31 ms at hold 3
-        // after one heavy moment. The frames come back to hold 2; a scene that really got heavier tries it three times, then stays at hold 3
-        for (int heavier = 0; heavier < 2; heavier++) {
-            sim m = {0}; run(&m, 60, 0.5, 1, 3, 0);
-            for (int i = 0; i < 400; i++) run(&m, 1, m.s.k == 1 ? 1.25 : 1.25, 1, 3, 0);   // the scene: 21 ms, so hold 2
-            int at2 = m.s.k == 2; run(&m, 3, 3.5, 1, 3, 0); int at3 = m.s.k == 3;          // one heavy moment
-            for (int i = 0; i < 3000; i++) { double w = heavier ? 2.3 : m.s.k == 3 ? 1.75 : 1.25; run(&m, 1, w, 1, 3, 0); }
-            if (!heavier) { snprintf(b, sizeof b, "a stretched GPU at hold 3 comes back to the hold 2 that held (k %d, failed %llu)", m.s.k, (unsigned long long)m.s.failed);
-                            check(at2 && at3 && m.s.k == 2 && m.s.failed == 0, b); }
-            else { snprintf(b, sizeof b, "  a scene that got heavier: three trials, then hold 3 stays (k %d, failed %llu)", m.s.k, (unsigned long long)m.s.failed);
-                   check(at2 && at3 && m.s.k == 3 && m.s.failed == 3, b); }
-        }
-    }
-    {   // The Odin 3 at hold 3 (FSTEP_MISS, FSTEP_SETTLE): frames of 1.2 vsyncs with a 1.86 every 12th, and a trial's first three frames shown at the old pace (3 vsyncs)
-        sim m = {0}; run(&m, 60, 0.5, 1, 3, 0); run(&m, 3, 4.4, 1, 3, 0);   // a load's heavy frames: hold 3
-        int at3 = m.s.k == 3, waited = -1, held2 = 0;
-        for (int i = 0; i < 1500; i++) {
-            int k0 = m.s.k; double w = m.s.k == 3 ? (i % 12 == 0 ? 1.86 : 1.2) : 1.2;
-            if (k0 == 2 && held2 < 3) { w = 3.0; held2++; }   // the trial's first frames still come at hold 3's pace
-            run(&m, 1, w, 1, 3, 0);
-            if (waited < 0 && k0 == 3 && m.s.k == 2) waited = i;
-        }
-        snprintf(b, sizeof b, "hold 3 with an odd heavier frame: a trial to 2 within %d frames, held through 3 slow first frames (k %d, failed %llu)", waited, m.s.k, (unsigned long long)m.s.failed);
-        check(at3 && waited >= 0 && waited < 120 && m.s.k == 2 && m.s.failed == 0, b);
-    }
-    {   // The pipeline's lateness at a hold the GPU fits (FSTEP_LATE_SOFT): Ocarina of Time on a OnePlus Pad 3, GPU 1.3 vsyncs, frames of 2.2 at hold 2 (late by 0.2)
-        sim m = {0}; m.gpu = 1.3; run(&m, 120, 0.5, 1, 3, 0); run(&m, 60, 2.4, 1, 3, 0);
-        check(m.s.k == 2 && m.s.ups == 1, "soft late: frames of 2.4 with 1.3 of GPU step from 1 to 2 and stay at 2 (not 3)");
-        run(&m, 1200, 2.4, 1, 3, 0); check(m.s.k == 2 && m.s.ups == 1, "  they hold 2 through 1,200 frames, late by 0.4 each, paid by the debt");
-        run(&m, 60, 2.7, 1, 3, 0); check(m.s.ups == 2, "  frames of 2.7 (later than FSTEP_LATE_SOFT) step up to 3 as before");
-        run(&m, 3000, 2.7, 1, 3, 0); check(m.s.k == 3 && m.s.gfail == 3, "  and settle at 3 once three GPU-fit trials back to 2 have failed");
-        sim c = {0}; c.gpu = 2.5; run(&c, 120, 0.5, 1, 3, 0); run(&c, 60, 2.4, 1, 3, 0);
-        check(c.s.k == 3, "  frames of 2.4 whose GPU is 2.5 (the GPU itself does not fit 2) step up to 3 as before");
-        sim u = {0}; run(&u, 120, 0.5, 1, 3, 0); run(&u, 60, 2.4, 1, 3, 0);
-        check(u.s.k == 3, "  without a GPU time known, frames of 2.4 step up to 3 as before");
-    }
-    {   // The GPU-fit trial: at hold 3 with a cost of 2.15 (the longer hold's own waits) and a GPU of 1.3, hold 2 is tried after the hold-off and held when its frames are 2.15
-        sim m = {0}; m.gpu = 1.3; run(&m, 120, 0.5, 1, 3, 0); run(&m, 10, 2.5, 1, 3, 0); check(m.s.k == 3, "GPU-fit trial: frames of 2.5 step to hold 3");
-        run(&m, 100, 2.15, 1, 3, 0); check(m.s.k == 2 && m.s.downs == 1, "  after the hold-off, a GPU of 1.3 tries hold 2 although the cost at 3 was 2.15");
-        run(&m, 600, 2.15, 1, 3, 0); check(m.s.k == 2 && m.s.ups == 1 && m.s.failed == 0, "  frames of 2.15 at hold 2 hold it (soft late)");
-        sim h = {0}; h.gpu = 1.3; run(&h, 120, 0.5, 1, 3, 0); run(&h, 10, 2.5, 1, 3, 0);   // at hold 3 with a hitch (3.4) every 12 frames, as Kokiri Forest has: the GPU-fit run tolerates them
-        for (int i = 0; i < 20; i++) { run(&h, 11, 2.15, 1, 3, 0); run(&h, 1, 3.4, 1, 3, 0); }
-        check(h.s.downs >= 1 && h.s.k == 2, "  a hitch every 12 frames at hold 3 does not stop the GPU-fit trial to 2");
-        sim t = {0}; t.gpu = 1.3; run(&t, 120, 0.5, 1, 3, 0); run(&t, 10, 2.5, 1, 3, 0);   // at hold 3 with a late frame in every 4 (the Pad 3 read one in ten): still tried
-        for (int i = 0; i < 60; i++) { run(&t, 3, 2.15, 1, 3, 0); run(&t, 1, 3.4, 1, 3, 0); }
-        check(t.s.downs >= 1, "  a late frame in every 4 at hold 3 does not stop it either");
-        sim g = {0}; g.gpu = 2.5; run(&g, 120, 0.5, 1, 3, 0); run(&g, 10, 2.6, 1, 3, 0);   // a GPU that does not fit hold 2 (the Galaxy S25 Edge at 525 MHz: 2.5 vsyncs): hold 3 stays, no trial, no bouncing
-        unsigned long long d0 = g.s.downs; run(&g, 3000, 2.6, 1, 3, 0);
-        check(g.s.k == 3 && g.s.downs == d0, "  a GPU of 2.5 (not fitting hold 2) at hold 3: no GPU-fit trial, no bouncing, hold 3 stays");
-        sim f = {0}; f.gpu = 1.3; run(&f, 120, 0.5, 1, 3, 0); run(&f, 3000, 2.7, 1, 3, 0);
-        snprintf(b, sizeof b, "  frames of 2.7 with a GPU of 1.3: three GPU-fit trials fail, then no more (downs %llu, failed %llu, k %d)", (unsigned long long)f.s.downs, (unsigned long long)f.s.failed, f.s.k);
-        check(f.s.k == 3 && f.s.downs == 3 && f.s.failed == 3 && f.s.gfail == 3, b);
-        unsigned long long l0 = f.s.late; run(&f, 3000, 2.7, 1, 3, 0); check(f.s.downs == 3 && f.s.late == l0, "    and 3,000 more such frames bring no trial and no late frame");
-    }
-    {   // The long trial grace (nvn_fstep.h tgrace): a governor that keeps a low clock at hold 3 and raises it only after 90 frames of the GPU busy at hold 2. Ocarina of Time on a
-        // Galaxy Z Fold 8: hold 2 held at a GPU of 1.6 vsyncs (826 MHz), a heavy moment sent it to 3, where the clock fell (2.2), and every 30-frame trial back to 2 failed
-        int end_k[2]; unsigned long long end_failed[2], tg[2];
-        for (int on = 0; on < 2; on++) {
-            sim m = {0}; m.s.tgrace = on ? FSTEP_TGRACE : 0; run(&m, 60, 0.5, 1, 3, 0);
-            m.gpu = 1.6; run(&m, 400, 1.6, 1, 3, 0);   // the scene at hold 2, clock up: hold 2 holds (kheld)
-            run(&m, 3, 3.5, 1, 3, 0);                   // one heavy moment: hold 3
-            int busy2 = 0, at3 = 0;                       // frames in a row at hold 2 / at hold 3: the governor's state
-            for (int i = 0; i < 3000; i++) {
-                int k = m.s.k; busy2 = k == 2 ? busy2 + 1 : 0; at3 = k == 3 ? at3 + 1 : 0;
-                double g = k == 2 ? (busy2 > 90 ? 1.6 : 2.2) : 2.2;   // the clock rises after 90 busy frames at hold 2 and falls at once at hold 3
-                m.gpu = g; run(&m, 1, g, 1, 3, 0);
-            }
-            end_k[on] = m.s.k; end_failed[on] = m.s.failed; tg[on] = m.s.tgtrials;
-        }
-        snprintf(b, sizeof b, "long grace: a low clock at hold 3 that rises after 90 busy frames at hold 2: back to 2 (k %d, failed %llu, long trials %llu)", end_k[1], end_failed[1], tg[1]);
-        check(end_k[1] == 2 && end_failed[1] <= 1 && tg[1] >= 1, b);
-        snprintf(b, sizeof b, "  without it every 30-frame trial fails and hold 3 stays (k %d, failed %llu)", end_k[0], end_failed[0]);
-        check(end_k[0] == 3 && end_failed[0] >= 3 && tg[0] == 0, b);
-    }
-    {   // The long grace in a scene that really got heavier: the GPU takes 2.3 at hold 2 whatever the clock. Three long trials, then hold 3 stays; the game keeps its speed
-        sim m = {0}; m.s.tgrace = FSTEP_TGRACE; run(&m, 60, 0.5, 1, 3, 0);
-        m.gpu = 1.6; run(&m, 400, 1.6, 1, 3, 0); run(&m, 3, 3.5, 1, 3, 0);
-        double r0 = m.real, g0 = m.game, d0 = m.s.dropped; int at2 = 0;
-        for (int i = 0; i < 6000; i++) { m.gpu = 2.3; at2 += m.s.k == 2; run(&m, 1, 2.3, 1, 3, 0); }
-        snprintf(b, sizeof b, "long grace, an overload: three long trials, then hold 3 stays (k %d, long trials %llu, failed %llu, frames at hold 2 %d)", m.s.k, (unsigned long long)m.s.tgtrials, (unsigned long long)m.s.failed, at2);
-        check(m.s.k == 3 && m.s.tgtrials == 3 && m.s.failed == 3 && at2 <= 3 * (FSTEP_TGRACE + FSTEP_RUN), b);
-        unsigned long long d1 = m.s.downs; run(&m, 3000, 2.3, 1, 3, 0);
-        check(m.s.downs == d1, "  then 3,000 more frames bring no trial");
-        snprintf(b, sizeof b, "  game time kept: %.0f vsyncs of %.0f behind, %.1f dropped", (m.real - r0) - (m.game - g0), m.real - r0, m.s.dropped - d0);
-        check(m.s.dropped - d0 < 1 && (m.real - r0) - (m.game - g0) <= FSTEP_DEBT_MAX + 1, b);
-    }
-    {   // The long grace ends early when the frames at the shorter hold run later than the longer hold would show them (3.6 vsyncs at hold 2, past hold 3), and what is left is
-        // the ordinary grace: such a trial takes as many frames as one without the long grace
-        int longest[2]; unsigned long long ends[2]; int kk[2];
-        for (int on = 0; on < 2; on++) {
-            sim m = {0}; m.s.tgrace = on ? FSTEP_TGRACE : 0; run(&m, 60, 0.5, 1, 3, 0);
-            m.gpu = 1.6; run(&m, 400, 1.6, 1, 3, 0); run(&m, 3, 3.5, 1, 3, 0);
-            int run2 = 0; longest[on] = 0;
-            for (int i = 0; i < 3000; i++) { int k = m.s.k; double w = k == 2 ? 3.6 : 2.2; m.gpu = w; run(&m, 1, w, 1, 3, 0); run2 = k == 2 ? run2 + 1 : 0; if (run2 > longest[on]) longest[on] = run2; }
-            ends[on] = m.s.tgends; kk[on] = m.s.k;
-        }
-        snprintf(b, sizeof b, "long grace, frames of 3.6 at hold 2: each trial %d frames, as without it (%d; ended early %llu, k %d)", longest[1], longest[0], ends[1], kk[1]);
-        check(longest[1] == longest[0] && longest[1] <= FSTEP_GRACE + FSTEP_TBAD && ends[1] >= 1 && kk[1] == 3, b);
-    }
-    {   // A cool phone: the GPU fits hold 2 at every hold (1.4), so a heavy moment's step to 3 comes back by the fit trial, and the long grace changes nothing
-        unsigned long long dn[2], up[2]; int kk[2]; double gm[2];
-        for (int on = 0; on < 2; on++) {
-            sim m = {0}; m.s.tgrace = on ? FSTEP_TGRACE : 0; run(&m, 60, 0.5, 1, 3, 0);
-            m.gpu = 1.4; run(&m, 400, 1.4, 1, 3, 0); run(&m, 3, 3.5, 1, 3, 0); run(&m, 1200, 1.4, 1, 3, 0);
-            dn[on] = m.s.downs; up[on] = m.s.ups; kk[on] = m.s.k; gm[on] = m.game;
-        }
-        snprintf(b, sizeof b, "long grace, a cool phone: the same path with it on or off (k %d / %d, downs %llu / %llu, ups %llu / %llu)", kk[1], kk[0], dn[1], dn[0], up[1], up[0]);
-        check(kk[1] == 2 && kk[0] == 2 && dn[1] == dn[0] && up[1] == up[0] && gm[1] == gm[0], b);
-    }
-    {   // A hold the scene never held (tnew): a start at hold 3 with the clock low (GPU 2.2 vsyncs at 578 MHz, 1.16 scaled to a 1,100 MHz top), a governor that raises it after
-        // 90 busy frames at hold 2. The top-clock fit starts a trial with the long grace, and hold 2 holds; without tnew no rule tries hold 2 at all
-        int end_k[2]; unsigned long long nt[2], dn[2];
-        for (int on = 0; on < 2; on++) {
-            sim m = {0}; m.s.tgrace = FSTEP_TGRACE; m.s.tnew = on; run(&m, 60, 0.5, 1, 3, 0);
-            m.gpu = 2.2; run(&m, 3, 3.5, 1, 3, 0);   // the load's heavy frames: hold 3, never hold 2
-            int busy2 = 0;
-            for (int i = 0; i < 3000; i++) {
-                int k = m.s.k; busy2 = k == 2 ? busy2 + 1 : 0; double g = k == 2 && busy2 > 90 ? 1.6 : 2.2, mhz = k == 2 && busy2 > 90 ? 826 : 578;
-                m.gpu = g; m.s.gpu_top = g * mhz / 1100; run(&m, 1, g, 1, 3, 0);
-            }
-            end_k[on] = m.s.k; nt[on] = m.s.tnewtrials; dn[on] = m.s.downs;
-        }
-        snprintf(b, sizeof b, "never-held hold 2 that fits at the top clock (1.16): a long trial, and hold 2 holds (k %d, top-clock trials %llu)", end_k[1], nt[1]);
-        check(end_k[1] == 2 && nt[1] >= 1, b);
-        snprintf(b, sizeof b, "  without tnew no trial to 2 at all (k %d, downs %llu)", end_k[0], dn[0]);
-        check(end_k[0] == 3 && dn[0] == 0 && nt[0] == 0, b);
-    }
-    {   // The gate: a probe to a never-held hold 2 gets the long grace only when the GPU would fit it at the top clock; 1.9 scaled does not (past 0.85 x 2), 1.2 does
-        for (int fits = 0; fits < 2; fits++) {
-            sim m = {0}; m.s.tgrace = FSTEP_TGRACE; m.s.tnew = 1; m.s.probe_near = 1; run(&m, 60, 0.5, 1, 3, 0); run(&m, 300, 2.3, 1, 3, 0);
-            m.gpu = 2.2; for (int i = 0; i < 20; i++) { m.s.gpu_top = fits ? 1.2 : 1.9; run(&m, 1, 2.3, 1, 3, 0); }   // the top-clock average at hold 3 (fewer frames than a top-clock trial needs)
-            m.slow = 1; int grace = -1, tg = -1;
-            for (int i = 0; i < 2000 && grace < 0; i++) { int k0 = m.s.k; m.s.gpu_top = fits ? 1.2 : 1.9; run(&m, 1, 2.3, 1, 3, 0); if (k0 == 3 && m.s.k == 2) { grace = m.s.grace; tg = m.s.tg; } }
-            if (fits) { snprintf(b, sizeof b, "  a never-held hold that fits at the top clock: its trial has the long grace (grace %d)", grace); check(tg == 1 && grace == FSTEP_TGRACE, b); }
-            else { snprintf(b, sizeof b, "  one that does not fit at the top clock (1.9): the normal grace (grace %d)", grace); check(tg == 0 && grace == FSTEP_GRACE, b); }
-        }
-        sim c = {0}; c.s.tgrace = FSTEP_TGRACE; c.s.tnew = 1; run(&c, 60, 0.5, 1, 3, 0); c.gpu = 2.2; run(&c, 3, 3.5, 1, 3, 0);
-        for (int i = 0; i < 3000; i++) { c.s.gpu_top = 0; c.gpu = 2.2; run(&c, 1, 2.2, 1, 3, 0); }
-        check(c.s.k == 3 && c.s.downs == 0, "  without a clock (gpu_top 0) the cost at hold 3 (2.2) stands in: no top-clock trial");
-    }
-    {   // A never-held hold that fits at the top clock on paper but not in fact (2.3 at hold 2 whatever the clock): three long trials, then one each FSTEP_TCOOL, the game
-        // keeping its time; the GPU-fit trials' own stop (gfail) is not touched
-        sim m = {0}; m.s.tgrace = FSTEP_TGRACE; m.s.tnew = 1; run(&m, 60, 0.5, 1, 3, 0); m.gpu = 2.2; run(&m, 3, 3.5, 1, 3, 0);
-        double r0 = m.real, g0 = m.game, d0 = m.s.dropped, t3 = 0; int at2 = 0;
-        for (int i = 0; i < 6000; i++) { double g = m.s.k == 2 ? 2.3 : 2.2; m.gpu = g; m.s.gpu_top = 1.2; at2 += m.s.k == 2; run(&m, 1, g, 1, 3, 0); if (!t3 && m.s.tgfail[2] == 3) t3 = m.real - r0; }
-        double after = m.real - r0 - t3; unsigned long long most = 3 + (unsigned long long)(after / FSTEP_TCOOL) + 1;
-        snprintf(b, sizeof b, "never-held, an overload: 3 long trials in %.0f vsyncs, then %llu in %.0f (at most %llu; failed %llu)", t3, (unsigned long long)m.s.tnewtrials - 3, after, most - 3, (unsigned long long)m.s.failed);
-        check(t3 > 0 && t3 < FSTEP_TCOOL && m.s.tnewtrials > 3 && m.s.tnewtrials <= most && m.s.failed >= m.s.tnewtrials - 1 && m.s.tlifts == m.s.tnewtrials - 3, b);
-        snprintf(b, sizeof b, "  game time kept (%.0f vsyncs of %.0f behind, %.1f dropped), %d frames of 6,000 at hold 2, GPU-fit stop %d", (m.real - r0) - (m.game - g0), m.real - r0, m.s.dropped - d0, at2, m.s.gfail);
-        check(m.s.dropped - d0 < 1 && (m.real - r0) - (m.game - g0) <= FSTEP_DEBT_MAX + 1 && at2 <= (int)m.s.tnewtrials * (FSTEP_TGRACE + FSTEP_RUN) && m.s.gfail == 0, b);
-    }
-    {   // Tears of the Kingdom on a Galaxy S25 Edge with the GPU clock held up (DM_VK_GPU_FLOOR=100): GPU 0.6 vsyncs at every hold, so it fits hold 2 at its top clock. A load
-        // (a frame of 9.5 vsyncs) steps from 1 to 3, where the debt stays past half of FSTEP_DEBT_MAX (no payback at hold 3), and the area streams in: frames of 2.8-3.5
-        // vsyncs at any hold. After it the frames cost 1.6 at hold 2 and 2.4 at hold 3 (its own waits: no fit trial), and a trial's first 3 frames still show hold 3's pace.
-        // Before, each long trial ended at its first frame on the debt and was judged at once, failing on that late frame; three stopped the long grace and, counted as GPU-fit
-        // trials, those too: hold 3 for the rest of the launch (two of three launches)
-        for (int stream = 60; stream <= 600; stream += 540) {
-            int back[2], at3[2], kk[2]; unsigned long long f0[2], e0[2], lifts[2];
-            for (int on = 0; on < 2; on++) {
-                sim m = {0}; m.s.tgrace = on ? FSTEP_TGRACE : 0; m.s.tnew = on; m.gpu = 0.3; m.s.gpu_top = 0.3; run(&m, 600, 0.9, 1, 3, 0);
-                m.gpu = m.s.gpu_top = 0.6; run(&m, 1, 9.5, 1, 3, 0); run(&m, 3, 4.0, 1, 3, 0);
-                if (on && stream == 60) check(m.s.k == 3 && m.s.debt > FSTEP_DEBT_MAX / 2, "TotK after a load, the clock held up: hold 3 with a debt past half of FSTEP_DEBT_MAX");
-                int at2 = 0, prev = 3, from3 = 0; back[on] = -1; at3[on] = 0;
-                for (int i = 0; i < stream + 3000; i++) {
-                    int k = m.s.k; if (k == 2 && prev != 2) from3 = prev == 3; prev = k; at2 = k == 2 ? at2 + 1 : 0;
-                    double w = i < stream ? 2.8 + 0.7 * ((i * 7) % 10) / 9.0 : k >= 3 ? 2.4 : 1.6;
-                    if (k == 2 && from3 && at2 <= 3 && w < 3.0) w = 3.0;   // a trial's first frames from hold 3 come at its pace
-                    if (i == stream) { f0[on] = m.s.failed; e0[on] = m.s.tgends; }
-                    m.gpu = m.s.gpu_top = 0.6; run(&m, 1, w, 1, 3, 0);
-                    if (i >= stream) { at3[on] += m.s.k == 3; if (back[on] < 0 && m.s.k <= 2) back[on] = i - stream; }
-                }
-                kk[on] = m.s.k; lifts[on] = m.s.tlifts;
-            }
-            if (stream == 60) {   // a short stream, as the launches measured: the long grace's trials come back as soon as main's do
-                snprintf(b, sizeof b, "  streaming for 60 frames: hold 2 again %d frames after it, main %d (k %d, failed %llu / %llu)", back[1], back[0], kk[1], f0[1], f0[0]);
-                check(back[1] >= 0 && back[1] <= back[0] + FSTEP_RUN && at3[1] <= at3[0] + FSTEP_RUN && kk[1] <= 2, b);
-            } else {   // a long one: three trials fail while it lasts and stop the long grace; FSTEP_TCOOL after the last, a retry holds
-                snprintf(b, sizeof b, "  streaming for 600 frames: %llu trials failed in it, then hold 2 again %d frames after it (stops lifted %llu, k %d)", f0[1], back[1], lifts[1], kk[1]);
-                check(f0[1] == 3 && back[1] >= 0 && back[1] < FSTEP_TCOOL / 3 && lifts[1] == 1 && kk[1] <= 2 && at3[1] == back[1], b);
-            }
-        }
-    }
-    {   // A later retry that holds: a never-held hold 2 that fits at the top clock fails three long trials while the scene is heavy (2.3 at hold 2 whatever the clock), which
-        // stops the long grace. Then the scene gets lighter, but the governor keeps the clock low at hold 3 (2.2 there, 1.6 at hold 2 after 90 busy frames), so no other rule
-        // tries hold 2. Before, hold 3 stayed for good; now the stop lifts FSTEP_TCOOL after the last failure, and the trial then made holds
-        sim m = {0}; m.s.tgrace = FSTEP_TGRACE; m.s.tnew = 1; run(&m, 60, 0.5, 1, 3, 0); m.gpu = 2.2; run(&m, 3, 3.5, 1, 3, 0);
-        int i3 = -1;
-        for (int i = 0; i < 6000 && i3 < 0; i++) { double g = m.s.k == 2 ? 2.3 : 2.2; m.gpu = g; m.s.gpu_top = 1.2; run(&m, 1, g, 1, 3, 0); if (m.s.tgfail[2] == 3 && m.s.k == 3) i3 = i; }
-        double tl = m.real; int busy2 = 0, back = -1;
-        for (int i = 0; i < 3000; i++) {
-            int k = m.s.k; busy2 = k == 2 ? busy2 + 1 : 0; double g = k == 2 && busy2 > 90 ? 1.6 : 2.2, mhz = k == 2 && busy2 > 90 ? 826 : 578;
-            m.gpu = g; m.s.gpu_top = g * mhz / 1100; run(&m, 1, g, 1, 3, 0); if (back < 0 && m.s.k == 2 && busy2 > 90) back = i;
-        }
-        snprintf(b, sizeof b, "a later retry: three long trials fail, the scene lightens, and %.0f vsyncs later hold 2 holds (k %d, stops lifted %llu)", back >= 0 ? m.real - tl : -1, m.s.k, (unsigned long long)m.s.tlifts);
-        check(i3 >= 0 && back >= 0 && m.s.k == 2 && m.s.tlifts >= 1 && m.s.tgfail[2] == 0, b);
-    }
-    {   // A held hold under a thermal cap: the clock is read and the GPU would not fit hold 2 even at the top clock allowed now (34 ms at a 660 MHz cap): its trials keep the
-        // normal grace; with the cap lifted (the same 34 ms at 660 of 1,200 MHz) they get the long one
-        for (int capped = 0; capped < 2; capped++) {
-            sim m = {0}; m.s.tgrace = FSTEP_TGRACE; m.s.tnew = 1; run(&m, 60, 0.5, 1, 3, 0);
-            m.gpu = 1.6; m.s.gpu_top = 1.6 * 900 / 1200; run(&m, 400, 1.6, 1, 3, 0); run(&m, 3, 3.5, 1, 3, 0);   // hold 2 held, then a heavy moment
-            int grace = -1, tg = -1;
-            for (int i = 0; i < 3000 && grace < 0; i++) { int k0 = m.s.k; m.gpu = 2.05; m.s.gpu_top = capped ? 2.05 : 2.05 * 660 / 1200; run(&m, 1, 2.05, 1, 3, 0); if (k0 == 3 && m.s.k == 2) { grace = m.s.grace; tg = m.s.tg; } }
-            snprintf(b, sizeof b, "  a held hold %s: its trial's grace %d", capped ? "under a thermal cap (no fit at the top clock allowed)" : "with the cap lifted (fits at the top clock)", grace);
-            check(capped ? tg == 0 && grace == FSTEP_GRACE : tg == 1 && grace == FSTEP_TGRACE, b);
         }
     }
     printf("== %d checks, %d failed ==\n", checks, fail);

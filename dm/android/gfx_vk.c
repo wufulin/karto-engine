@@ -2670,7 +2670,7 @@ void mtl_exec(const uint8_t *p) {
             case OP_CALL: { uint64_t t; memcpy(&t, a, 8); mtl_exec((const uint8_t *)t); break; }
             case OP_SIGNAL_EVENT: { volatile uint32_t *val; uint32_t m, v; memcpy(&val, a, 8); memcpy(&m, a + 8, 4); memcpy(&v, a + 12, 4); mtl_sub_event(val, m, v); break; }
             case OP_REPORT_COUNTER: { uint64_t t, ad; memcpy(&t, a, 8); memcpy(&ad, a + 8, 8);
-                if (DM_GAME_RENDER_COND) rc_note(ad, t == 0 || t == 0x10 ? 1 : t == NVN_COUNTER_TYPE_SAMPLES_PASSED ? 3 : 2);
+                rc_note(ad, t == 0 || t == 0x10 ? 1 : t == NVN_COUNTER_TYPE_SAMPLES_PASSED ? 3 : 2);
                 if (t == NVN_COUNTER_TYPE_SAMPLES_PASSED) { occl_end(); g_q_reports++; post((post_op){3, NULL, 0, 0, ad, (uint32_t)t, g_q_on ? g_q_win : g_qslot, g_qslot}); }
                 else if ((t == 0 || t == 0x10) && ts_first_on() && !C && cur()) { g_ts_first++; goto ts_gpu; }   // the first command of a submission: opens its chunk (below)
                 else if (C && C->tq && C->ntq < 256 && (t == 0 || t == 0x10)) {   // a timestamp: written by the GPU at this point of the commands, so two of them time the GPU work between
@@ -2728,7 +2728,7 @@ void mtl_exec(const uint8_t *p) {
 static void post_apply(const post_op *o) {   // the completion thread, when the GPU has done the commands before it
     if (o->kind == 1) { nvn_event_publish_gpu(o->val, o->mode, o->v, o->q0); return; }   // writes the word and releases the queues waiting on it (nvn_queue.inc)
     // render_cond: a timestamp report's counter field is 0, as on the GPU, which the conditions after it compare (rc_value); without the key it holds the time, as before
-    int ts = (o->type == 0 || o->type == 0x10) && !DM_GAME_RENDER_COND;
+    int ts = 0;   // render_cond is evaluated for every game: timestamp report counter field is 0
     uint64_t now = gpu_ticks(), rec[2] = {o->type == NVN_COUNTER_TYPE_SAMPLES_PASSED ? 0 : ts ? now : 0, now};
     if (o->kind == 4) { rec[0] = ts ? o->q1 : 0; rec[1] = o->q1; }   // a timestamp the GPU wrote where the report was (gfx_vk.c OP_REPORT_COUNTER)
     if (o->kind == 3) { uint64_t sum = 0, a = o->q1 - o->q0 > QRES ? o->q1 - QRES : o->q0; for (uint64_t q = a; q < o->q1; q++) sum += g_qres[q % QRES]; rec[0] = sum; }
@@ -2881,7 +2881,8 @@ uint64_t mtl_present_slept_ns(uint64_t *end_ns) {
     return on ? g_psleep_ns : 0;
 }
 static uint64_t g_pace_per; static int g_pace_due;   // the period of the present mtl_present_pace sleeps after (both on the replay thread)
-uint64_t mtl_present(const tex_t *t, double period_s, const int crop[4]) {
+uint64_t mtl_present(const tex_t *t, double period_s, const int crop[4], uint64_t *copy) {
+    if (copy) *copy = 0;
     pthread_mutex_lock(&g_bk);
     pcache_made_n(0);   // the driver's cache file, when a request for it came inside the gap after the last write (gfx_vk_draw.inc)
     vtex *v = vt_get(t); flush(); rec_drain();   // the frame's chunks on the queue before the front end's blit of it (rec_submit)
@@ -2924,6 +2925,7 @@ void mtl_present_pace(void) {
     next += g_pace_per; slept = clock_gettime_nsec_np(CLOCK_MONOTONIC);
 }
 void mtl_present_wait(uint64_t ticket) { (void)ticket; }
+void mtl_present_wait_texture(uint64_t ticket, uint64_t copy) { (void)ticket; (void)copy; }
 void mtl_present_flush(void) {}
 double mtl_presented_time(uint64_t n) { (void)n; return 0; }
 int mtl_display_hz(void) { return 60; }
@@ -2958,7 +2960,17 @@ uint64_t mtl_pkg_miss(void) { return 0; }
 uint64_t mtl_upload_bytes(void) { return g_up_bytes; }
 void mtl_vbuf_stats(uint64_t *a, uint64_t *b, uint64_t *c, uint64_t *d, uint64_t *e, uint64_t *f) { *a = *b = *c = *d = *e = *f = 0; }
 void mtl_stats(uint64_t *passes, uint64_t *draws) { *passes = g_passes; *draws = g_draws; }
-void mtl_args_stats(uint64_t *a, uint64_t *b) { *a = *b = 0; }
+void mtl_args_stats(uint64_t *a, uint64_t *b, uint64_t *c) { *a = *b = *c = 0; }
+void mtl_set_samp_pool_n(int n) { (void)n; }
+void mtl_dispatch_barrier_stats(uint64_t *g, uint64_t *c, uint64_t *u, uint64_t *n) { *g = *c = *u = *n = 0; }
+void mtl_tf_stats(uint64_t v[4]) { memset(v, 0, 4 * sizeof(uint64_t)); }
+void mtl_gsb_stats(uint64_t *n, uint64_t *bytes) { *n = *bytes = 0; }
+void mtl_tex_linear_cpu_written(const tex_t *t) { mtl_tex_cpu_written(t); }
+void mtl_pool_replace(const void *const *del, int ndel, const void *const *add, const uint64_t *size, int nadd) {
+    for (int i = 0; i < ndel; i++) mtl_pool_del(del[i]);
+    for (int i = 0; i < nadd; i++) mtl_pool_add(add[i], size[i]);
+}
+void dm_gfx_bufsnap(const char *key, uint64_t a, size_t n, const char *path) { (void)key; (void)a; (void)n; (void)path; }
 void mtl_use_stats(uint64_t *a, uint64_t *b) { *a = *b = 0; }
 uint64_t mtl_ds_omit(void) { return 0; }
 uint64_t mtl_drawable_ns_take(void) { return 0; }
@@ -2997,7 +3009,7 @@ void mtl_mem_stat(unsigned long long frame, unsigned long long mb) { LOG("[vk] f
     atomic_load(&g_lwb_ns) / 1e6, (unsigned long long)atomic_load(&g_ab_taken), (unsigned long long)atomic_load(&g_ab_noted), (unsigned long long)atomic_load(&g_ab_clean), (unsigned long long)atomic_load(&g_ab_differ), (unsigned long long)atomic_load(&g_ab_refused));
     ev_stat(); ph_stat(); spare_stat(); fb_stat();
     if (wb_revert_on()) rv_stat(frame);
-    if (DM_GAME_RENDER_COND) LOG("[vk] conditional rendering: %llu clears and draws dropped, samples-passed conditions %llu read once landed / %llu in flight (drawn), %u counter report addresses kept "
+    if (g_rc_skipped || g_rc_landed || g_rc_flying || g_rc_n) LOG("[vk] conditional rendering: %llu clears and draws dropped, samples-passed conditions %llu read once landed / %llu in flight (drawn), %u counter report addresses kept "
                                  "(cumulative)", (unsigned long long)g_rc_skipped, (unsigned long long)g_rc_landed, (unsigned long long)g_rc_flying, g_rc_n);
     {   static unsigned long long f0; static uint64_t n0, b0, r0, t0;   // since the last line, a frame on average
         uint64_t n = atomic_load(&g_awb_n), b = atomic_load(&g_awb_bytes), r = atomic_load(&g_awb_rb), t = atomic_load(&g_wb_ns); double fr = frame > f0 ? (double)(frame - f0) : 1;

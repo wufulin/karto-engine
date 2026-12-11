@@ -83,7 +83,7 @@ static inline kern_return_t vm_deallocate(mach_port_t task, vm_address_t addr, v
 #define MACH_PORT_NULL 0
 #define VM_REGION_BASIC_INFO_64 9
 #define VM_REGION_BASIC_INFO_COUNT_64 9
-typedef struct { vm_prot_t protection, max_protection; } vm_region_basic_info_data_64_t;
+typedef struct { vm_prot_t protection, max_protection; int shared, reserved; } vm_region_basic_info_data_64_t;
 // The region holding an address, or the next one above it, from /proc/self/maps (plat_android.c). Not only for log lines: hle_uemalloc.c's dm_ue_heap_owns asks it whether
 // an Unreal thread's stack is backed memory before svcMapMemory moves it, and with no answer Final Fantasy Resonance aborted at boot (MapMemory refused 0xd401)
 kern_return_t vm_region_64(mach_port_t t, vm_address_t *a, vm_size_t *s, int f, vm_region_info_t i, mach_msg_type_number_t *n, mach_port_t *o);
@@ -110,6 +110,12 @@ typedef struct { struct { uint64_t total_user, total_system, task_interrupt_wake
 kern_return_t task_info(mach_port_t t, int flavor, task_info_t out, mach_msg_type_number_t *n);   // plat_android.c
 #define THREAD_EXTENDED_INFO 5
 #define THREAD_EXTENDED_INFO_COUNT 40
+#define THREAD_IDENTIFIER_INFO 4
+#define THREAD_IDENTIFIER_INFO_COUNT 6
+typedef struct { uint64_t thread_id, thread_handle, dispatch_qaddr; } thread_identifier_info_data_t;
+#define THREAD_STANDARD_POLICY 1
+#define THREAD_STANDARD_POLICY_COUNT 0
+typedef struct { int no_data; } thread_standard_policy_data_t;
 typedef struct { uint64_t pth_user_time, pth_system_time; int32_t pth_cpu_usage, pth_policy, pth_run_state, pth_flags, pth_sleep_time, pth_curpri, pth_priority, pth_maxpriority; char pth_name[64]; } thread_extended_info_data_t;
 static inline int sysctlbyname(const char *n, void *o, size_t *on, const void *i, size_t in) { (void)n; (void)o; (void)on; (void)i; (void)in; errno = ENOENT; return -1; }
 // vm_remap: an alias of [from, from + size) at a fixed address. Linux aliases only shared mappings (mremap with old size 0); a private
