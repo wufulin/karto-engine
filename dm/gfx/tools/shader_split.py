@@ -50,7 +50,6 @@
 #       {u32 stored length, [u32 raw length in v28,] one zlib stream}; the blocks are joined before scanning because records straddle block boundaries. A record = 16-byte header
 #       {u32 control length, u32 code length, ?, ?}, code area, control section; see shadercache_nx
 #   · bnd2 (Criterion's Bundle 2: Need for Speed: Hot Pursuit Remastered's SHADERS.BNDL, Burnout Paradise Remastered's bundles): whole GLSLC outputs in its zlib resources, see bnd2_resources and bnd2_shaders
-#   · LSPK (Larian's packages, Divinity: Original Sin 2 Definitive Edition): GLSLC outputs in the zlib streams of the .bshd files of its version-13 Data/*.pak, see lspk_shaders
 #   · Heaps (Dead Cells): whole GLSLC outputs in base64 after the GLSL of the engine's shader cache (shaders.cache.nx), inside its PAK archive, see heaps_pak_files and heaps_shaders
 #   · Godot Switch port (Brotato): NVN stages in LZO1X-compressed HVP effects (.zfx), see hvp_shaders
 #   · W4 Games' Godot 4 port: Zstandard-wrapped GLSLC outputs in the PCK's .nvn.cache members, see godot_pck_shaders
@@ -61,11 +60,6 @@
 #   · PDAT (the engine with the namespace phx, Kirby Air Riders): flatbuffer records tagged PMAP, zstd frames in the .dat archives, each holding a program's control sections and code areas, see pdat_jobs and pdat_shaders
 #   · Liquid Engine (Frostpunk): single NVN stages in indexed .dat archives, see liquid_shaders
 #   · Unreal Engine 3 (Batman: Arkham Knight): shader records in its global shader cache (BMSG) and in the packages (the combined shader cache), whose compressed chunks are Oodle blocks decoded by the game's own decoder in the Mac host, see ue3_body and ue3_shaders
-#   · Liquid Engine archives (11 bit studios, Frostpunk): one shader per entry of the .dat archive its .idx / .str index and name (zstd entries), see liquid_index and liquid_shaders
-#   · AnvilNext forge (Ubisoft, Assassin's Creed: The Rebel Collection and The Ezio Collection): the blocks of the .forge entries (anvil_forge.py), LZO1X holding BNSH in version 27, Oodle (decoded by
-#     the game's own decoder in the Mac host) holding bare control sections and code areas in versions 25 and 31, which main embeds too, see anvil_jobs, anvil_shaders, anvil_raw and anvil_main
-#   · Bethesda BSA (Creation Engine, The Elder Scrolls V: Skyrim): NVN records {control offset, length, code offset, length} in the .fxp member of Skyrim - Shaders.bsa (bsa.py) and in main, see fxp_shaders
-#   · IGA (Alchemy, Vicarious Visions' engine, Crash Bandicoot N. Sane Trilogy): whole GLSLC outputs in the .igz members under shaders/ of its LZMA archives (archives/shaders_nx.pak), see iga.py
 #   · CIVBSF (Firaxis, Civilization VI / VII): indexed NVBC / GLSLC or code/control payloads, see civbsf_shaders
 #   · Anvil / Scimitar forges (Ubisoft, forge.py): version 28 (Immortals Fenyx Rising, 'GPUCODEONLY' records in Oodle containers and loose ShaderDataNVN.bin), versions 25 / 31 (Assassin's
 #     Creed: The Ezio Collection, control sections followed by code areas in Oodle blocks), and version 27 (Assassin's Creed III Remastered, BNSH in LZO1X blocks), see forge_jobs and forge_shaders
@@ -710,34 +704,6 @@ def glslc_stage(ctl, code):
     if nvn2_ctl(ctl): return nvn2_stage(ctl, code)
     headerless_cs = code[:4] not in (CS_MAGIC, GFX_MAGIC) and len(ctl) >= 0x754 and all(struct.unpack_from('<3I', ctl, 0x748))
     return 'cs' if code[:4] == CS_MAGIC or headerless_cs else sph_stage(code) if code[:4] == GFX_MAGIC and len(code) >= 0x34 else None
-
-def fxp_shaders(d, label):
-    """Skyrim's FXP cache: NVN records {control offset, length, code offset,
-    length}, followed by the control and code. Its SDK 3.4 controls are 0x848
-    bytes; some compute code areas have no graphics header. Locate records by
-    their control magic and validate both independent lengths and offsets,
-    rather than interpreting the engine's variable-length permutation metadata.
-    Programs combine at draw time, so separable_pairs supplies their cover.
-    1.1.404 (SDK 14.3) wraps each record in a 0x30-byte header (magic 0x11223344 at +8) and has 0x880-byte controls; main's 53 records have 0x7d1-, 0x838- and 0x848-byte ones.
-    From seedds/nxnative PR #444 (Skyrim 1.0.12).
-    """
-    out = []
-    for match in re.finditer(re.escape(CTL_MAGIC), d):
-        c = match.start()
-        if c < 16 or c + 0x754 > len(d): continue
-        off, nc, ko, nk = struct.unpack_from('<4I', d, c - 16)
-        if off != 16 or nc < 0x760 or ko != off + nc: continue
-        if nc != struct.unpack_from('<I', d, c + 0x20)[0]: continue
-        k = c - off + ko
-        if nk == 0 or nc > len(d) - c or nk > len(d) - k:
-            red(f'{label} FXP @{c:#x}: truncated NVN shader record')
-        ctl, code = d[c:c + nc], d[k:k + nk]
-        st = glslc_stage(ctl, code)
-        if not st: red(f'{label} FXP @{c:#x}: unknown shader stage')
-        why = check(label, st, ctl, code)
-        if why: red(f'{label} FXP @{c:#x}: {why}')
-        out.append((f'{label}#FXP@{c:#x}', st, ctl, code))
-    return out
 
 
 def glslcobj_shaders(data, label):
@@ -2103,65 +2069,6 @@ def pdat_shaders(path, rel, start, end, out):
         if not any(a <= c < b for a, b in frames):
             n = struct.unpack_from('<I', d, c + 0x30)[0] + struct.unpack_from('<I', d, c + 0x44)[0]
             program(d[c:c + n], start + c, f'/{rel}#PMAP')
-
-LIQUID_ARC, LIQUID_REC, LIQUID_SHADER = b'\0\5\2', struct.Struct('<IQQQB'), struct.pack('<I', 0xcdbe5660)
-
-def liquid_index(path):
-    """The entry count of a Liquid Engine archive's index (11 bit studios, Frostpunk), or None: <name>.idx beside <name>.str and <name>.dat, the index and the names starting with the same
-    11-byte header {u8 0, u8 5, u8 2, u32 entry count, u32 0}, then a 29-byte record per entry {u32 name hash, u64 stored length, u64 length, u64 offset in the .dat, u8 zstd}"""
-    if not path.endswith('.idx'): return None
-    stem = path[:-4]
-    if not (os.path.isfile(stem + '.str') and os.path.isfile(stem + '.dat')): return None
-    with open(path, 'rb') as f: h = f.read(11)
-    if len(h) < 11 or h[:3] != LIQUID_ARC: return None
-    n, z = struct.unpack_from('<II', h, 3)
-    return n if not z and os.path.getsize(path) == 11 + LIQUID_REC.size * n else None
-
-def liquid_names(s, n, label):
-    """{name hash: name} of a Liquid archive's .str: after the header, {u32 name hash, u32 length, name} per entry"""
-    if s[:3] != LIQUID_ARC or struct.unpack_from('<I', s, 3)[0] != n: red(f'{label}.str: its header does not match the index ({n} entries)')
-    names, p = {}, 11
-    while p + 8 <= len(s):
-        h, ln = struct.unpack_from('<II', s, p); names[h] = s[p + 8:p + 8 + ln].decode('utf-8', 'replace'); p += 8 + ln
-    if p != len(s) or len(names) != n: red(f'{label}.str: {len(names)} names in {p:#x} of {len(s):#x} bytes, for {n} entries')
-    return names
-
-def liquid_shader(d, label):
-    """One Liquid Engine shader (Frostpunk's shaders/compiled/<technique>/<hash>.<vs|hs|ds|gs|ps|cs>_5_0, HLSL compiled for NVN): a 0x24-byte header {magic 0xcdbe5660, u32 version 4,
-    two u64 file times, u32 code + control length + 8, u32 code length, u32 control length}, the code area, the control section (0x880 or 0x88c bytes), then the HLSL files it includes and
-    their times. One stage each, combined per draw: 2,550 in Frostpunk's common archive, 833 vertex, 1,577 pixel, 75 compute, 32 hull, 32 domain, 1 geometry"""
-    if len(d) < 0x24: red(f'{label}: {len(d)} bytes, shorter than a Liquid shader header')
-    ver, _, _, total, ncode, nctl = struct.unpack_from('<IQQIII', d, 4)
-    if ver != 4 or total != ncode + nctl + 8 or 0x24 + ncode + nctl > len(d): red(f'{label}: a Liquid shader of version {ver}, code {ncode:#x} and control {nctl:#x} bytes in {len(d):#x}, a layout this reader does not know')
-    code, ctl = d[0x24:0x24 + ncode], d[0x24 + ncode:0x24 + ncode + nctl]
-    st = glslc_stage(ctl, code)
-    if not st or (why := check(label, st, ctl, code)): red(f'{label}: not a shader: {why if st else "no stage"}')
-    return (f'{label}#LIQUID@0x24', st, ctl, code)
-
-def liquid_shaders(path, rel, out):
-    """The shaders of a Liquid Engine archive (liquid_index): every entry of its .dat that starts with the shader magic, found by what it is and not by its name (only the first bytes of each zstd
-    entry are inflated to tell; Frostpunk's 2 GB of textures are 4,238 entries). The names label them"""
-    zstd = zstd_mod(); stem, label = path[:-4], '/' + rel[:-4]
-    n = liquid_index(path) or 0   # scan_file_in calls this only for an index
-    with open(path, 'rb') as f: x = f.read()
-    with open(stem + '.str', 'rb') as f: names = liquid_names(f.read(), n, label)
-    size = os.path.getsize(stem + '.dat')
-    with open(stem + '.dat', 'rb') as f:
-        for i in range(n):
-            h, stored, length, off, packed = LIQUID_REC.unpack_from(x, 11 + LIQUID_REC.size * i)
-            where = f'{label}.dat/{names.get(h) or f"{h:08x}"}'
-            if off + stored > size or packed > 1: red(f'{where}: {stored:#x} bytes at {off:#x} (zstd {packed}) do not fit the {size:#x}-byte archive')
-            if length < 0x24: continue
-            f.seek(off); d = f.read(min(stored, PDAT_HEAD) if packed else 4)
-            try: head = zstd.ZstdDecompressor().decompress(d, max_length=4) if packed else d
-            except zstd.ZstdError as e: red(f'{where}: {e}')
-            if head != LIQUID_SHADER: continue
-            f.seek(off); d = f.read(stored)
-            if packed:
-                try: d = zstd.decompress(d)
-                except zstd.ZstdError as e: red(f'{where}: {e}')
-            if len(d) != length: red(f'{where}: {len(d):#x} bytes, the index says {length:#x}')
-            out.append(liquid_shader(d, where))
 
 ZIP = b'PK\x03\x04'
 VZIP = b'VZIP'   # Star Fox's data.zip: a zip archive behind the engine's own 18 MB index (its "vfs.zip.c"), which zipfile reads through its central directory as any other
@@ -6800,11 +6707,6 @@ def scan_file_in(args):
                 return rel, {}, set(), {}   # Unreal pak (inline ones are taken by ue_legacy_jobs; archive paks are decoded into ue_shaders)
             except (OSError, ValueError, struct.error): pass
     found = []; trees = {}
-    if head[:4] == b'BSA\0':   # a Bethesda archive (Skyrim): only its .fxp members are read, not its gigabytes of textures and sounds (bsa.py, fxp_shaders)
-        import bsa
-        for name, data in bsa.shader_files(path, opener=open):
-            found.extend(fxp_shaders(data, '/' + rel + '/' + name))
-        return rel, uniq_keys(found), var_pairs(found), trees
     if len(args) > 2 and args[2][0] == EA_ARCHIVE:
         from easf import reader
         found = reader.scan(path, args[2][1], label=rel) or []
@@ -6945,14 +6847,6 @@ def scan_file_in(args):
         return rel, uniq_keys(found), var_pairs(found), trees
     if len(args) > 2:   # a range of LINKDATA entries (linkdata_jobs)
         linkdata_shaders(path, rel, args[2], found)
-        return rel, uniq_keys(found), var_pairs(found), trees
-    if head[:4] == b'IGA\x1a':   # an Alchemy archive (Crash Bandicoot N. Sane Trilogy): only its members under shaders/ are inflated, not its gigabytes of models and textures (iga.py)
-        import iga
-        for name, data in iga.shader_files(path, opener=open):
-            if b'\x91\x68\x86\x19' in data: found += glslc_shaders(data, f'/{rel}/{name}', need=False)
-        return rel, uniq_keys(found), var_pairs(found), trees
-    if liquid_index(path) is not None:   # a Liquid Engine archive's index (Frostpunk): the shaders in its .dat (liquid_shaders)
-        liquid_shaders(path, rel, found)
         return rel, uniq_keys(found), var_pairs(found), trees
     if head[:4] == b'WAD\x01' and os.path.basename(path) == 'out.wad.nx':   # RAGE WAD variant with split GLSLC arrays (noire_wad_shaders)
         from romfs import mmap
@@ -7348,12 +7242,11 @@ def plan_jobs(files, heads, romfs_v, main_v):
     files = [(p, r) for p, r in files if p not in diesel_packs]
     ls_jobs, lsps = lspk_jobs(files)   # Larian's packages: indexed BSHD programs, without reading unrelated assets
     kt_jobs, kits = kit_jobs(files)   # Unravel TWO's KIT shards: chained LZ4 resources and Phyre effects
-    liqs = {p[:-4] + e for p, _ in files if liquid_index(p) is not None for e in ('.str', '.dat')}   # Frostpunk's Liquid archives: read through their .idx (liquid_shaders)
     tt_jobs, ttdats = ttdat_jobs(files)   # TT Games' DATs: only indexed .nnx_shaders, Oodle through the game's own decoder
     dn_jobs, datnxs = datnx_jobs(files)   # TT Games / Double Eleven .DATNX archives: raw and LZHAM resources probed with ttdat_programs
     pk_jobs, pkas = falcom_pka_jobs(starting(FALCOM_PKA))   # PH3/Falcom deduplicated .pka archives (Trails into Reverie)
     big += vc_work + ea_work + diesel_work + pak_jobs + tr_jobs + ue_jobs + bd_jobs + arc_jobs + pz_jobs + ck_jobs + mv_jobs + d3_jobs + ca_jobs + cr_jobs + zp_jobs + ah_jobs + fb_jobs + fg_jobs + pd_jobs + rp_jobs + ls_jobs + kt_jobs + tt_jobs + dn_jobs + pk_jobs + idcl_jobs(idcl_files)
-    files = [(p, r) for p, r in files if not linkdata_jobs(p, r) and p not in paks and p not in trp and p not in uep and p not in bdts and p not in arcs and p not in pkzs and p not in cpks and p not in mvgls and p not in d3s and p not in cascs and p not in cras and p not in zips and p not in arhs and p not in fbs and p not in forges and p not in pdats and p not in liqs and p not in rpfs and p not in lsps and p not in kits and p not in ttdats and p not in datnxs and p not in ea_paths and p not in pkas]
+    files = [(p, r) for p, r in files if not linkdata_jobs(p, r) and p not in paks and p not in trp and p not in uep and p not in bdts and p not in arcs and p not in pkzs and p not in cpks and p not in mvgls and p not in d3s and p not in cascs and p not in cras and p not in zips and p not in arhs and p not in fbs and p not in forges and p not in pdats and p not in rpfs and p not in lsps and p not in kits and p not in ttdats and p not in datnxs and p not in ea_paths and p not in pkas]
     return big, files
 
 
@@ -7441,8 +7334,6 @@ def main():
             try: common = unityfs.common_strings(img)
             except ValueError: common = None   # not a Unity game
         found = []; scan_blob(img, 'main' + ('@' + tag if tag else ''), found)
-        # Creation Engine embeds the same offset/length records as its FXP archive in main (including unaligned 0x7d1-byte controls); before raw_shaders, which leaves them out as known
-        found += fxp_shaders(img, 'main' + ('@' + tag if tag else ''))
         if visual_concepts.HEADER.search(img):
             found.extend(visual_concepts.embedded(img, 'main' + ('@' + tag if tag else ''), vc_oodle))
         found += glslc_shaders(img, 'main' + ('@' + tag if tag else ''), need=False)
