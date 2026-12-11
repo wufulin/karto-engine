@@ -74,6 +74,7 @@ list(REMOVE_ITEM HOST_C ${DM}/host/hle_cheats.c ${DM}/host/hle_net_backend.c ${D
 file(GLOB GFX_C ${DM}/gfx/*.c ${DM}/gfx/nvn/*.c ${DM}/gfx/tex/*.c)
 list(FILTER GFX_C EXCLUDE REGEX "/nvn_bcdec\\.c$")
 file(GLOB_RECURSE VPX_C ${DM}/third_party/libvpx/*.c)
+file(GLOB_RECURSE OPUS_C ${DM}/third_party/opus/*.c)
 
 # The NVN replay: gfx_vk.c (Vulkan) by default; -DDM_GFX=null builds gfx_null.c (no GPU: submissions completed on the CPU, nothing drawn)
 set(DM_GFX vk CACHE STRING "NVN replay backend: vk or null")
@@ -99,6 +100,11 @@ add_library(vpx STATIC ${VPX_C})
 target_include_directories(vpx PRIVATE ${DM}/third_party/libvpx ${DM}/third_party/libvpx/config)
 target_compile_options(vpx PRIVATE -O2 -w -fvisibility=hidden)
 
+add_library(opus STATIC ${OPUS_C})
+target_include_directories(opus PRIVATE ${DM}/third_party/opus ${DM}/third_party/opus/include ${DM}/third_party/opus/celt ${DM}/third_party/opus/silk ${DM}/third_party/opus/src)
+target_compile_definitions(opus PRIVATE OPUS_BUILD USE_ALLOCA HAVE_LRINTF HAVE_LRINT OPUS_ARM_MAY_HAVE_NEON_INTR OPUS_ARM_PRESUME_NEON_INTR OPUS_ARM_PRESUME_AARCH64_NEON_INTR)
+target_compile_options(opus PRIVATE -O2 -w -fvisibility=hidden)
+
 # The replay records every draw on the game's render thread (descriptor writes, pipeline and view lookups, vertex and uniform copies): -O2 there, after the target's -O1
 set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/gfx_vk.c PROPERTIES COMPILE_OPTIONS "-O2" OBJECT_DEPENDS "${SHADER_INC}")
 set_source_files_properties(${DM}/gfx/nvn/hle_nvn.c PROPERTIES COMPILE_OPTIONS "-fno-omit-frame-pointer")   # frame records: DM_NVN_SIZE_TRACE walks the game's call chain from them
@@ -106,7 +112,7 @@ add_library(dmcore OBJECT ${HOST_C} ${GFX_C} ${ANDROID_C} ${ASM_ELF} ${SHADER_IN
 add_dependencies(dmcore game_profile build_stamp)
 target_include_directories(dmcore PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}/compat ${DM}/host ${DM}/gfx/nvn/include ${DM}/gfx/nvn ${DM}/gfx/tex ${DM}/third_party/vulkan-headers/include
-  ${GEN}/${GAME} ${GEN} ${DM}/third_party/libvpx ${DM}/third_party/stb_vorbis)
+  ${GEN}/${GAME} ${GEN} ${DM}/third_party/libvpx ${DM}/third_party/opus/include ${DM}/third_party/stb_vorbis)
 # x18 holds the guest thread's slot block (dm.h dm_slot_get): the compiler must never use it (Android reserves it by default; stated anyway)
 target_compile_options(dmcore PRIVATE
   $<$<COMPILE_LANGUAGE:C>:-include dm_android.h -std=gnu11 -O1 -g -Wall -Wno-unused-function -Wno-unused-variable -Wno-unused-but-set-variable
@@ -115,7 +121,7 @@ target_compile_options(dmcore PRIVATE
 target_compile_definitions(dmcore PRIVATE DM_ANDROID=1)
 
 # no libvulkan.so: vk_driver.c opens it, or DM_VK_DRIVER's driver in its place
-set(DM_LIBS vpx log android nativewindow aaudio mediandk m dl)   # nativewindow: AHardwareBuffer (raw global memory's pools without placed maps, gfx_vk_gmem.inc)
+set(DM_LIBS vpx opus log android nativewindow aaudio mediandk m dl)   # nativewindow: AHardwareBuffer (raw global memory's pools without placed maps, gfx_vk_gmem.inc)
 
 set(GLUE ${ANDROID_NDK}/sources/android/native_app_glue)
 add_library(dmhost_app SHARED $<TARGET_OBJECTS:dmcore> ${CMAKE_CURRENT_SOURCE_DIR}/front_android.c ${CMAKE_CURRENT_SOURCE_DIR}/nvn_demo.c ${GLUE}/android_native_app_glue.c)

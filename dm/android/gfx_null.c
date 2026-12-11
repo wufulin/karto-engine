@@ -273,6 +273,13 @@ void mtl_ubq_release(mtl_ubq *t, uint64_t fence) { (void)t; (void)fence; }
 int mtl_ub_snap_mode(void) { return 0; }
 void mtl_set_vrr_fps(int fps) { (void)fps; }
 void mtl_frame_pacing_times(uint64_t n, uint64_t since, double *a, double *b) { (void)n; (void)since; if (a) *a = 0; if (b) *b = 0; }
+void mtl_pool_add_flags(const void *mem, uint64_t size, uint32_t flags) { (void)flags; mtl_pool_add(mem, size); }
+mtl_b2tq *mtl_b2tq_begin(void) { return NULL; }
+void mtl_b2tq_take(mtl_b2tq *t, const void *copy_rec, uint32_t rec_size, uint32_t rec_off) { (void)t; (void)copy_rec; (void)rec_size; (void)rec_off; }
+void mtl_b2tq_seal(mtl_b2tq *t) { (void)t; }
+void mtl_b2tq_set(mtl_b2tq *t, const uint8_t *cmd_base) { (void)t; (void)cmd_base; }
+void mtl_b2tq_release(mtl_b2tq *t, uint64_t fence) { (void)t; (void)fence; }
+int mtl_b2t_snap_on(void) { return 0; }
 uint64_t mtl_present_screen_wait(double period) { (void)period; return 0; }
 uint64_t mtl_link_drain_take_ns(void) { return 0; }
 void mtl_sub_ready(uint64_t guest_ns) { (void)guest_ns; }

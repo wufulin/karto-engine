@@ -68,3 +68,36 @@ void *dm_net_gethostbyname(const char *name, uint32_t cancel_id) { (void)name; (
 uint32_t dm_net_request_cancel_handle(void) { return 0; }
 int dm_net_cancel(uint32_t id) { (void)id; return 0; }
 const dm_lan_hooks_t *dm_lan_hooks(void) { return NULL; }
+
+// Offline nn::ssl backend stubs (hle_ssl_apple.m uses Apple SecTrust/Network; DM_NETWORK=online stays off on Windows x64)
+#include "ssl_backend.h"
+uint32_t dm_ssl_finalize(void) { return DM_SSL_OK; }
+uint32_t dm_ssl_context_create(void *object, unsigned version) { (void)object; (void)version; return DM_SSL_FAIL; }
+uint32_t dm_ssl_context_destroy(void *object) { (void)object; return DM_SSL_OK; }
+uint32_t dm_ssl_context_id(void *object, uint64_t *out) { (void)object; if (out) *out = 0; return DM_SSL_FAIL; }
+uint32_t dm_ssl_import_server(void *object, uint64_t *id, const void *bytes, unsigned size, int format) { (void)object; if (id) *id = 0; (void)bytes; (void)size; (void)format; return DM_SSL_FAIL; }
+uint32_t dm_ssl_remove_pki(void *object, uint64_t id) { (void)object; (void)id; return DM_SSL_FAIL; }
+uint32_t dm_ssl_connection_create(void *object, void *context) { (void)object; (void)context; return DM_SSL_FAIL; }
+uint32_t dm_ssl_connection_destroy(void *object) { (void)object; return DM_SSL_OK; }
+uint32_t dm_ssl_connection_id(void *object, uint64_t *out, bool context) { (void)object; if (out) *out = 0; (void)context; return DM_SSL_FAIL; }
+uint32_t dm_ssl_set_socket(void *object, int socket) { (void)object; (void)socket; return DM_SSL_FAIL; }
+uint32_t dm_ssl_get_socket(void *object, int *out) { (void)object; if (out) *out = -1; return DM_SSL_FAIL; }
+uint32_t dm_ssl_set_hostname(void *object, const char *name, unsigned size) { (void)object; (void)name; (void)size; return DM_SSL_FAIL; }
+uint32_t dm_ssl_get_hostname(void *object, char *out, unsigned *size, unsigned capacity) { (void)object; (void)out; if (size) *size = 0; (void)capacity; return DM_SSL_FAIL; }
+uint32_t dm_ssl_set_value(void *object, int property, unsigned value) { (void)object; (void)property; (void)value; return DM_SSL_FAIL; }
+uint32_t dm_ssl_get_value(void *object, int property, unsigned *out) { (void)object; (void)property; if (out) *out = 0; return DM_SSL_FAIL; }
+uint32_t dm_ssl_set_option(void *object, int option, unsigned value) { (void)object; (void)option; (void)value; return DM_SSL_FAIL; }
+uint32_t dm_ssl_get_option(void *object, void *out_bool, int option) { (void)object; (void)out_bool; (void)option; return DM_SSL_FAIL; }
+uint32_t dm_ssl_handshake(void *object) { (void)object; return DM_SSL_FAIL; }
+uint32_t dm_ssl_handshake_certs(void *object, unsigned *size, unsigned *count, void *buffer, unsigned capacity, bool registered_buffer) { (void)object; if (size) *size = 0; if (count) *count = 0; (void)buffer; (void)capacity; (void)registered_buffer; return DM_SSL_FAIL; }
+uint32_t dm_ssl_set_cert_buffer(void *object, void *buffer, unsigned capacity) { (void)object; (void)buffer; (void)capacity; return DM_SSL_FAIL; }
+uint32_t dm_ssl_needed_cert_size(void *object, unsigned *out) { (void)object; if (out) *out = 0; return DM_SSL_FAIL; }
+uint32_t dm_ssl_cipher_info(void *object, void *out) { (void)object; (void)out; return DM_SSL_FAIL; }
+uint32_t dm_ssl_read(void *object, void *buffer, int *out, unsigned capacity, bool peek) { (void)object; (void)buffer; if (out) *out = 0; (void)capacity; (void)peek; return DM_SSL_FAIL; }
+uint32_t dm_ssl_write(void *object, const void *buffer, int *out, unsigned size) { (void)object; (void)buffer; if (out) *out = 0; (void)size; return DM_SSL_FAIL; }
+uint32_t dm_ssl_pending(void *object, int *out) { (void)object; if (out) *out = 0; return DM_SSL_FAIL; }
+uint32_t dm_ssl_poll(void *object, unsigned *out, const unsigned *events, unsigned timeout_ms) { (void)object; if (out) *out = 0; (void)events; (void)timeout_ms; return DM_SSL_FAIL; }
+uint32_t dm_ssl_last_error(void *object, uint32_t *out, bool verify) { (void)object; if (out) *out = 0; (void)verify; return DM_SSL_FAIL; }
+uint32_t dm_ssl_set_alpn(void *object, const uint8_t *data, unsigned size) { (void)object; (void)data; (void)size; return DM_SSL_FAIL; }
+uint32_t dm_ssl_get_alpn(void *object, unsigned *state, uint8_t *buffer, unsigned *size, unsigned capacity) { (void)object; if (state) *state = 0; (void)buffer; if (size) *size = 0; (void)capacity; return DM_SSL_FAIL; }
+uint32_t dm_ssl_cert_detail(void *out, const void *buffer, unsigned index) { (void)out; (void)buffer; (void)index; return DM_SSL_FAIL; }

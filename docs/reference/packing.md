@@ -9,6 +9,13 @@
 - **Fix:** `scan_dump` and `pack_dump.py` select the program declared by the requested version. A whole update may change the leading platform byte from `01` to `04` with the rest of the ID equal. Profile selection and shader inputs follow that program, and the DLC indices still use the base application's add-on content ID. Selecting `-p v0` keeps the base program.
 - **Found on:** [Red Dead Redemption: Nintendo Switch 2 Edition](../../dm/games/040000B0196AA000/README.md). The dump built with the complete update and one DLC image. `test_nsp_dump.py` covers both version selections, DLC ownership and rejection of an unrelated program ID.
 
+### REDengine 3 startup options at the RomFS root
+
+- **Symptom:** startup opens `host:/bin/gameconf.cfg`, finds no `host:/bin/commandline.txt`, then waits before the first frame.
+- **Cause:** the Switch 2 initialization state treats a failed read of `bin/commandline.txt` as a startup failure. The executable cleans up and then loops in `SleepThread` with a one-day timeout. The supplied NUP has the options at `commandline.txt` at the root of the RomFS.
+- **Fix:** when an image has the REDengine Switch 2 config and shader cache, `packed_romfs` stages the root file's bytes at the requested path if it is missing. A file already at the requested path takes precedence.
+- **Found on:** [The Witcher 3: Wild Hunt — Nintendo Switch 2 Edition](../../dm/games/040012F028BC2000/README.md). The original image stalled, and an overlay with the original options at the expected path reached NVN initialization. `test_nsp_romfs.py` checks staging, cache reuse and the existing native path.
+
 ### An iOS build stops when the profile has no prewarm seed list
 
 - **Symptom:** after the shader build, `build_ipa.sh` stops at `copy shader tables` because `pso_manifest.tsv` does not exist. This also stops the shell's game-framework build.
@@ -223,6 +230,14 @@
 - **Further rollout (2026-11-17 to 2026-11-19, issues [#2924](https://github.com/seedds/nxnative/issues/2924), [#2927](https://github.com/seedds/nxnative/issues/2927), [#2946](https://github.com/seedds/nxnative/issues/2946), [#2964](https://github.com/seedds/nxnative/issues/2964) and [#2950](https://github.com/seedds/nxnative/issues/2950)):** [Odyssey](../../dm/games/0100000000010000/README.md#files-and-shaders), [Breath of the Wild](../../dm/games/01007EF00011E000/README.md#files-and-shaders), [Wonder](../../dm/games/010015100B514000/README.md#shaders), [Mario Tennis Fever](../../dm/games/0400D4201C6EA000/README.md#shaders), [Orbitals](../../dm/games/040032B023CA4000/README.md#shaders), [Fire Emblem Fortune's Weave](../../dm/games/04007EF01F8AE000/README.md#shaders), [Pokémon Legends: Z-A](../../dm/games/0100F43008C44000/README.md#files-and-shaders), [Super Smash Bros. Ultimate](../../dm/games/01006A800016E000/README.md#files-and-shaders), [Mario Kart World](../../dm/games/0400C3F00006E000/README.md#shaders) and [Final Fantasy XII The Zodiac Age](../../dm/games/0100EB100AB42000/README.md#files-and-shaders) have verified representative refreshes. Their notes record the checks and limits.
 - **Found on:** Duplicate source labels occurred in the executable scan for [Echoes of Wisdom](../../dm/games/01008CF01BAAC000/README.md#found-on-this-game) and across RomFS files for [Fast Fusion](../../dm/games/040041E0212AE000/README.md#found-on-this-game). In [Splatoon Raiders](../../dm/games/0400380020056000/README.md) ([issue #1263](https://github.com/seedds/nxnative/issues/1263)), [NVN2 task and mesh shaders](shaders.md#nvn2-task-and-mesh-shaders) moved one row from vertex to mesh. Donkey Kong Bananza, Pokemon Pokopia and Hyrule Warriors: Age of Imprisonment were checked and hold no such shader; Fire Emblem Fortune's Weave was not checked, as no dump was at hand.
 
+### A non-rendering entry program has no shader library
+
+- **Symptom:** packing a collection stops with `[RED] the shader split found no shaders in main or the RomFS` on its entry program.
+- **Cause:** an application can start in a program that only hands off to a different executable. BLUE REFLECTION Quartet's program 0 calls `oe::ExecuteProgram(1, nullptr, 0)` in `nnMain`, before any graphics initialization. The usual NVN split requires at least one shader.
+- **Fix:** set `shaderless on` for the verified dispatcher. The packers omit its shader library and still require and package the rendering programs' libraries. An unregistered build goes through the usual shader detection and split.
+- **Check:** the Mac development build handed off from program 0 to the menu. `test_nsp_mac_app.py` covers a packaged rendering sibling alongside a shaderless entry, and `test_ipa_tables.py` checks that the dispatcher needs only its rewriter tables.
+- **Found on:** [BLUE REFLECTION Quartet](../../dm/games/0100DBD024EF6000/README.md), cartridge 1.0.0.
+
 ### TT Games shaders are missing from the executable and DAT archives
 
 - **Symptom:** a provisional build of LEGO Star Wars: The Skywalker Saga reports loose control sections with no code area and misses the shaders in its `.nnx_shaders` members.
@@ -236,6 +251,13 @@
 - **Cause:** the CC4 reader handled stored members and OODL chunks. DFLT uses the same 12-byte chunk header with little-endian stored and decoded lengths. Each compressed chunk in the tested DLC holds one final DEFLATE block. The type bits are 0 for dynamic Huffman and 1 for fixed Huffman. Standard DEFLATE expects 2 for dynamic Huffman.
 - **Fix:** interpret the DFLT block type before decoding with zlib. Require the decoder to consume the whole chunk and produce exactly its declared length within the indexed member size.
 - **Found on:** [LEGO Star Wars: The Skywalker Saga](../../dm/games/010042D00D900000/README.md) 1.10.0. All 551 compressed chunks from 83 shader members in 15 DLC archives decode. The full split adds 984 shader keys to the 98,315 from the updated game and reports no unreadable files.
+
+### TT Games CC4 layout -11 shader archives are unreadable
+
+- **Symptom:** the shader split reports `unsupported CC4 version 2, layout -11` and leaves out the shaders in those DAT archives.
+- **Cause:** the reader only understood layout -13. Layout -11 uses a 32-bit path hash with multiplier `0x199933` and a full 64-bit member offset. Its compressed shader members use headerless RFPK streams inside the same 12-byte chunk framing as OODL and DFLT.
+- **Fix:** select the hash width, hash algorithm, and offset decoding from the index layout. Read the RFPK commands within the enclosing chunk's input and output lengths, including overlapping backreferences. The reader still decodes only named `.nnx_shaders` members.
+- **Found on:** [LEGO CITY UNDERCOVER](../../dm/games/01003A30012C0000/README.md) 1.0.2. [Wanneshey reported the format and diagnosed the missing shaders](https://github.com/seedds/nxnative/issues/3595). The Mac development build reproduced the increase from 331 to 24,063 unique stages, with all five DAT archives readable.
 
 ### TT Games / Double Eleven .DATNX gameplay shaders are missing
 
@@ -635,6 +657,13 @@
 - **Fix:** `build_folder` in `scripts/build_ipa_from_nsp.py` gives a program packed with the first `<work dir>/programs/<id>_build` under `--work-dir`; the first program, a game of one program and `--program N` alone keep the folder as named. Test: `test_nsp_build_folder.py`.
 - **Found on:** [Super Mario 3D All-Stars](../../dm/games/010049900F546000/README.md#found-on-this-game), 1.1.4, built by NX2Apple 1.2.1 as one IPA.
 
+### A shader capture cannot mount the launcher's RomFS
+
+- **Symptom:** A shader capture stops with `[RED] fs::MountRom(rom0, program index 0): no RomFS of program 0`, followed by a crash before the first frame.
+- **Cause:** The capture boots a child program before the packer writes the final `programs.tsv`. The child loads shared files from the launcher's RomFS. With no table, the host mounts the child's own RomFS at `rom0:` and the files are missing.
+- **Fix:** `build_ipa_from_nsp.py` gives a child program's build-time boots a temporary `DM_PROGRAMS` table with the path to program 0's packed RomFS. The same host lookup serves the capture and the final collection. `test_nsp_multi_program.py` verifies the capture sees the launcher path.
+- **Found on:** [Kingdom Hearts HD 1.5 + 2.5 ReMIX](../../dm/games/010090C022978000/README.md#found-on-this-game), 1.0.0.
+
 ### A dump tool's `.listing` files in the game's folders
 
 - **Symptom:** a game built from a dump folder crashes in its own code while it loads, where builds from other dumps of the same version play: Nintendo Switch Sports Resort at `main+0x9d7c60`, listing its `Parameter` folders.
@@ -795,6 +824,20 @@
 - **Cause:** `shader_split.py` selected captured `.glslc` programs and decoded `.ushaderbytecode` archives by extension alone. macOS AppleDouble sidecars retain that extension, but their `._<name>` files contain metadata rather than shader bytes.
 - **Fix:** exclude `._` names when listing both external shader directories, including `DM_GLSLC_CAPTURE` and `DM_UE_SHADERS` overrides. Other dot-prefixed names remain valid inputs, and malformed real inputs still fail their normal validation.
 - **Found on:** an external-drive build reported in [issue #229's follow-up](https://github.com/seedds/nxnative/issues/229#issuecomment-6563450365). That commenter used a different, unnamed game; this fixes the sidecar failure, not the original Metroid Prime 4 port.
+
+### The NRO capture takes the AppleDouble file for the captured module
+
+- **Symptom:** with the build folder on an exFAT or FAT drive, the NRO capture boots the game and then stops with `the game loaded none of the <n> NRO(s) its NRR registers and no file holds`, although the host wrote the module.
+- **Cause:** the same AppleDouble files as above. The host writes `<sha>.nro` to `nro_<version>/capture.partial`, and macOS writes `._<sha>.nro` beside it. `capture_nro` listed the folder with `cap.glob('*.nro')`, sorted, where the 4 KB sidecar comes first: its stem `._<sha>` is no missing hash, so the capture counted as failed.
+- **Fix:** `scripts/build_ipa_from_nsp.py` `capture_nro` lists the capture with `files_with_suffix`, which skips `._` names, for both the readiness check and the result. The shader split's key takes the captured NROs without their sidecars too, so a changed attribute no longer splits again. `dm/tools/tests/test_nro_pack.py` `test_capture_skips_appledouble_sidecar` writes the sidecar first; the old listing fails it.
+- **Found on:** [Mario Tennis Fever](../../dm/games/0400D4201C6EA000/README.md), built from an exFAT drive. Applies to every game whose code is an NRO it decodes at run time.
+
+### The shader steps spend their time in the file system on an exFAT drive
+
+- **Symptom:** with the build folder on an exFAT or FAT drive, the shader step runs far slower than on the internal disk, and Activity Monitor shows `fskitd`, `UVFSService`, `kernel_task` and `fseventsd` busy while it runs. Metroid Prime 4 Beyond's Mac shaders compiled about 1,200 a minute on an M1 Pro, with 37 % of the CPU's time in the system and about 1.4 of its 10 cores in those processes.
+- **Cause:** macOS drives exFAT and FAT in user space through FSKit (`fskit`), where a small file's life (create, write 40 KB, read, stat, delete) took 2.3–2.8 ms against 0.13–0.2 ms on internal APFS (macOS 27.2.1). Both `WORK` (`<id>_build/tmp`: `dmsh_build.py`'s batch jobs, SPIR-V, MSL and AIR files; the Vulkan and GL steps' `TMPDIR`) and `dmsh_build.py`'s in-flight output folder (`shader/cache/b-<chain>/`: `.metallib`, `.metal` and `.json` files written, renamed, staged into `cas-<chain>.db` and immediately unlinked) churned loose small files on the exFAT volume. SQLite `cas-<chain>.db` on exFAT added no measurable overhead.
+- **Fix:** `dm/tools/vol_space.py` `fs_type` queries the volume's file system via Darwin's `statfs64` (shared with `dm/ios/tools/pack_ipa.py`). When the caller sets no `WORK` and `<id>_build/tmp` is on `exfat` or `msdos`, `scripts/build_ipa_from_nsp.py` `scratch_environ` hands `scratch_work` the system's temporary folder as the `WORK` root, unless that folder is itself on a slow file system or has less than `SCRATCH_GB` (4 GB) free (Metroid Prime 4 Beyond's 260,000 shaders used at most ~700 MB at once); a caller's `WORK` is kept. `dm/gfx/tools/dmsh_build.py` also stages per-shader in-flight outputs inside `WORK` (`STAGE_DIR`: `w/out-mac`, `w/out-ios`), so no loose per-shader files touch `shader/cache/b-<chain>/` and only `cas-<chain>.db` and the final sequential `b-<chain>.img` write to the output volume (fallback still restores loose files into `b-<chain>/` on image write failure). On 501 [Bayonetta 2](../../dm/games/01007960049A0000/README.md) shaders on an exFAT disk image (M4 Pro, macOS 27.2.1, `J=8`), cold compile dropped from 45.5–66.7 s (baseline) and 35.1–48.7 s (`WORK` only) to 24.0–26.1 s (matching APFS), and warm-cache restore dropped from 31.6 s (baseline) and 33.6 s (`WORK` only) to 11.2 s. Covered by `dm/tools/tests/test_vol_space.py`, `dm/tools/tests/test_nsp_external_drive.py` and `dm/tools/tests/test_shader_toolchain_cache.py`.
+- **Found on:** [Metroid Prime 4: Beyond](../../dm/games/010019A01E2F2000/README.md) ([PR #3738](https://github.com/seedds/nxnative/pull/3738)), built on an exFAT drive. Applies to every game.
 
 ## Compressed inputs
 

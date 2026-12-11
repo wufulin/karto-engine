@@ -3,10 +3,10 @@
 The screen before the game starts shows the settings the game supports. A setting that only matters while another is on appears under it and disappears when that one is turned off. Tap **Play** to start; the app remembers your choices for the next start. All settings are on one scrollable screen, under **Game**, **Controls** and **Performance**. Tap a menu or move a slider there; no settings page needs opening. **Upscaling** is in **Game**, beside **Console mode**. A Mac app shows the same settings in a [window of its own](#the-mac-settings-window).
 
 - [Tested defaults](#tested-defaults)
-- [Game](#game): [Frame rate](#frame-rate), [Frame generation](#frame-generation), [Render scale](#render-scale), [Console mode](#console-mode), [TV resolution](#tv-resolution), [Upscaling](#upscaling), [Game's upscaler](#games-upscaler), [HDR](#hdr), [Texture filtering](#texture-filtering), [Game language](#game-language), [Rotation](#rotation), [Frame-rate counter](#frame-rate-counter)
-- [Controls](#controls): [Touch feedback](#touch-feedback), [Game rumble](#game-rumble), [Rumble strength](#rumble-strength), [Rumble cutoff](#rumble-cutoff), [Press a button to join](#press-a-button-to-join)
+- [Game](#game): [Frame rate](#frame-rate), [Frame generation](#frame-generation), [Render scale](#render-scale), [Console mode](#console-mode), [TV resolution](#tv-resolution), [Upscaling](#upscaling), [Game's upscaler](#games-upscaler), [HDR](#hdr), [Texture filtering](#texture-filtering), [Game language](#game-language), [Custom viewport](#custom-viewport), [Rotation](#rotation), [Frame-rate counter](#frame-rate-counter)
+- [Controls](#controls): [Touch feedback](#touch-feedback), [Menu button](#menu-button), [Game rumble](#game-rumble), [Rumble strength](#rumble-strength), [Rumble cutoff](#rumble-cutoff), [Press a button to join](#press-a-button-to-join), [Keyboard mode](#keyboard-mode), [Controllers in the background](#controllers-in-the-background)
 - [Performance](#performance): [Frame buffering](#frame-buffering), [Metal 4 pipelines](#metal-4-pipelines), [Pipeline prebuild](#pipeline-prebuild), [Encode thread](#encode-thread), [Hold frames when late](#hold-frames-when-late), [Performance HUD](#performance-hud), [Reset to tested defaults](#reset-to-tested-defaults)
-- [The Mac settings window](#the-mac-settings-window): [Display mode](#display-mode)
+- [The Mac settings window](#the-mac-settings-window): [Display mode](#display-mode), [Pause when the game window loses focus](#pause-when-the-game-window-loses-focus)
 - [In-game menu](#in-game-menu)
 - [TV](#tv)
 - [Settings in a file](#settings-in-a-file)
@@ -112,6 +112,12 @@ Mac (NVN games). Sets a minimum anisotropic filtering level (**2x** to **16x**) 
 
 The game's own languages. The app was packed with one of them; pick another here without repacking. A game packed from a dump or a NUP may come without its list: every language is offered then, with a note, and a game that lacks the one you pick may show another.
 
+### Custom viewport
+
+iPhone and iPad, off by default. Turn **Custom viewport** on to size the landscape picture from 60 % to 100 % of Fit in 5 percentage point steps (**Picture size**) and move it through the available space in 25 percentage point steps (**Horizontal position** and **Vertical position**). Zero centers the picture; negative values move it left or up, and positive values move it right or down. If the picture already spans an axis, it stays fixed on that axis. Custom viewport preserves the picture's aspect ratio (no cropping or stretching) and keeps the virtual controls at the screen edges so you can move the picture clear of them. In handheld mode, a touch outside the custom picture still works on virtual controls but cannot start a game touch.
+
+Turn it on under **Advanced settings** on the start screen or in the in-game gear menu. The three adjustment rows appear while **Custom viewport** is on; in the gear menu, each pick applies at once and is saved for the next launch. Portrait, tabletop and external TV displays keep their fitted layouts. [Render scale](#render-scale) independently controls the game's 3D render resolution where the profile supports it.
+
 ### Picture shape
 
 Games whose profile supports it (Breath of the Wild, Animal Crossing: New Horizons). **iPhone Duo screen (1.43:1)** renders a taller picture of the Duo's own shape: the sides of 16:9 with more above and below, and the HUD at the screen's edges. **16:9** is the Switch's picture. The taller picture has about a quarter more pixels, so it runs a little slower and warmer.
@@ -139,13 +145,17 @@ If another nxnative player is missing, enter their local IPv4 address under **Pl
 
 A light tap from the phone when you press an on-screen button.
 
+### Menu button
+
+iPhone and iPad. Controls the gear that opens the [in-game menu](#in-game-menu). **Dimmed** (default) dims the gear to 25% opacity after three idle seconds; touching the gear restores full opacity, which stays while its menu is open or while you drag it. **Auto-hide** fades the gear completely out after three idle seconds (ideal when playing with a controller): touch the screen anywhere to bring it back without opening the menu, then tap it. **Off** hides the gear completely and gives its touch area back to the game or controls. The setting is only on the start screen so you cannot lock yourself out during play; to change it, fully close the app and use **Menu button** in **Controls** on the start screen. **Reset to tested defaults** also returns a moved gear to the top centre when you tap **Play**.
+
 ### Game rumble
 
 The game's vibration, on the phone or on a connected controller.
 
 ### Rumble strength
 
-How strong the game's vibration is, from 0 to 300 %.
+How strong the game's vibration is, from 0 to 1600 %, in steps of 50 %. A game written for the Switch 2's controllers can send very quiet vibration: Ocarina of Time feels right at about 1200 % on a Switch Pro Controller. At these levels a Switch game's ordinary rumble is at full strength all the time.
 
 ### Rumble cutoff
 
@@ -154,6 +164,18 @@ A controller's vibration weaker than this stays off, and the rest is spread over
 ### Press a button to join
 
 Off by default: each controller is a player as soon as it connects, in the order the system lists them. On: a controller becomes a player only when you press one of its buttons, as the lowest player free, so the players choose their order and how many play. That press also reaches the game. When a game asks for more players than have joined, a prompt over the game waits for the others to press a button; B closes it.
+
+### Keyboard mode
+
+Mac only. **Shared** (the default): all keyboards and the first controller play as one player. **Separate**: all keyboards share one separate player slot and join on their first mapped key press (with a controller already connected, the controller takes player 1 and the keyboard takes player 2). **Per keyboard**: each physical keyboard joins as its own player on its first mapped key press. Turn on **Press a button to join** alongside either mode to let keyboards and controllers claim player slots in press order. Per keyboard requires macOS **Input Monitoring** access for the app; macOS applies that permission the next time the app starts, and until then the keyboard plays in Separate mode. In an `env.txt`: `DM_KBD_PLAYER=separate` (Separate), `DM_KBD_PLAYER=each` (Per keyboard), or `DM_KBD_PLAYER=own` (the keyboard holds player 1 from start, controllers from player 2 on).
+
+### Controllers in the background
+
+Mac only, off by default: when the game window is no longer in front (you click another app or a window on another screen), the game lets go of the controllers as well as the keyboard and the mouse, so nothing stays pressed. On: controllers keep playing the game while another window is in front, for a guide or a chat beside it, and the game stays in focus so it does not pause while you play (set `DM_FOCUS_KEEP=0` if you still want it to pause out of focus); the keyboard and the mouse still reach the game only while its window is in front. Minimizing the game or an open dialog (a name entry, the user picker) still lets go of the controllers. In an `env.txt`: `DM_PAD_BACKGROUND=1`.
+
+### Left / Right stick dead zone
+
+**Default** uses each controller's built-in dead zone (10 % for Apple GameController pads, 12 % for raw HID / USB Xbox / Steam Controller pads, 7 % for Switch 1 Pro / Joy-Con HID, and the controller's own calibrated dead zone for Switch 2 pads). Choose a percentage up to 50 % to stop a worn or drifting stick from moving at rest while rescaling the remaining travel to full tilt, or **Off** (`0`) to pass sticks without a host dead zone. Applies to physical controllers only (including Joy-Cons); keyboard, touch and scripted input are unchanged.
 
 ### Switch 2 controllers
 
@@ -227,6 +249,13 @@ Built in the background while playing instead, the stand-ins took an iPhone 17 P
 - **When to change it:** turn it off if you don't want to wait at that first start.
 - **Cost:** on, a wait of a few minutes once. Off, no wait, but a pipeline seen for the first time makes the game stall briefly while it is built, until the archive holds it.
 
+### Startup shader limit
+
+Caps how many shaders and pipelines from the prewarm lists are prepared before the first frame behind the **Preparing shaders** screen. Defaults to **No limit** (`0`). Even with **No limit**, live launches prepare your device's own list (`pso_user.tsv`) first, stop early under OS memory pressure or low iOS memory headroom, and promote skipped shaders built during play into your device's list for the next launch. Choosing a lower limit (such as `6000`) adds a fixed row cap on top of that guard. Any custom integer can also be set with `DM_PSO_WARM_MAX=<n>` in `env.txt`.
+
+- **When to change it:** set a limit (for example `6000`) on tighter-memory devices when a large community prewarm list makes startup slow or pushes the app into out-of-memory crashes.
+- **Cost:** lowering the limit shortens startup and uses less upfront memory, at the cost of compiling skipped shaders while playing (stutters until your device's list grows).
+
 ### Encode thread
 
 The app turns the game's graphics commands into Metal commands on a thread of its own instead of the game's submitting thread, so the game's thread can go on sooner (in Breath of the Wild about 4 ms per frame instead of 8; in Donkey Kong Bananza's heavy checkpoint save on M1 Max, 49.85 → 56.75 fps). Frame buffering needs it for games that present their frames from another thread than the one that draws them. It is on by default on both iPhone and Mac.
@@ -265,7 +294,7 @@ Sets every setting back to the game's tested default; **Play** then forgets your
 
 ## The Mac settings window
 
-A Mac app ([A Mac app](development.md#a-mac-app)) shows its settings in a Switch-style window before the game starts, sharing its card layout, controls and defaults with the iPhone and iPad launcher. The main page shows the game's icon tile, name, publisher (from `control.nacp`), version and **Play** (`Return`) over the most used settings (**Frame rate**, **Render scale**, **Console mode**, **Game language**, **Display mode**, **Game rumble**, **LAN play**, **Microphone** when the game uses it), **Cloud saves** and any prewarm controls. **Render scale** shows the picture's size in pixels beside the percentage for the chosen **Console mode**, when the game's profile has it (Breath of the Wild: 1600 × 900 docked, 1280 × 720 handheld at 100 %). Choices of two or three short options sit side by side with a sliding thumb; longer choices use a menu, and a setting's explanation is behind an ⓘ button after its name. Every changed setting highlights its row symbol in the accent colour, and sliders and multi-option menus show a **Reset** link. Infrequent settings, LAN peer addresses, active `env.txt` overrides (with **Show in Finder**) and **Reset to Tested Defaults** live in a secondary **Advanced settings** navigation page (`Esc` or ⌘[ returns to the main page) whose row shows how many advanced settings differ from the tested defaults. **Frame-rate counter**, **Rotation** and **Touch feedback** are only on the iPhone and iPad.
+A Mac app ([A Mac app](development.md#a-mac-app)) shows its settings in a Switch-style window before the game starts, sharing its card layout, controls and defaults with the iPhone and iPad launcher. The main page shows the game's icon tile, name, publisher (from `control.nacp`), version and **Play** (`Return`) over the most used settings (**Frame rate**, **Render scale**, **Console mode**, **Game language**, **Display mode**, **Game rumble**, **LAN play**, **Microphone** when the game uses it), **User**, **Cloud saves** and any prewarm controls. **Render scale** shows the picture's size in pixels beside the percentage for the chosen **Console mode**, when the game's profile has it (Breath of the Wild: 1600 × 900 docked, 1280 × 720 handheld at 100 %). Choices of two or three short options sit side by side with a sliding thumb; longer choices use a menu, and a setting's explanation is behind an ⓘ button after its name. Every changed setting highlights its row symbol in the accent colour, and sliders and multi-option menus show a **Reset** link. Infrequent settings, LAN peer addresses, active `env.txt` overrides (with **Show in Finder**) and **Reset to Tested Defaults** live in a secondary **Advanced settings** navigation page (`Esc` or ⌘[ returns to the main page) whose row shows how many advanced settings differ from the tested defaults. **Frame-rate counter**, **Rotation** and **Touch feedback** are only on the iPhone and iPad.
 
 Click **Play** (or press Return) to start the game. ⌘Q or closing the window ends the app without the game; ⌘H hides the window and ⌘M minimizes it. The window opens centred with a fixed width, keeps a margin from the screen's top and bottom edges, refits to the display it moves to, and keeps one fixed height when navigating into **Advanced settings**. The app remembers your choices for that game, and a game started without the window, from a front end or with the window turned off, uses them too ([Saved choices](frontends.md#saved-choices)). A setting fixed by an `env.txt` or by the program that started the app is shown greyed out.
 
@@ -275,13 +304,23 @@ Turn off **Show this window at launch** (the checkbox on the main page's last li
 
 **Window** or **Fullscreen**: how the game's window opens. ⌃⌘F or the green button changes it while you play. In an `env.txt`: `DM_FULLSCREEN=1` or `0`.
 
+### Pause when the game window loses focus
+
+On the Mac, this option pauses the game, graphics, and audio while another window has focus or the game is minimized. The game resumes when its window is active again. Off by default. In `env.txt`, set `DM_PAUSE_ON_FOCUS_LOSS=1`. `DM_FOCUS_KEEP=1` (including scripted runs and `DM_PAD_BACKGROUND=1`, unless overridden with `DM_FOCUS_KEEP=0`) takes precedence.
+
+During play, **Window › Pause When Unfocused** toggles this setting for the current session.
+
+### User
+
+On both Mac and iPhone/iPad, **User** picks which local user plays when the game starts (up to 8 users, stored in `<DM_SAVE>.users`). Each user keeps separate account save data (`save/` for User 1, `save_user2/` through `save_user8/` beside it for Users 2–8), separate save backups, and separate cloud sync, while device saves stay console-wide just as on a Switch. **Add User…** registers a new local user with an optional nickname (up to 32 UTF-8 bytes) and **Rename…** updates the active user's nickname (leaving it blank restores `Player` / `Player N`); on the Mac, **Show Save in Finder** opens the active user's save folder. Users added or renamed here are the same Horizon accounts seen by in-game user pickers (`ShowUserSelector` / `ListAllUsers`), so two players can keep separate single-player saves and also join each other in local co-op. Quit the game before switching users. In an `env.txt`: `DM_USER=<1..8>` fixes the preselected user for that launch (and `DM_NICK=<name>` overrides User 1's nickname).
+
 ### Cloud saves folder
 
 **Choose Folder…** in the **Cloud saves** row picks the iCloud Drive folder the game's save is synced through, the one the iPhone app chose in its launcher's **Cloud saves**, or the game's own folder inside it, named after its title ID ([Cloud saves](#cloud-saves)); with a folder chosen, **Change…** opens a menu to pick another folder, show it in Finder, or **Turn Off Cloud Saves**. Off by default. macOS may ask once whether the app may open iCloud Drive; if the game log says `this app may not open iCloud Drive`, allow it in System Settings › Privacy & Security › Files and Folders. In an `env.txt`: `DM_SAVE_SYNC=<folder>`, or `DM_SAVE_SYNC=icloud` for iCloud Drive › nxnative Saves; the window then shows it fixed.
 
 ## Cloud saves
 
-The Mac app and the iPhone app of one game can share a save through iCloud Drive. Choose the same iCloud Drive folder on both: **Cloud saves** › **Choose Folder…** in the Mac settings window, and **Cloud saves** in the iPhone launcher (any folder, for instance one named **nxnative Saves**). Each game keeps one file there, `<title ID>/save.dmsync`, which holds the whole save.
+The Mac app and the iPhone app of one game can share a save through iCloud Drive. Choose the same iCloud Drive folder on both: **Cloud saves** › **Choose Folder…** in the Mac settings window, and **Cloud saves** in the iPhone launcher (any folder, for instance one named **nxnative Saves**). User 1 keeps `<title ID>/save.dmsync` there (holding User 1's account save and any shared device save); Users 2–8 each keep their own `<title ID>/save_user<N>.dmsync` (holding that user's account save), so switching users never overwrites another user's cloud save.
 
 When the game starts, it brings the save from iCloud Drive in if only that one changed since the last sync; a few seconds after the game saves, it sends its save if only this one changed. The iPhone app also sends when it goes to the background, and the Mac app once the game has quit. If you played on both without the save getting across in between, **Play** asks which save to keep: each with its date and size, since the newer one is not always the one with more progress (a new game saved a minute later is newer). The one you don't pick is kept, as below. Without the settings screen (the Mac's `DM_LAUNCHER=0`), the newer save wins.
 
@@ -295,7 +334,9 @@ Each time the game starts, with or without cloud saves, the save it starts from 
 
 ## In-game menu
 
-On the iPhone and iPad the gear at the top centre of the touch controls opens a menu while the game runs; it stays when a controller hides the other controls. It holds **Console mode**, **Rotation** and the **Frame-rate counter**, then **Controller layout** (**2D**, **3D**, and **Tap**, no controls and every touch to the game, in handheld mode), **Touch feedback** and **Game rumble**: the settings that take effect at once. A choice opens to show its options, the current one ticked. The menu's text keeps one size whatever the system text size, so it stays short over the game. A change is remembered as on the settings screen, which shows it at the next start; a setting `Documents/env.txt` fixes is shown, not changed. The other settings need the game to start again, so they are only on the settings screen: close the app fully and open it again.
+On the iPhone and iPad the gear starts at the top centre of the touch controls. Tap it to open the menu or drag it within the safe area; dropping it near the top centre snaps it back to the default slot, and dropping it where it would overlap a touch control returns it to its previous position. The app remembers the position per game and temporarily uses the top centre if that spot would overlap a control in the current layout. [Menu button](#menu-button) controls its visibility, including when a controller is connected.
+
+The menu holds **Console mode**, **Custom viewport** (with **Picture size**, **Horizontal position** and **Vertical position** while on), **Rotation** and the **Frame-rate counter**, then **Controller layout** (**2D**, **3D**, and **Tap**, no controls and every touch to the game, in handheld mode), **Touch feedback** and **Game rumble**: the settings that take effect at once. A choice or range opens to show its options, the current one ticked. The menu's text keeps one size whatever the system text size, so it stays short over the game. A change is remembered as on the settings screen, which shows it at the next start; a setting `Documents/env.txt` fixes is shown, not changed. The other settings need the game to start again, so they are only on the settings screen: close the app fully and open it again.
 
 Console mode changes as on a Switch put in or taken out of its dock. While a TV shows the game it stays **Docked**, and the mode you pick applies when the TV is disconnected. **Docked** removes the Tap layout, as a docked Switch reads no touch screen.
 
@@ -320,16 +361,24 @@ A line like `DM_PRESENT_SNAP=0` in `Documents/env.txt` (in the Files app, under 
 | TV resolution | `DM_DISPLAY_RES` | `auto`, `720`, `1080`, `1440`, `2160` |
 | Game language | `DM_LANG` | a language code, such as `ja` |
 | Display mode (Mac) | `DM_FULLSCREEN` | `1` fullscreen, `0` a window |
+| Pause when the game window loses focus (Mac) | `DM_PAUSE_ON_FOCUS_LOSS` | `1` on, `0` off |
 | Cloud saves folder (Mac) | `DM_SAVE_SYNC` | a folder; `icloud`: iCloud Drive › nxnative Saves; `0`: off |
 | Start save backups | `DM_SAVE_BACKUPS` | `0`: off (on by default: keeps up to 10 / 256 MB in `<save>-backups/<date> start`) |
+| Custom viewport (iPhone and iPad) | `DM_VIEWPORT_CUSTOM` | `1` enables the custom landscape viewport settings, `0` centered Fit (default) |
+| Picture size | `DM_VIEWPORT_SCALE` | `0.60` to `1.00` of Fit, default `1.00` |
+| Picture position | `DM_VIEWPORT_X`, `DM_VIEWPORT_Y` | `-1.00` to `1.00` of the travel from center to the edge on each axis, default `0` |
 | Picture shape | `DM_SCREEN_ASPECT` | On builds with screen-shape stubs, `auto` the app window's own shape where it is taller than 16:9 (iPad 4:3, iPhone Duo 1.43:1), else 16:9 (iOS only); `1.6` MacBook (16:10, Mac only); `1.43` the iPhone Duo's shape, `0` 16:9 |
 | Rotation (iPhone and iPad) | `DM_ROTATION` | `auto` as the device turns, `landscape`, `portrait` |
 | Frame-rate counter | `DM_SHOW_FPS` | `1`, `0` |
 | Touch feedback | `DM_TOUCH_HAPTICS` | `1`, `0` |
+| Menu button (iPhone and iPad) | `DM_MENU_BUTTON` | `dim` (default), `fade` hidden until a touch, `off` |
 | Game rumble | `DM_RUMBLE` | `1`, `0` |
-| Rumble strength | `DM_RUMBLE_GAIN` | `0` to `3` |
+| Rumble strength | `DM_RUMBLE_GAIN` | `0` to `16` |
 | Rumble cutoff | `DM_RUMBLE_MIN` | `0` to `0.9` |
 | Press a button to join | `DM_PAD_PRESS_TO_JOIN` | `1`, `0` |
+| Keyboard mode (Mac) | `DM_KBD_PLAYER` | `default` (Shared), `separate` (Separate), `each` (Per keyboard), `own` |
+| Controllers in the background (Mac) | `DM_PAD_BACKGROUND` | `1`, `0` |
+| Left / Right stick dead zone | `DM_STICK_DEADZONE_L`, `DM_STICK_DEADZONE_R` | `default` (backend default), `0` (off), or a whole percent `1` to `50` |
 | LAN play | `DM_NETWORK` | `lan`, `off` |
 | Players on this network | `DM_LAN_PEERS` | comma-separated IPv4 addresses on this LAN (`lan` only) |
 | Upscaling | `DM_PRESENT_UPSCALE` | `off`, `metalfx` |
@@ -339,6 +388,7 @@ A line like `DM_PRESENT_SNAP=0` in `Documents/env.txt` (in the Files app, under 
 | Frame buffering | `DM_PRESENT_SNAP` | `1`, `0` |
 | Metal 4 pipelines | `DM_PSO_MTL4` | `1`, `0` |
 | Pipeline prebuild | `DM_PSO_PREBUILD` | `1`, `0` |
+| Startup shader limit | `DM_PSO_WARM_MAX` | `0` no limit (default), or a positive row cap (launcher offers `3000` to `30000`) |
 | Encode thread | `DM_NVN_ENC_THREAD` | `1`, `0` |
 | Hold frames when late | `DM_FPS_HOLD` | `on`, `off` |
 | Performance HUD | `DM_METAL_HUD` | `1`, `0` |

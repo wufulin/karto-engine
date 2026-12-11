@@ -66,6 +66,8 @@ file(GLOB GFX_C ${DM}/gfx/*.c ${DM}/gfx/nvn/*.c ${DM}/gfx/tex/*.c)
 list(FILTER GFX_C EXCLUDE REGEX "/nvn_bcdec\\.c$")
 file(GLOB_RECURSE VPX_C ${DM}/third_party/libvpx/*.c)
 list(FILTER VPX_C EXCLUDE REGEX "/arm/|arm_cpudetect\\.c$")
+file(GLOB_RECURSE OPUS_C ${DM}/third_party/opus/*.c)
+list(FILTER OPUS_C EXCLUDE REGEX "/arm/")
 
 set(VPX_CFG ${GEN}/vpx_config)
 execute_process(COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/gen_vpx_x64_config.py
@@ -79,6 +81,11 @@ set(DM_GFX null CACHE STRING "NVN replay backend: null or vk")
 add_library(vpx STATIC ${VPX_C})
 target_include_directories(vpx PRIVATE ${VPX_CFG} ${DM}/third_party/libvpx ${DM}/third_party/libvpx/config)
 target_compile_options(vpx PRIVATE -O2 -w -fsigned-char)
+
+add_library(opus STATIC ${OPUS_C})
+target_include_directories(opus PRIVATE ${DM}/third_party/opus ${DM}/third_party/opus/include ${DM}/third_party/opus/celt ${DM}/third_party/opus/silk ${DM}/third_party/opus/src)
+target_compile_definitions(opus PRIVATE OPUS_BUILD USE_ALLOCA HAVE_LRINTF HAVE_LRINT)
+target_compile_options(opus PRIVATE -O2 -w -fsigned-char)
 
 set(WIN_C
   ${CMAKE_CURRENT_SOURCE_DIR}/plat_windows.c
@@ -125,6 +132,7 @@ target_include_directories(dmcore_c PUBLIC
   ${GEN}/${GAME}
   ${GEN}
   ${DM}/third_party/libvpx
+  ${DM}/third_party/opus/include
   ${DM}/third_party/stb_vorbis)
 target_compile_options(dmcore_c PRIVATE
   -include dm_windows_x64.h -std=gnu11 -fsigned-char -O1 -g -Wall
@@ -155,7 +163,7 @@ endif()
 
 add_executable(dmhost_x64 $<TARGET_OBJECTS:dmcore_c> $<TARGET_OBJECTS:dmcore_jit>)
 set_target_properties(dmhost_x64 PROPERTIES OUTPUT_NAME dmhost_x64_${GAME})
-target_link_libraries(dmhost_x64 PRIVATE vpx ${DYN_LIBS} pthread psapi bcrypt winmm)
+target_link_libraries(dmhost_x64 PRIVATE vpx opus ${DYN_LIBS} pthread psapi bcrypt winmm)
 if(DM_GFX STREQUAL "vk")
   target_link_libraries(dmhost_x64 PRIVATE user32 gdi32 ole32 avrt)
 endif()

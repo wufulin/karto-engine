@@ -1,104 +1,95 @@
-"""Read the shader members of Alchemy's IGA archives without inflating the rest.
+"""Shader members of an Alchemy IGA v13 archive.
 
-Vicarious Visions' engine (Crash Bandicoot N. Sane Trilogy) keeps every RomFS file in
-archives/*.pak, IGA version 12, little-endian, its members LZMA-compressed in 32 KB
-pieces. Only archives/shaders_nx.pak holds shaders: 83 .igz files under shaders/ with
-2,249 whole GLSLC outputs. Inflating all 166 archives (9.9 GB) found no other member
-holding a GLSLC output or BNSH, so members outside a shaders/ folder stay on disk.
-
-Header, 0x38 bytes: magic 'IGA\\x1a', u32 version, u32 table size (counted from +0x38),
-u32 member count, u32 sector size, u32 hash divider, u32 hash slop, u32 large, medium and
-small block counts, u64 name table offset, u32 name table size, u32 flags. Then a u32
-name hash per member, a 16-byte record per member {u40 offset, u24 ordinal, u32 length,
-u32 mode}, and the block tables: large u32, medium u16, small u8 entries.
-
-A mode of 0xffffffff is a member stored whole at its offset. Otherwise the top nibble is
-the compression (2: LZMA) and the rest the member's first entry in one block table, the
-table picked by the member's length in sectors (up to 0x7f small, up to 0x7fff medium,
-else large). Entry i is piece i's sector from the member's offset, its top bit set when
-the piece is compressed; one more entry gives the end. A compressed piece is u32 stream
-length, the 5 LZMA property bytes and a raw LZMA stream without an end marker.
-
-The name table is a u32 offset per member; at each, the member's build path and its name
-in the archive, each NUL-ended. The build path is the one returned.
+The name table pairs physical and virtual names. Use the virtual names to
+select shader IGZs so even a multi-gigabyte update archive is read by index.
+Each LZMA member has its own sector offset table for independent 32 KiB blocks.
 """
 import lzma
-import os
 import struct
 
-MAGIC = b'IGA\x1a'
-HEAD = struct.Struct('<4sIIIIIIIIIQII')
-PIECE = 0x8000
-LZMA = 2
-STORED = 0xffffffff
+
+MAGIC = b'IGA\x1a\x0d\0\0\0'
+HEADER = struct.Struct('<8s8IQ2I')
+ENTRY = struct.Struct('<4I')
+BLOCK = 0x8000
 
 
-def _shader_member(name):
-    return 'shaders' in name.split('/')[:-1]
+def shader_members(file, label):
+    file.seek(0, 2)
+    size = file.tell()
 
+    def read_at(offset, count, limit):
+        if not 0 <= offset <= limit or not 0 <= count <= limit - offset:
+            raise ValueError(f'{label}: IGA read outside its section at {offset:#x}, {count} bytes')
+        file.seek(offset)
+        data = file.read(count)
+        if len(data) != count:
+            raise ValueError(f'{label}: short IGA read at {offset:#x}')
+        return data
 
-def _inflate(piece, want, where):
-    if len(piece) < 9: raise ValueError(f'{where}: LZMA piece of {len(piece)} bytes')
-    n, = struct.unpack_from('<I', piece, 0)
-    if n > len(piece) - 9: raise ValueError(f'{where}: LZMA stream of {n} bytes in a piece of {len(piece)}')
-    if piece[4] >= 9 * 5 * 5: raise ValueError(f'{where}: LZMA properties byte {piece[4]:#x}')
-    dec = lzma.LZMADecompressor(lzma.FORMAT_ALONE)
-    try: out = dec.decompress(piece[4:9] + struct.pack('<Q', want) + piece[9:9 + n], want + 1)
-    except lzma.LZMAError as e: raise ValueError(f'{where}: damaged LZMA stream ({e})') from None
-    if not dec.eof or len(out) != want: raise ValueError(f'{where}: LZMA stream gave {len(out)} bytes, not {want}')
-    return out
+    magic, toc_size, count, sector, _, _, large, medium, small, names_at, names_size, _ = HEADER.unpack(read_at(0, HEADER.size, size))
+    table_at = count * (4 + ENTRY.size)
+    table_end = table_at + 4 * large + 2 * medium + small
+    if magic != MAGIC or not sector or sector & (sector - 1) or not table_end <= toc_size <= names_at - HEADER.size or names_size < 4 * count:
+        raise ValueError(f'{label}: invalid IGA v13 table layout')
+    toc = read_at(HEADER.size, toc_size, names_at)
+    names = read_at(names_at, names_size, size)
 
+    for i in range(count):
+        name_at, = struct.unpack_from('<I', names, 4 * i)
+        if not 4 * count <= name_at < names_size:
+            raise ValueError(f'{label}: IGA name {i} is outside the name table')
+        physical_end = names.index(b'\0', name_at)
+        virtual_end = names.index(b'\0', physical_end + 1)
+        name = names[physical_end + 1:virtual_end].replace(b'\\', b'/')
+        path = name.lower()
+        if not path.startswith(b'shaders/') or not path.endswith(b'.igz'):
+            continue
+        name = name.decode('utf-8')
+        offset, _, length, info = ENTRY.unpack_from(toc, count * 4 + i * ENTRY.size)
+        if not HEADER.size + toc_size <= offset <= names_at or offset % sector:
+            raise ValueError(f'{label}/{name}: invalid IGA member offset {offset:#x}')
+        if info >> 28 == 0xf:
+            yield name, read_at(offset, length, names_at)
+            continue
+        if info >> 28 != 2:
+            raise ValueError(f'{label}/{name}: unsupported IGA compression {info >> 28}')
 
-def shader_files(path, *, opener=open, want=_shader_member):
-    """Yield (member build path, bytes) for members want() takes: by default those under a shaders/ folder."""
-    with opener(path, 'rb') as f:
-        # A RomFS-image member's descriptor belongs to the whole image, so offsets are bounded against this stream
-        f.seek(0, os.SEEK_END)
-        length = f.tell()
+        sectors = (length + sector - 1) // sector
+        if sectors <= 0x7f:
+            start, count_blocks, fmt = table_at + 4 * large + 2 * medium, small, 'B'
+        elif sectors <= 0x7fff:
+            start, count_blocks, fmt = table_at + 4 * large, medium, 'H'
+        else:
+            start, count_blocks, fmt = table_at, large, 'I'
+        block_entry = struct.Struct('<' + fmt)
+        flag = 1 << (8 * block_entry.size - 1)
+        first = info & 0x0fffffff
+        blocks = (length + BLOCK - 1) // BLOCK
+        if first + blocks >= count_blocks:
+            raise ValueError(f'{label}/{name}: IGA block index exceeds its table')
 
-        def read(at, n, what):
-            if at < 0 or n < 0 or at + n > length: raise ValueError(f'{path}: {what} at {at:#x} of {n:#x} bytes lies outside the archive')
-            f.seek(at)
-            return f.read(n)
-
-        magic, ver, toc, count, sector, _, _, nl, nm, ns, names_at, names_size, _ = HEAD.unpack(read(0, HEAD.size, 'header'))
-        if magic != MAGIC or ver != 12: raise ValueError(f'{path}: IGA version {ver} (only version 12, Crash Bandicoot N. Sane Trilogy, is read)')
-        if sector < 0x200 or sector & (sector - 1): raise ValueError(f'{path}: IGA sector size {sector:#x}')
-        records = HEAD.size + 4 * count
-        tables = records + 16 * count
-        if tables + 4 * nl + 2 * nm + ns > HEAD.size + toc: raise ValueError(f'{path}: IGA tables of {count} members and {nl}/{nm}/{ns} blocks pass the table size {toc:#x}')
-        t = read(0, HEAD.size + toc, 'table')
-        blocks = ((struct.unpack_from(f'<{ns}B', t, tables + 4 * nl + 2 * nm), 0x7f, 0x80),
-                  (struct.unpack_from(f'<{nm}H', t, tables + 4 * nl), 0x7fff, 0x8000),
-                  (struct.unpack_from(f'<{nl}I', t, tables), 0x7fffffff, 0x80000000))
-        if names_size < 4 * count: raise ValueError(f'{path}: IGA name table of {names_size:#x} bytes for {count} members')
-        nt = read(names_at, names_size, 'name table')
-        for i in range(count):
-            at, = struct.unpack_from('<I', nt, 4 * i)
-            end = nt.find(b'\0', at)
-            if at < 4 * count or end < 0: raise ValueError(f'{path}: IGA member {i}: name at {at:#x} is outside the name table')
-            name = nt[at:end].decode('utf-8', 'replace')
-            if not want(name): continue
-            lo, hi, size, mode = struct.unpack_from('<IIII', t, records + 16 * i)
-            off = lo | (hi & 0xff) << 32
-            where = f'{path}/{name}'
-            if mode == STORED:
-                yield name, read(off, size, name)
-                continue
-            if mode >> 28 != LZMA: raise ValueError(f'{where}: IGA compression {mode >> 28} (only LZMA, 2, is read)')
-            sectors = -(-size // sector)
-            tab, mask, flag = blocks[0] if sectors <= 0x7f else blocks[1] if sectors <= 0x7fff else blocks[2]
-            first, pieces = mode & 0x0fffffff, -(-size // PIECE)
-            if first + pieces + 1 > len(tab): raise ValueError(f'{where}: IGA blocks {first}..{first + pieces} pass the table of {len(tab)}')
-            ents = tab[first:first + pieces + 1]
-            secs = [e & mask for e in ents]
-            if any(b < a for a, b in zip(secs, secs[1:])): raise ValueError(f'{where}: IGA piece sectors go backwards')
-            stored = read(off + secs[0] * sector, (secs[-1] - secs[0]) * sector, name)
-            out = bytearray()
-            for k in range(pieces):
-                a, b = (secs[k] - secs[0]) * sector, (secs[k + 1] - secs[0]) * sector
-                n = min(PIECE, size - k * PIECE)
-                if ents[k] & flag: out += _inflate(stored[a:b], n, f'{where} piece {k}')
-                elif b - a < n: raise ValueError(f'{where} piece {k}: {b - a} bytes stored for {n}')
-                else: out += stored[a:a + n]
-            yield name, bytes(out)
+        data = bytearray()
+        for block in range(blocks):
+            entry, next_entry = struct.unpack_from('<' + fmt * 2, toc, start + (first + block) * block_entry.size)
+            at = offset + (entry & ~flag) * sector
+            end = offset + (next_entry & ~flag) * sector
+            if not at < end <= names_at:
+                raise ValueError(f'{label}/{name}: invalid IGA block {block} extent')
+            want = min(BLOCK, length - len(data))
+            if entry & flag:
+                packed, props, dictionary = struct.unpack('<IBI', read_at(at, 9, end))
+                stream = read_at(at + 9, packed, end)
+                # A block has no history from earlier blocks. Cap the raw LZMA dictionary at its output size.
+                decoder = lzma.LZMADecompressor(lzma.FORMAT_RAW, filters=[{
+                    'id': lzma.FILTER_LZMA1, 'lc': props % 9, 'lp': props // 9 % 5,
+                    'pb': props // 45, 'dict_size': min(dictionary, BLOCK),
+                }])
+                # The member length and block index delimit the usable bytes. Some streams also encode padding.
+                decoded = decoder.decompress(stream, max_length=want)
+                if len(decoded) != want:
+                    raise ValueError(f'{label}/{name}: IGA block {block} decoded to {len(decoded)} bytes, expected {want}')
+            else:
+                decoded = read_at(at, want, end)
+            data.extend(decoded)
+        yield name, bytes(data)
