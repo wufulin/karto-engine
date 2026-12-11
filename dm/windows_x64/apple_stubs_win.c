@@ -25,3 +25,11 @@ void dm_android_hint_frame(uint64_t work_ns, const int32_t *tids, int n, uint64_
 }
 int dm_thermal_now(void) { return 0; }
 int dm_android_suspend_signal(void) { return 0; }
+void dm_diag_samplers_start(void) {}
+#include "front.h"
+int front_user_select(const front_user *users, int count, int allow_create, int allow_skip) {
+    if (count > 0 && users) return users[0].slot;
+    if (allow_skip) return FRONT_USER_SKIP;
+    if (allow_create) return FRONT_USER_CREATE;
+    return -1;
+}

@@ -1,114 +1,107 @@
-// UDP between the game's own sockets (hle_loopback.c, net_loopback): what RakNet's single-player server and client need from 127.0.0.1 (Divinity: Original Sin 2), and that
-// nothing else reaches past the host. Close and Poll come through hle_net.c as the game calls them
-#include "../hle_loopback.c"
+// Offline UDP startup self-test and datagram semantics, without opening any host socket.
 #include "../hle_net.c"
+__thread _Atomic int dm_host_work;
 #include <assert.h>
 #include <stdio.h>
 #include <time.h>
-#include <unistd.h>
 
-void dm_guest_sleep_ns(int64_t ns) { struct timespec ts = {ns / 1000000000, ns % 1000000000}; nanosleep(&ts, 0); }
+void dm_guest_sleep_ns(int64_t ns) { struct timespec ts = {ns / 1000000000, ns % 1000000000}; nanosleep(&ts, NULL); }
 void dm_guest_cond_wait_ns(pthread_cond_t *c, pthread_mutex_t *m, int64_t ns) { struct timespec ts = {ns / 1000000000, ns % 1000000000}; pthread_cond_timedwait_relative_np(c, m, &ts); }
 uint64_t guest_ns(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (uint64_t)ts.tv_sec * 1000000000u + (uint64_t)ts.tv_nsec; }
 int dm_detclock_enabled(void) { return 0; }
 
-static sk_in addr(uint32_t a, uint16_t port) { sk_in s = {sizeof s, AF_INET_, __builtin_bswap16(port), __builtin_bswap32(a), {0}}; return s; }
-static int g_srv; static uint16_t g_srv_port = 23253;
-static void *sender(void *arg) {   // another thread's datagram ends a blocking receive, as RakNet's own wake-up packet ends its receive thread's
-    (void)arg; dm_guest_sleep_ns(20000000);
-    int c = dm_lb_socket(2, 2, 0); sk_in to = addr(0x7f000001, g_srv_port);
-    assert(dm_lb_sendto(c, "wake", 4, 0, &to, sizeof to) == 4);
-    assert(dm_lb_close(c) == 0);
-    return NULL;
+static void address(uint8_t out[16], uint32_t ip, unsigned port) {
+    uint8_t b[16] = {16, 2, (uint8_t)(port >> 8), (uint8_t)port, (uint8_t)(ip >> 24), (uint8_t)(ip >> 16), (uint8_t)(ip >> 8), (uint8_t)ip}; memcpy(out, b, sizeof b);
 }
-static void *closer(void *fd) { dm_guest_sleep_ns(20000000); assert(h_sk_Close((int)(intptr_t)fd) == 0); return NULL; }
+static unsigned port_of(const uint8_t a[16]) { return (unsigned)a[2] << 8 | a[3]; }
+static int bound(uint32_t ip, uint8_t a[16]) {
+    int s = h_nsk_Socket(2, 2, 0); assert(s >= 0); address(a, ip, 0); assert(h_nsk_Bind(s, a, 16) == 0);
+    unsigned n = 16; assert(h_nsk_GetSockName(s, a, &n) == 0 && n == 16 && port_of(a)); return s;
+}
+typedef struct { int fd; _Atomic int entered; long result; int error; } wait_arg;
+static void *receiver(void *p) {
+    wait_arg *a = p; uint32_t value; atomic_store(&a->entered, 1); a->result = h_sk_Recv(a->fd, &value, sizeof value, 0); a->error = h_sk_GetLastError(); return NULL;
+}
+static void *delayed_sender(void *p) {
+    uint8_t *addr = p; dm_guest_sleep_ns(20000000); int s = h_nsk_Socket(2, 2, 17); assert(s >= 0);
+    assert(dm_sk_sendto(s, "ping", 4, 0, addr, 16) == 4); assert(h_sk_Close(s) == 0); return NULL;
+}
 
 int main(void) {
-    setenv("DM_NET_LOOPBACK", "1", 1);
-    assert(dm_lb_takes(2, 2, 0) && dm_lb_takes(2, 2, 17) && dm_lb_takes(2, 2 | 0x20000000, 0));
-    assert(!dm_lb_takes(2, 1, 0) && !dm_lb_takes(28, 2, 0) && !dm_lb_takes(2, 2, 6));   // TCP, IPv6: still offline
+    uint8_t a[16], b[16], from[16]; char data[64] = {0}; unsigned n;
+    int event = h_sk_EventFd(0, 6); assert(event == 0);
+    int self = bound(0, a); assert(self == 1); unsigned port = port_of(a); address(a, 0x7f000001, port);
+    // RakNet's offline startup: two UDP descriptors, ANY/loopback bind, four bytes sent to the sender itself.
+    int other = bound(0x7f000001, b); assert(other == 2);
+    assert(dm_sk_sendto(self, "test", 4, 0, a, 16) == 4);
+    n = sizeof from; assert(h_sk_RecvFrom(self, data, sizeof data, SK_MSG_DONTWAIT, from, &n) == 4 && !memcmp(data, "test", 4));
+    assert(n == 16 && from[4] == 127 && port_of(from) == port);
+    assert(h_sk_Recv(self, data, sizeof data, SK_MSG_DONTWAIT) == -1 && h_sk_GetLastError() == SK_EAGAIN);
 
-    // The server binds its port on every address, the client takes an ephemeral one
-    g_srv = dm_lb_socket(2, 2, 0); int cli = dm_lb_socket(2, 2, 0);
-    assert(g_srv >= LB_BASE && cli >= LB_BASE && g_srv != cli && dm_lb_owns(g_srv) && !dm_lb_owns(5));
-    sk_in any = addr(0, g_srv_port), zero = addr(0, 0), got; unsigned n = sizeof got;
-    assert(dm_lb_bind(g_srv, &any, sizeof any) == 0);
-    assert(dm_lb_bind(g_srv, &any, sizeof any) == -1 && dm_lb_errno() == E_INVAL);
-    int other = dm_lb_socket(2, 2, 0);
-    assert(dm_lb_bind(other, &any, sizeof any) == -1 && dm_lb_errno() == E_ADDRINUSE);
-    sk_in lan = addr(0xc0a80002, 0);
-    assert(dm_lb_bind(other, &lan, sizeof lan) == -1 && dm_lb_errno() == E_ADDRNOTAVAIL);   // no interface but loopback
-    assert(dm_lb_close(other) == 0);
-    assert(dm_lb_bind(cli, &zero, sizeof zero) == 0 && dm_lb_getsockname(cli, &got, &n) == 0 && n == sizeof got);
-    uint16_t cport = __builtin_bswap16(got.port);
-    assert(got.family == AF_INET_ && cport >= LB_EPHEMERAL);
+    // Both local endpoints can exchange datagrams. Peek leaves the entire packet queued; a short receive consumes the remainder.
+    assert(dm_sk_sendto(self, "abcdef", 6, 0, b, 16) == 6);
+    assert(h_sk_Recv(other, data, 2, SK_MSG_PEEK) == 2 && !memcmp(data, "ab", 2));
+    assert(h_sk_Recv(other, data, 3, 0) == 3 && !memcmp(data, "abc", 3));
+    assert(h_sk_Recv(other, data, sizeof data, SK_MSG_DONTWAIT) == -1 && h_sk_GetLastError() == SK_EAGAIN);
+    assert(dm_sk_sendto(self, NULL, 0, 0, b, 16) == 0);
+    sk_pollfd poll = {other, SK_POLLIN, 0}; assert(h_sk_Poll(&poll, 1, 0) == 1); assert(h_sk_Recv(other, data, sizeof data, 0) == 0);
 
-    // A datagram to 127.0.0.1 reaches the socket bound to its port, from 127.0.0.1 and the sender's port
-    sk_in to = addr(0x7f000001, g_srv_port), from; unsigned fl = sizeof from; char buf[64] = {0};
-    assert(dm_lb_sendto(cli, "hello", 5, 0, &to, sizeof to) == 5);
-    assert(dm_lb_recvfrom(g_srv, buf, sizeof buf, MSG_PEEK_, NULL, NULL) == 5);   // still there
-    assert(dm_lb_recvfrom(g_srv, buf, sizeof buf, 0, &from, &fl) == 5 && !memcmp(buf, "hello", 5));
-    assert(fl == sizeof from && from.family == AF_INET_ && from.addr == __builtin_bswap32(0x7f000001) && __builtin_bswap16(from.port) == cport);
-    assert(dm_lb_sendto(g_srv, "0123456789", 10, 0, &from, sizeof from) == 10);   // the answer goes back to the client's port
-    assert(dm_lb_recvfrom(cli, buf, 4, 0, NULL, NULL) == 4 && !memcmp(buf, "0123", 4));   // a short buffer takes the start, the rest is lost
-    sk_in to0 = addr(0, g_srv_port);
-    assert(dm_lb_sendto(cli, "x", 1, 0, &to0, sizeof to0) == 1 && dm_lb_recvfrom(g_srv, buf, sizeof buf, 0, NULL, NULL) == 1);   // 0.0.0.0 is this host too
+    // Connect filters the incoming peer, and Send/Recv use the same queue. Fcntl flags use the guest ABI, not Darwin's O_NONBLOCK.
+    assert(h_nsk_Connect(self, b, 16) == 0 && h_nsk_Connect(other, a, 16) == 0);
+    assert(h_nsk_Send(self, "peer", 4, 0) == 4 && h_nsk_Recv(other, data, sizeof data, 0) == 4);
+    assert(h_nsk_Fcntl(other, 4, SK_NONBLOCK) == 0 && h_nsk_Fcntl(other, 3, 0) == SK_NONBLOCK);
+    assert(h_nsk_Recv(other, data, sizeof data, 0) == -1 && h_sk_GetLastError() == SK_EAGAIN);
+    n = 16; assert(h_nsk_GetPeerName(other, from, &n) == 0 && !memcmp(from, a, 16));
+    int stranger = h_nsk_Socket(2, 2, 0); assert(stranger >= 0 && dm_sk_sendto(stranger, "drop", 4, 0, b, 16) == 4);
+    assert(h_nsk_Recv(other, data, sizeof data, 0) == -1 && h_sk_GetLastError() == SK_EAGAIN); assert(h_sk_Close(stranger) == 0);
 
-    // Nothing leaves the host: another address or a broadcast has no route; a port nobody bound loses the datagram, and the send succeeds as UDP's do
-    sk_in far = addr(0x0a000001, g_srv_port), bc = addr(0xffffffff, g_srv_port), nobody = addr(0x7f000001, 1);
-    assert(dm_lb_sendto(cli, "x", 1, 0, &far, sizeof far) == -1 && dm_lb_errno() == E_NETUNREACH);
-    assert(dm_lb_sendto(cli, "x", 1, 0, &bc, sizeof bc) == -1 && dm_lb_errno() == E_NETUNREACH);
-    assert(dm_lb_sendto(cli, "x", 1, 0, &nobody, sizeof nobody) == 1);
-    static char big[LB_DGRAM_MAX + 1];
-    assert(dm_lb_sendto(cli, big, sizeof big, 0, &to, sizeof to) == -1 && dm_lb_errno() == E_MSGSIZE);
+    // Remote traffic and TCP never become host network activity.
+    uint8_t remote[16]; address(remote, 0x08080808, 53);
+    assert(dm_sk_sendto(self, "dns", 3, 0, remote, 16) == -1 && h_sk_GetLastError() == SK_ENETDOWN);
+    assert(h_nsk_Connect(other, remote, 16) == -1 && h_sk_GetLastError() == SK_ENETDOWN);
+    assert(h_nsk_Socket(2, 1, 0) == -1 && h_nsk_Socket(10, 2, 0) == -1);
+    assert(dm_sk_sendto(self, data, SK_UDP_MAX + 1, 0, a, 16) == -1 && h_sk_GetLastError() == SK_EMSGSIZE);
 
-    // Non-blocking: by fcntl, or for one call
-    assert(dm_lb_recvfrom(g_srv, buf, sizeof buf, MSG_DONTWAIT_, NULL, NULL) == -1 && dm_lb_errno() == E_AGAIN);
-    assert(dm_lb_fcntl(g_srv, F_GETFL_, 0) == O_RDWR_);
-    assert(dm_lb_fcntl(g_srv, F_SETFL_, O_RDWR_ | O_NONBLOCK_) == 0 && dm_lb_fcntl(g_srv, F_GETFL_, 0) == (O_RDWR_ | O_NONBLOCK_));
-    assert(dm_lb_recvfrom(g_srv, buf, sizeof buf, 0, NULL, NULL) == -1 && dm_lb_errno() == E_AGAIN);
-    assert(dm_lb_fcntl(g_srv, F_SETFL_, O_RDWR_) == 0);
+    // Poll and Select observe UDP and EventFd together, including an arrival after the wait starts.
+    assert(h_nsk_Fcntl(other, 4, 0) == 0); pthread_t thread;
+    assert(pthread_create(&thread, NULL, delayed_sender, b) == 0);
+    // Disconnect the receiver so a packet from a newly created endpoint is eligible.
+    uint8_t unspec[16] = {0}; assert(h_nsk_Connect(other, unspec, 16) == 0);
+    assert(h_sk_Poll(&poll, 1, 1000) == 1 && poll.revents == SK_POLLIN); pthread_join(thread, NULL);
+    assert(h_sk_EventFdWrite(event, 1) == 0);
+    uint64_t rs[16] = {0}; rs[0] = (1ull << event) | (1ull << other); int64_t zero[2] = {0, 0};
+    assert(h_sk_Select(other + 1, rs, NULL, NULL, zero) == 2 && rs[0] == ((1ull << event) | (1ull << other)));
+    assert(h_sk_Recv(other, data, sizeof data, 0) == 4 && !memcmp(data, "ping", 4));
+    unsigned long count; assert(h_sk_EventFdRead(event, &count) == 0 && count == 1);
+    count = 7; assert(h_nsk_Write(event, &count, sizeof count) == sizeof count);
+    count = 0; assert(h_nsk_Read(event, &count, sizeof count) == sizeof count && count == 7);
 
-    // Blocking: another thread's datagram ends the wait; SO_RCVTIMEO bounds it
-    pthread_t th; pthread_create(&th, NULL, sender, NULL);
-    uint64_t t0 = guest_ns();
-    assert(dm_lb_recvfrom(g_srv, buf, sizeof buf, 0, NULL, NULL) == 4 && !memcmp(buf, "wake", 4) && guest_ns() - t0 < 5000000000u);
-    pthread_join(th, NULL);
-    int64_t tv[2] = {0, 20000};
-    assert(dm_lb_setsockopt(g_srv, SOL_SOCKET_, SO_RCVTIMEO_, tv, sizeof tv) == 0);
-    t0 = guest_ns();
-    assert(dm_lb_recvfrom(g_srv, buf, sizeof buf, 0, NULL, NULL) == -1 && dm_lb_errno() == E_AGAIN && guest_ns() - t0 >= 15000000);
-    int sz = 262144; int v = 0; unsigned vn = sizeof v;
-    assert(dm_lb_setsockopt(g_srv, SOL_SOCKET_, SO_RCVBUF_, &sz, sizeof sz) == 0 && dm_lb_getsockopt(g_srv, SOL_SOCKET_, SO_RCVBUF_, &v, &vn) == 0 && v == sz && vn == 4);
-    assert(dm_lb_setsockopt(g_srv, SOL_SOCKET_, SO_BROADCAST_, &sz, sizeof sz) == 0);
+    // Excess datagrams are dropped at the receiver; bounded queue pressure never exposes an unbounded allocation or blocks a sender.
+    for (unsigned i = 0; i < SK_PACKET_MAX + 10; i++) assert(h_nsk_Send(self, "q", 1, 0) == 1);
+    unsigned received = 0;
+    while (h_sk_Recv(other, data, sizeof data, SK_MSG_DONTWAIT) >= 0) received++;
+    assert(received == SK_PACKET_MAX && h_sk_GetLastError() == SK_EAGAIN);
 
-    // Poll through hle_net.c: readable once a datagram waits, writable always
-    sk_pollfd p = {g_srv, SK_POLLIN, 0x7f};
-    assert(dm_sk_poll(&p, 1, 10) == 0 && p.revents == 0);
-    assert(dm_lb_sendto(cli, "p", 1, 0, &to, sizeof to) == 1);
-    assert(h_sk_Poll(&p, 1, 1000) == 1 && p.revents == SK_POLLIN);
-    sk_pollfd w = {cli, SK_POLLOUT, 0};
-    assert(h_nsk_Poll(&w, 1, 0) == 1 && w.revents == SK_POLLOUT);
+    // A closed receiver wakes with EBADF even when its descriptor number is immediately reused.
+    wait_arg arg = {.fd = other}; assert(pthread_create(&thread, NULL, receiver, &arg) == 0);
+    while (!atomic_load(&arg.entered)) dm_guest_sleep_ns(1000000);
+    dm_guest_sleep_ns(20000000); assert(h_sk_Close(other) == 0); int reused = h_nsk_Socket(2, 2, 0); assert(reused == other);
+    pthread_join(thread, NULL); assert(arg.result == -1 && arg.error == SK_EBADF);
 
-    // Close (hle_net.c's Close comes here for these) wakes a blocked receive with EBADF, and the descriptor is free again
-    int64_t forever[2] = {0, 0};
-    assert(dm_lb_setsockopt(cli, SOL_SOCKET_, SO_RCVTIMEO_, forever, sizeof forever) == 0);
-    pthread_create(&th, NULL, closer, (void *)(intptr_t)cli);
-    assert(dm_lb_recvfrom(cli, buf, sizeof buf, 0, NULL, NULL) == -1 && dm_lb_errno() == E_BADF);
-    pthread_join(th, NULL);
-    assert(h_sk_Close(cli) == -1);   // not a loopback socket any more: hle_net.c's offline answer
-    assert(dm_lb_close(g_srv) == 0 && dm_lb_recvfrom(g_srv, buf, 1, 0, NULL, NULL) == -1 && dm_lb_errno() == E_BADF);
-    int again = dm_lb_socket(2, 2, 0);
-    assert(again >= LB_BASE && dm_lb_bind(again, &any, sizeof any) == 0);   // the port is free once its socket closed
-    assert(dm_lb_close(again) == 0);
+    // Receive timeouts terminate a blocked wait; unsupported options are errors, not fictitious successful changes.
+    int64_t timeout[2] = {0, 20000}; assert(h_nsk_SetSockOpt(reused, 0xffff, 0x1006, timeout, sizeof timeout) == 0);
+    uint64_t start = guest_ns(); assert(h_sk_Recv(reused, data, sizeof data, 0) == -1 && h_sk_GetLastError() == SK_EAGAIN && guest_ns() - start >= 15000000);
+    int v = 1; assert(h_nsk_SetSockOpt(reused, 0xffff, 0x12345, &v, sizeof v) == -1);
+    assert(h_sk_Close(reused) == 0 && h_sk_Close(self) == 0 && h_sk_Close(event) == 0);
 
-    // The table is bounded
-    int all[LB_MAX];
-    for (int i = 0; i < LB_MAX; i++) assert((all[i] = dm_lb_socket(2, 2, 0)) >= LB_BASE);
-    assert(dm_lb_socket(2, 2, 0) == -1 && dm_lb_errno() == E_MFILE);
-    for (int i = 0; i < LB_MAX; i++) assert(dm_lb_close(all[i]) == 0);
-    dm_lb_offline_call();
-    assert(dm_lb_errno() == E_NETDOWN);   // a call that failed offline says ENETDOWN again
-    puts("ok t_net_loopback");
-    return 0;
+    // SO_REUSEADDR permits a wildcard/specific-address overlap. Delivery chooses the more specific local binding, not whichever fd was allocated first.
+    int wildcard = bound(0, a), specific = h_nsk_Socket(2, 2, 0); assert(specific >= 0);
+    v = 1; assert(h_nsk_SetSockOpt(wildcard, 0xffff, 4, &v, sizeof v) == 0 && h_nsk_SetSockOpt(specific, 0xffff, 4, &v, sizeof v) == 0);
+    address(b, 0x7f000001, port_of(a)); assert(h_nsk_Bind(specific, b, 16) == 0);
+    assert(dm_sk_sendto(wildcard, "specific", 8, 0, b, 16) == 8);
+    assert(h_sk_Recv(specific, data, sizeof data, SK_MSG_DONTWAIT) == 8 && !memcmp(data, "specific", 8));
+    assert(h_sk_Recv(wildcard, data, sizeof data, SK_MSG_DONTWAIT) == -1 && h_sk_GetLastError() == SK_EAGAIN);
+    int clash = h_nsk_Socket(2, 2, 0); assert(clash >= 0 && h_nsk_Bind(clash, b, 16) == -1 && h_sk_GetLastError() == SK_EADDRINUSE);
+    assert(h_sk_Close(clash) == 0 && h_sk_Close(specific) == 0 && h_sk_Close(wildcard) == 0);
+    puts("ok t_net_loopback"); return 0;
 }

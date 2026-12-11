@@ -12,3 +12,11 @@ void dm_cheats_exit(void) {}
 void nvn_cap_submit(int n, const uint64_t *handles) { (void)n; (void)handles; }
 void nvn_cap_present(const tex_t *t, const int crop[4]) { (void)t; (void)crop; }
 void nvn_cap_queue(uint64_t serial, int waits) { (void)serial; (void)waits; }
+void dm_diag_samplers_start(void) {}
+#include "front.h"
+int front_user_select(const front_user *users, int count, int allow_create, int allow_skip) {
+    if (count > 0 && users) return users[0].slot;
+    if (allow_skip) return FRONT_USER_SKIP;
+    if (allow_create) return FRONT_USER_CREATE;
+    return -1;
+}

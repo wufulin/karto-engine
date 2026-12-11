@@ -45,6 +45,7 @@ void mavc_drop(mavc *a) {
 }
 void mavc_free(mavc *a) { if (!a) return; if (a->arrived != a->rendered) LOG("[RED] movie: AVC decoder rendered %ld pictures, %ld reached the reader", a->rendered, a->arrived); close_codec(a); mavc_drop(a); free(a->au); pthread_mutex_destroy(&a->mu); pthread_cond_destroy(&a->cv); free(a); }
 int mavc_queued(const mavc *a) { return a->nq; }
+int mavc_ready(const mavc *a) { return a && a->nq > 0; }
 int mavc_bt709(const mavc *a, int h) { (void)a; return h >= 720; }   // the SPS's colour description is not read here: BT.709 from 720 lines up, BT.601 below (hle_movie_avc.c's fallback)
 void mavc_set_rgba(mavc *a) { a->rgba = 1; }
 
@@ -328,6 +329,11 @@ OSStatus AudioConverterFillComplexBuffer(AudioConverterRef a, AudioConverterComp
     if (n) { memcpy(out->mBuffers[0].mData, a->pend, (size_t)n * 2 * (size_t)a->ch); memmove(a->pend, a->pend + (size_t)n * a->ch, (a->npend - n) * 2 * (size_t)a->ch); a->npend -= n; }
     out->mBuffers[0].mDataByteSize = n * 2u * (UInt32)a->ch; *packets = n;
     return noErr;
+}
+OSStatus AudioConverterReset(AudioConverterRef a) {
+    if (!a) return noErr;
+    if (a->mc) AMediaCodec_flush(a->mc);
+    a->npend = 0; return noErr;
 }
 OSStatus AudioConverterDispose(AudioConverterRef a) {
     if (!a) return noErr;

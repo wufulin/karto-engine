@@ -47,4 +47,5 @@ typedef OSStatus (*AudioConverterComplexInputDataProc)(AudioConverterRef c, UInt
 OSStatus AudioConverterNew(const AudioStreamBasicDescription *in, const AudioStreamBasicDescription *out, AudioConverterRef *c);
 OSStatus AudioConverterSetProperty(AudioConverterRef c, AudioConverterPropertyID id, UInt32 size, const void *data);
 OSStatus AudioConverterFillComplexBuffer(AudioConverterRef c, AudioConverterComplexInputDataProc fn, void *ctx, UInt32 *packets, AudioBufferList *out, AudioStreamPacketDescription *desc);
+OSStatus AudioConverterReset(AudioConverterRef c);
 OSStatus AudioConverterDispose(AudioConverterRef c);

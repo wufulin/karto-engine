@@ -29,7 +29,9 @@ void dm_x64_adapt_gp12(void *fn, uint64_t *x, uint64_t (*v)[2], uint64_t sp);
 // Registration called by __attribute__((constructor)) macros in hle.h / hle_table.c / hle_nvn.c.
 void dm_x64_reg_hle(const char *name, void *fn);
 void dm_x64_reg_force(const char *name, void *fn, const char *why);
+void dm_x64_reg_force_alias(const char *name, const char *target, const char *why);
 void dm_x64_reg_nvn(const char *name, void *fn);
+void dm_x64_reg_sf(const char *name, void *fn);
 
 // Return a guest-callable 8-byte ARM64 trampoline address for a host function / unimpl stub / NVN slot.
 uint64_t dm_x64_bridge_for_host(const char *name, void *fn);

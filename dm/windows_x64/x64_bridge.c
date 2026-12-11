@@ -14,15 +14,18 @@
 #define MAX_HLE_REG   512
 #define MAX_FORCE_REG 2048
 #define MAX_NVN_REG   1024
+#define MAX_SF_REG    64
 
 typedef struct { const char *name; void *fn; } nvn_impl_ent;
 
-static hle_ent       g_hle_reg[MAX_HLE_REG];
-static unsigned      g_nhle_reg;
-static hle_force_ent g_force_reg[MAX_FORCE_REG];
-static unsigned      g_nforce_reg;
-static nvn_impl_ent  g_nvn_reg[MAX_NVN_REG];
-static unsigned      g_nnvn_reg;
+static hle_ent        g_hle_reg[MAX_HLE_REG];
+static unsigned       g_nhle_reg;
+static hle_force_ent  g_force_reg[MAX_FORCE_REG];
+static unsigned       g_nforce_reg;
+static nvn_impl_ent   g_nvn_reg[MAX_NVN_REG];
+static unsigned       g_nnvn_reg;
+static sf_service_ent g_sf_reg[MAX_SF_REG];
+static unsigned       g_nsf_reg;
 
 void dm_x64_reg_hle(const char *name, void *fn) {
     if (g_nhle_reg >= MAX_HLE_REG) die("dm_x64_reg_hle overflow");
@@ -31,7 +34,12 @@ void dm_x64_reg_hle(const char *name, void *fn) {
 
 void dm_x64_reg_force(const char *name, void *fn, const char *why) {
     if (g_nforce_reg >= MAX_FORCE_REG) die("dm_x64_reg_force overflow");
-    g_force_reg[g_nforce_reg++] = (hle_force_ent){name, fn, why};
+    g_force_reg[g_nforce_reg++] = (hle_force_ent){name, fn, why, NULL};
+}
+
+void dm_x64_reg_force_alias(const char *name, const char *target, const char *why) {
+    if (g_nforce_reg >= MAX_FORCE_REG) die("dm_x64_reg_force_alias overflow");
+    g_force_reg[g_nforce_reg++] = (hle_force_ent){name, NULL, why, target};
 }
 
 void dm_x64_reg_nvn(const char *name, void *fn) {
@@ -39,10 +47,16 @@ void dm_x64_reg_nvn(const char *name, void *fn) {
     g_nvn_reg[g_nnvn_reg++] = (nvn_impl_ent){name, fn};
 }
 
+void dm_x64_reg_sf(const char *name, void *fn) {
+    if (g_nsf_reg >= MAX_SF_REG) die("dm_x64_reg_sf overflow");
+    g_sf_reg[g_nsf_reg++] = (sf_service_ent){name, (sf_answer)fn};
+}
+
 const void *dm_win_section(const char *name, unsigned long *size) {
     if (!strcmp(name, "swhle")) { *size = (unsigned long)(g_nhle_reg * sizeof(hle_ent)); return g_hle_reg; }
     if (!strcmp(name, "swforce")) { *size = (unsigned long)(g_nforce_reg * sizeof(hle_force_ent)); return g_force_reg; }
     if (!strcmp(name, "swnvn")) { *size = (unsigned long)(g_nnvn_reg * sizeof(nvn_impl_ent)); return g_nvn_reg; }
+    if (!strcmp(name, "swsf")) { *size = (unsigned long)(g_nsf_reg * sizeof(sf_service_ent)); return g_sf_reg; }
     *size = 0;
     return NULL;
 }

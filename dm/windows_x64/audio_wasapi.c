@@ -351,4 +351,5 @@ OSStatus AudioConverterFillComplexBuffer(AudioConverterRef c, AudioConverterComp
                                          UInt32 *packets, AudioBufferList *out, AudioStreamPacketDescription *desc) {
     (void)c; (void)fn; (void)ctx; (void)packets; (void)out; (void)desc; return -1;
 }
+OSStatus AudioConverterReset(AudioConverterRef c) { (void)c; return noErr; }
 OSStatus AudioConverterDispose(AudioConverterRef c) { (void)c; return noErr; }

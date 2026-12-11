@@ -324,12 +324,13 @@ uint64_t dm_android_uc_esr(ucontext_t *uc) { uint8_t *r = uc_record(uc, 0x455352
 // ---- Sections (hle.h tables): the linker bounds each with __start_<name> / __stop_<name> ----
 const struct mach_header_64 _mh_execute_header = {0};
 #define SECT(n) extern const uint8_t __start_##n[] __attribute__((weak)), __stop_##n[] __attribute__((weak));
-SECT(swhle) SECT(swforce) SECT(swnvn)
+SECT(swhle) SECT(swforce) SECT(swnvn) SECT(swsf)
 const void *dm_android_section(const char *name, unsigned long *size) {
     const uint8_t *b = NULL, *e = NULL;
     if (!strcmp(name, "swhle")) { b = __start_swhle; e = __stop_swhle; }
     else if (!strcmp(name, "swforce")) { b = __start_swforce; e = __stop_swforce; }
     else if (!strcmp(name, "swnvn")) { b = __start_swnvn; e = __stop_swnvn; }
+    else if (!strcmp(name, "swsf")) { b = __start_swsf; e = __stop_swsf; }
     *size = b && e ? (unsigned long)(e - b) : 0;
     return *size ? b : NULL;
 }

@@ -16,6 +16,7 @@ int mavc_take(mavc *a, int flush, uint8_t *nv12, int w, int h, int64_t *pts_us) 
     (void)a; (void)flush; (void)nv12; (void)w; (void)h; (void)pts_us; return 0;
 }
 int mavc_queued(const mavc *a) { (void)a; return 0; }
+int mavc_ready(const mavc *a) { (void)a; return 0; }
 int mavc_bt709(const mavc *a, int h) { (void)a; return h >= 720; }
 void mavc_set_rgba(mavc *a) { if (a) a->rgba = 1; }
 void mavc_drop(mavc *a) { (void)a; }

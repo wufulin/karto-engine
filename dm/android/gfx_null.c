@@ -229,10 +229,25 @@ int mtl_probe_ramp_on(void) { return 0; }
 void mtl_present_layer(uint32_t w, uint32_t h) { (void)w; (void)h; }
 void mtl_present_screen(uint32_t w, uint32_t h) { (void)w; (void)h; }
 void mtl_present_progress(uint64_t *queued, uint64_t *done) { *queued = *done = atomic_load(&g_presents); }
+void mtl_present_recorded(uint64_t frame) { (void)frame; }
+uint64_t mtl_present_screen_wait(double period) { (void)period; return 0; }
+uint64_t mtl_link_drain_take_ns(void) { return 0; }
+void mtl_sub_ready(uint64_t guest_ns) { (void)guest_ns; }
 void mtl_fb_stats(uint64_t *snaps, uint64_t *reused, uint64_t *tile, uint64_t *wait) { *snaps = *reused = *tile = *wait = 0; }
-void mtl_pool_stats(uint64_t s[6]) { memset(s, 0, 6 * sizeof *s); }
+void mtl_pool_stats(uint64_t s[POOL_STATS]) { memset(s, 0, POOL_STATS * sizeof *s); }
+void mtl_as_sizes(const nvn_as_build *b, uint64_t *storage, uint64_t *scratch, uint64_t *update) {
+    (void)b; if (storage) *storage = 0x10000; if (scratch) *scratch = 0x10000; if (update) *update = 0x10000;
+}
+int mtl_rt_program_set(prog_t *p, int count, const NVNshaderData *modules, uint32_t td, uint32_t cd, uint32_t flags) {
+    (void)p; (void)count; (void)modules; (void)td; (void)cd; (void)flags; return 0;
+}
+void mtl_rt_group_handle(const prog_t *p, const int32_t indices[3], void *out16) {
+    (void)p; (void)indices; if (out16) memset(out16, 0, 16);
+}
 void mtl_geohoist_stats(uint64_t *moved, uint64_t *runs, uint64_t *stops) { *moved = *runs = 0; memset(stops, 0, 6 * sizeof *stops); }
 void mtl_geomesh_stats(uint64_t *n, uint64_t *wait, uint64_t *run_draws, uint64_t *runs, uint64_t ends[4]) { *n = *wait = *run_draws = *runs = 0; memset(ends, 0, 4 * sizeof *ends); }
+uint64_t mtl_geocomp_stats(char *out, size_t cap) { if (out && cap) out[0] = 0; return 0; }
+void mtl_warm_stop(void) {}
 void dm_gfx_restop(void) {}
 void *objc_autoreleasePoolPush(void) { return NULL; }
 void objc_autoreleasePoolPop(void *pool) { (void)pool; }
