@@ -20,7 +20,7 @@
 #include <sched.h>
 enum { RQ_SIZE = 8u << 20 };   // about 25,000 records a frame of 30 to 200 bytes: several frames' worth
 enum { R_BEGINQ = 1, R_BEGINRP, R_BINDDS, R_BINDIB, R_BINDP, R_BINDVB, R_BLIT, R_CLRATT, R_CLRCOL, R_CLRDS, R_CPB2I, R_CPI, R_CPI2B, R_DISPATCH, R_DRAW, R_DRAWIDX, R_ENDQ, R_ENDRP,
-       R_BARRIER, R_PUSH, R_RESETQ, R_RESOLVE, R_BLENDC, R_DBIAS, R_SCISSOR, R_SCMASK, R_SREF, R_SWMASK, R_VIEWPORT, R_TS, R_BEGINCB, R_ENDCB, R_SUBMIT, R_WRAP, R_CPB, R_UPDDS, R_DRAWMESH, R_DISPIND, R_DRAWIDXIND, R_FILLB };
+       R_BARRIER, R_PUSH, R_RESETQ, R_RESOLVE, R_BLENDC, R_DBIAS, R_LINEW, R_SCISSOR, R_SCMASK, R_SREF, R_SWMASK, R_VIEWPORT, R_TS, R_BEGINCB, R_ENDCB, R_SUBMIT, R_WRAP, R_CPB, R_UPDDS, R_DRAWMESH, R_DISPIND, R_DRAWIDXIND, R_FILLB };
 typedef struct { uint32_t fn, n; VkCommandBuffer cb; } rq_hdr;   // n: the record's bytes, header included, a multiple of 16
 static uint8_t *g_rq;
 static _Atomic uint64_t g_rq_w, g_rq_r;   // bytes written / made since the start (the ring offset is the count modulo RQ_SIZE)
@@ -236,6 +236,11 @@ static void rec_vkCmdSetDepthBias(VkCommandBuffer cb, float k, float clamp, floa
     if (!rec_on()) { vkCmdSetDepthBias(cb, k, clamp, slope); return; }
     uint8_t *r = rq_take(R_DBIAS, cb, sizeof(rq_hdr) + sizeof(a_dbias)); *(a_dbias *)(void *)(r + sizeof(rq_hdr)) = (a_dbias){k, clamp, slope}; rq_push(r);
 }
+typedef struct { float w; } a_linew;
+static void rec_vkCmdSetLineWidth(VkCommandBuffer cb, float w) {
+    if (!rec_on()) { vkCmdSetLineWidth(cb, w); return; }
+    uint8_t *r = rq_take(R_LINEW, cb, sizeof(rq_hdr) + sizeof(a_linew)); *(a_linew *)(void *)(r + sizeof(rq_hdr)) = (a_linew){w}; rq_push(r);
+}
 typedef struct { uint32_t first, n; } a_rects;   // scissors and viewports
 static void rec_vkCmdSetScissor(VkCommandBuffer cb, uint32_t first, uint32_t n, const VkRect2D *s) {
     if (!rec_on()) { vkCmdSetScissor(cb, first, n, s); return; }
@@ -347,6 +352,7 @@ static void rq_make(const uint8_t *rec) {   // one record's call
         case R_RESOLVE: { const a_resolve *a = (const void *)s; vkCmdResolveImage(cb, a->s, a->sl, a->d, a->dl, a->n, (const VkImageResolve *)(const void *)(s + sizeof *a)); break; }
         case R_BLENDC: { const a_blendc *a = (const void *)s; vkCmdSetBlendConstants(cb, a->c); break; }
         case R_DBIAS: { const a_dbias *a = (const void *)s; vkCmdSetDepthBias(cb, a->k, a->clamp, a->slope); break; }
+        case R_LINEW: { const a_linew *a = (const void *)s; vkCmdSetLineWidth(cb, a->w); break; }
         case R_SCISSOR: { const a_rects *a = (const void *)s; vkCmdSetScissor(cb, a->first, a->n, (const VkRect2D *)(const void *)(s + sizeof *a)); break; }
         case R_VIEWPORT: { const a_rects *a = (const void *)s; vkCmdSetViewport(cb, a->first, a->n, (const VkViewport *)(const void *)(s + sizeof *a)); break; }
         case R_SCMASK: { const a_stencil *a = (const void *)s; vkCmdSetStencilCompareMask(cb, a->f, a->v); break; }
@@ -413,6 +419,7 @@ static void *rq_thread(void *arg) {
 #define vkCmdResolveImage rec_vkCmdResolveImage
 #define vkCmdSetBlendConstants rec_vkCmdSetBlendConstants
 #define vkCmdSetDepthBias rec_vkCmdSetDepthBias
+#define vkCmdSetLineWidth rec_vkCmdSetLineWidth
 #define vkCmdSetScissor rec_vkCmdSetScissor
 #define vkCmdSetStencilCompareMask rec_vkCmdSetStencilCompareMask
 #define vkCmdSetStencilReference rec_vkCmdSetStencilReference

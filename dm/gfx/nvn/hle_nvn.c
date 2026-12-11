@@ -1397,6 +1397,16 @@ static hostseg_t *g_hostseg; static size_t g_nhostseg, g_caphostseg; static uint
 static _Atomic int g_hostseg_held;   // busy segments with a guest range: 0 lets hostseg_written return without the lock (no game seen so far lends one from its own pool)
 static _Atomic uint32_t g_rec_serial;   // BeginRecording's serials (cmd_t rec_id; one that wraps around to a recording whose segment is still lent only keeps that segment lent)
 static pthread_mutex_t g_hostseg_mu = PTHREAD_MUTEX_INITIALIZER;
+// Page-aligned, untagged (< 2^47) host memory for lent command/control segments: Android 11+ ARM64 Scudo malloc()
+// returns top-byte-tagged (0xb4) pointers that violate ctl_handle_ok() (h >> 47) and MTE if stripped by ctl_addr().
+static uint8_t *nvn_seg_alloc(size_t n) {
+#ifdef _WIN32
+    return (uint8_t *)malloc(n);
+#else
+    void *p = mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    return p == MAP_FAILED ? NULL : (uint8_t *)p;
+#endif
+}
 static size_t hostseg_size(const cmd_t *o, int empty_pool, size_t want) {
     if (empty_pool) return want && want <= HOSTSEG_SMALL && !o->recording ? HOSTSEG_SMALL : HOSTSEG_SZ;
     return want > HOSTSEG_SZ ? (want + 0xfff) & ~(size_t)0xfff : HOSTSEG_SZ;
@@ -1418,7 +1428,7 @@ static uint8_t *hostseg_take(cmd_t *o, size_t n, const uint8_t *anchor, size_t a
     }
     for (size_t i = 0; i < g_nhostseg && !m; i++)
         if (!g_hostseg[i].busy && g_hostseg[i].n == n) { g_hostseg[i] = (hostseg_t){ g_hostseg[i].mem, n, f, 1, lo, hi, o ? o->rec_id : 0 }; m = g_hostseg[i].mem; }
-    if (!m && g_hostseg_bytes + n <= HOSTSEG_CAP && (m = malloc(n))) {
+    if (!m && g_hostseg_bytes + n <= HOSTSEG_CAP && (m = nvn_seg_alloc(n))) {
         if (g_nhostseg == g_caphostseg) g_hostseg = grow_pool_table(g_hostseg, &g_caphostseg, sizeof *g_hostseg, 64, "host command segment");
         g_hostseg[g_nhostseg++] = (hostseg_t){ m, n, f, 1, lo, hi, o ? o->rec_id : 0 }; g_hostseg_bytes += n;
     }
@@ -1472,7 +1482,7 @@ static uint8_t *ctlseg_take(void) {
     static uint64_t bytes; static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     pthread_mutex_lock(&mu); uint64_t b = bytes += CTLSEG_SZ; pthread_mutex_unlock(&mu);
     if (b > (256u << 20)) die("NVN control memory: the game gives none and host-lent control memory reached 256 MB");
-    uint8_t *m = malloc(CTLSEG_SZ); if (!m) die("NVN control memory: cannot lend a block");
+    uint8_t *m = nvn_seg_alloc(CTLSEG_SZ); if (!m) die("NVN control memory: cannot lend a block");
     if (b == CTLSEG_SZ || b % (16u << 20) == 0) LOG("[nvn] the game gave no control memory when asked, the host lends a block (%llu KB so far)", (unsigned long long)(b >> 10));
     return m;
 }

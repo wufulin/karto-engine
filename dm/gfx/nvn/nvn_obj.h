@@ -135,7 +135,12 @@ enum { CTL_CHUNK = 1, CTL_LINK = 3 };
 #define CTL_LAST (UINT64_C(1) << 61)
 #define CTL_ONE (((UINT64_C(1) << 17) - 1) * 8)
 #define CTL_CHUNK_MAX (CTL_ONE - 8)
-static inline uint64_t ctl_e(unsigned kind, const void *addr, uint64_t len) { return (uint64_t)kind << 62 | (len >> 3) << 44 | (uint64_t)(uintptr_t)addr >> 3; }
+static inline uint64_t ctl_e(unsigned kind, const void *addr, uint64_t len) {
+    // Mask bits 63..47 of addr (e.g. Android 11+ ARM64 Scudo TBI 0xb4 pointer tag) so top-byte tags never overflow into len or kind.
+    return (uint64_t)kind << 62
+         | ((len >> 3) & ((UINT64_C(1) << 17) - 1)) << 44
+         | (((uint64_t)(uintptr_t)addr >> 3) & ((UINT64_C(1) << 44) - 1));
+}
 static inline unsigned ctl_kind(uint64_t e) { return (unsigned)(e >> 62); }
 static inline const uint8_t *ctl_addr(uint64_t e) { return (const uint8_t *)(uintptr_t)((e & ((UINT64_C(1) << 44) - 1)) << 3); }
 static inline uint64_t ctl_len(uint64_t e) { return (e >> 44 & ((UINT64_C(1) << 17) - 1)) << 3; }

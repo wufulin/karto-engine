@@ -1545,6 +1545,15 @@ int main(void) {
         EXPECT("but is taken again for a small one", 1, CB(&c5)->cur == small);
         uint64_t sum = 0; for (int i = 0; i < g_nhostseg; i++) sum += g_hostseg[i].n;
         EXPECT("the cap counts every segment's bytes", sum, g_hostseg_bytes);
+        // Android 11+ ARM64 Scudo TBI (0xb4 top byte) must never overflow into ctl_e's len/kind fields, and lent segments must be untagged (< 2^47).
+        {
+            const uint8_t *tagged = (const uint8_t *)((uintptr_t)small | (UINT64_C(0xb4) << 56));
+            uint64_t te = ctl_e(CTL_CHUNK, tagged, 1456);
+            EXPECT("ctl_e masks ARM64 TBI top byte from kind", CTL_CHUNK, ctl_kind(te));
+            EXPECT("ctl_e masks ARM64 TBI top byte from len", 1456, ctl_len(te));
+            EXPECT("ctl_e preserves low address bits under TBI", (uintptr_t)small & ((UINT64_C(1) << 47) - 1), (uintptr_t)ctl_addr(te));
+            EXPECT("host-lent segment address is untagged (< 2^47)", 0, (uintptr_t)small >> 47);
+        }
         P(nvnCommandBufferFinalize)(&c4); P(nvnCommandBufferFinalize)(&c5); P(nvnMemoryPoolFinalize)(&dp);
     }
 

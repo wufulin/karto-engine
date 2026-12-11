@@ -1189,7 +1189,7 @@ static struct {
     int tex_base, samp_base; uint32_t st_vmask[2], st_wmask[2], st_ref[2];
     p_poly_offset po; float vp[16][6]; int has_vp; float dr[2]; int depth_clamp; float blend_color[4]; p_prim_restart restart;
     p_tf_bind tf[4]; uint64_t tf_off[4]; int tf_on, rast_discard;
-    uint8_t push[2][DMSH_PUSH_SIZE]; float alpha_ref;   // NVN2 push constants, graphics and compute blocks (read as c[DMSH_PUSH_BANK]); the alpha test's reference (spv_alpha.h)
+    uint8_t push[2][DMSH_PUSH_SIZE]; float alpha_ref, line_width;   // NVN2 push constants, graphics and compute blocks (read as c[DMSH_PUSH_BANK]); alpha test ref; line width
 } D;
 static int g_d_init;
 // The pipeline key's state (vk_draw_) as the key takes it from D: the fields a blend or depth / stencil object sets, over zeroed bits (the bits they leave over are whatever
@@ -1209,7 +1209,7 @@ static void draw_state_reset(void) {
     D.color = (color_st){0, NVN_LOGIC_OP_COPY, NVN_ALPHA_FUNC_ALWAYS}; D.chmask.mask = 0xffffffffu;
     D.poly = (poly_st){NVN_FACE_NONE, NVN_FRONT_FACE_CCW, NVN_POLYGON_MODE_FILL, 0};
     D.ds = (ds_st){0, 1, NVN_DEPTH_FUNC_LESS, 0, NVN_STENCIL_FUNC_ALWAYS, NVN_STENCIL_FUNC_ALWAYS, 1, 1, 1, 1, 1, 1};
-    D.st_vmask[0] = D.st_vmask[1] = D.st_wmask[0] = D.st_wmask[1] = 0xff; D.dr[1] = 1;
+    D.st_vmask[0] = D.st_vmask[1] = D.st_wmask[0] = D.st_wmask[1] = 0xff; D.dr[1] = 1; D.line_width = 1.0f;
 }
 int nvn_dpool_base(const void *pool, int tex);   // hle_nvn.c
 // The texture and sampler pools' entries, as the game registers them (IDs include each pool's base in the host table)
@@ -1238,12 +1238,15 @@ static void reg_samp(int id, const samp_par *p) {
     pthread_mutex_unlock(&g_reg_mu);
 }
 
+// DM_VK_STATE_NO_BREAK=0: revert OP_LINE_WIDTH / OP_PATCH_SIZE / OP_DEPTH_BOUNDS / OP_VP_SWIZZLE / OP_BEGIN pass-preservation (for A/B bisect)
+static int state_no_break_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_VK_STATE_NO_BREAK"); v = !(e && *e == '0'); if (!v) LOG("[vk] DM_VK_STATE_NO_BREAK=0: legacy unhandled-state pass breaks enabled"); } return v; }
 static int draw_state_is(uint32_t op) {
     switch (op) {
         case OP_BIND_PROGRAM: case OP_BIND_STATE: case OP_BIND_VATTR: case OP_BIND_VSTREAM: case OP_BIND_VBUF: case OP_BIND_VBUF1: case OP_BIND_UBO: case OP_BIND_UBO_SMALL:
         case OP_BIND_SSBO: case OP_BIND_TEX: case OP_BIND_TEX1: case OP_BIND_SAMP: case OP_BIND_IMG: case OP_SET_TEX_POOL: case OP_SET_SAMP_POOL: case OP_STENCIL:
         case OP_POLY_OFFSET: case OP_VIEWPORTS: case OP_DEPTH_RANGE: case OP_DEPTH_CLAMP: case OP_BLEND_COLOR: case OP_PRIM_RESTART:
         case OP_TF_BIND: case OP_TF_STATE: case OP_RAST_DISCARD: case OP_PUSH_CONST: case OP_ALPHA_REF: return 1;
+        case OP_LINE_WIDTH: case OP_PATCH_SIZE: case OP_DEPTH_BOUNDS: case OP_VP_SWIZZLE: case OP_BEGIN: return state_no_break_on();
         default: return 0;
     }
 }
@@ -1304,6 +1307,8 @@ static int draw_state_op(uint32_t op, const void *a) {
             else RED_ONCE(132, "push constants at %u, %u bytes, past the %u-byte block: dropped", b->offset, b->size, (unsigned)DMSH_PUSH_SIZE);
             return 1; }
         case OP_ALPHA_REF: D.alpha_ref = ((const p_alpha_ref *)a)->ref; return 1;   // the alpha test's reference: a push constant set at each draw (spv_alpha.h), not part of the key
+        case OP_LINE_WIDTH: if (!state_no_break_on()) return 0; D.line_width = ((const p_line_width *)a)->w; return 1;
+        case OP_PATCH_SIZE: case OP_DEPTH_BOUNDS: return state_no_break_on();
         default: return 0;
     }
 }
@@ -2404,7 +2409,7 @@ static VkResult pipe_make(const pipe_key *k, pipe_t *pp, uint32_t *ons, uint32_t
         .logicOpEnable = k->color.logic_op != NVN_LOGIC_OP_COPY && g_vk_feat.logicOp, .logicOp = (VkLogicOp)(k->color.logic_op & 15)};
     if (k->color.logic_op != NVN_LOGIC_OP_COPY && !g_vk_feat.logicOp) RED_ONCE(89, "logic op %u on a GPU without logic ops: drawn as copy", (unsigned)k->color.logic_op);
     VkDynamicState dyn[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_BLEND_CONSTANTS, VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK,
-                            VK_DYNAMIC_STATE_STENCIL_WRITE_MASK, VK_DYNAMIC_STATE_STENCIL_REFERENCE, VK_DYNAMIC_STATE_DEPTH_BIAS};
+                            VK_DYNAMIC_STATE_STENCIL_WRITE_MASK, VK_DYNAMIC_STATE_STENCIL_REFERENCE, VK_DYNAMIC_STATE_DEPTH_BIAS, VK_DYNAMIC_STATE_LINE_WIDTH};
     VkPipelineDynamicStateCreateInfo dy = {.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, .dynamicStateCount = sizeof dyn / sizeof *dyn, .pDynamicStates = dyn};
     VkGraphicsPipelineCreateInfo pc = {.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .stageCount = ns, .pStages = st, .pVertexInputState = mesh ? NULL : &vi, .pInputAssemblyState = mesh ? NULL : &ia,
         .pViewportState = &vp, .pRasterizationState = &rs, .pMultisampleState = &ms, .pDepthStencilState = &ds, .pColorBlendState = &cb_, .pDynamicState = &dy, .layout = pp->pl, .renderPass = k->rp};
@@ -3724,8 +3729,8 @@ static int stream_fwd(const vshader *vs, int s, VkBuffer *b, VkDeviceSize *o) { 
 // Vertex bindings repeat only when the draw before bound the same buffer at the same offset (bindings start at each draw's first vertex: bind_vbufs).
 // DM_VK_BIND_FILTER=0 (env.txt): every draw records every bind, as before
 static int bind_filter(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_VK_BIND_FILTER"); v = !(e && *e == '0'); if (!v) LOG("[vk] DM_VK_BIND_FILTER=0: every draw records every bind"); } return v; }
-enum { BF_PIPE = 1, BF_VP = 2, BF_SC = 4, BF_BC = 8, BF_CM0 = 16, BF_CM1 = 32, BF_WM0 = 64, BF_WM1 = 128, BF_REF0 = 256, BF_REF1 = 512, BF_DB = 1024, BF_IB = 2048 };
-static struct { VkCommandBuffer cb; uint32_t ok, vbok; VkPipeline pipe; VkViewport vp; VkRect2D sc; float bc[4], db[3]; uint32_t cm[2], wm[2], ref[2];
+enum { BF_PIPE = 1, BF_VP = 2, BF_SC = 4, BF_BC = 8, BF_CM0 = 16, BF_CM1 = 32, BF_WM0 = 64, BF_WM1 = 128, BF_REF0 = 256, BF_REF1 = 512, BF_DB = 1024, BF_IB = 2048, BF_LW = 4096 };
+static struct { VkCommandBuffer cb; uint32_t ok, vbok; VkPipeline pipe; VkViewport vp; VkRect2D sc; float bc[4], db[3], lw; uint32_t cm[2], wm[2], ref[2];
                 VkBuffer ib; VkDeviceSize io; VkIndexType it; VkBuffer vb[32]; VkDeviceSize vo[32]; } g_bf;   // ok / vbok: what is known (BF_*; vertex binding i)
 static uint64_t g_bf_skip[4], g_bf_made[4];   // binds left out / recorded: 0 pipeline, 1 dynamic state, 2 vertex buffers, 3 index buffer
 static void bf_reset(void) { g_bf.ok = g_bf.vbok = 0; }
@@ -4132,6 +4137,7 @@ static void draw_dyn_state(VkCommandBuffer c, VkViewport *ov, VkRect2D *osc, int
     if (!bf_same(c, BF_REF0, &g_bf.ref[0], &D.st_ref[0], 4)) vkCmdSetStencilReference(c, VK_STENCIL_FACE_FRONT_BIT, D.st_ref[0]);
     if (!bf_same(c, BF_REF1, &g_bf.ref[1], &D.st_ref[1], 4)) vkCmdSetStencilReference(c, VK_STENCIL_FACE_BACK_BIT, D.st_ref[1]);
     { float db[3] = {D.po.units, g_vk_feat.depthBiasClamp ? D.po.clamp : 0, D.po.factor}; if (!bf_same(c, BF_DB, g_bf.db, db, sizeof db)) vkCmdSetDepthBias(c, db[0], db[1], db[2]); }
+    { float lw = g_vk_feat.wideLines && D.line_width > 0.0f ? D.line_width : 1.0f; if (!bf_same(c, BF_LW, &g_bf.lw, &lw, sizeof lw)) vkCmdSetLineWidth(c, lw); }
     *ov = v; *osc = sc;
 }
 // ---- Draws under rasterizer discard that write memory ----
