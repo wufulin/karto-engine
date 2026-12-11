@@ -2136,9 +2136,10 @@ static void tex_drop(uint64_t serial) {   // g_bk held
     if (v) { g_vt_gen++; vt_unref(v); }   // a shared image stays for the next object over its storage
 }
 static int tex_pinned_release(uint64_t serial);   // with the queue scheduler's hooks
-void mtl_tex_release(tex_t *t) {
-    if (!t->serial || tex_pinned_release(t->serial)) return;   // a queued job or the bound targets still name it: dropped at its last unpin
+int mtl_tex_release(tex_t *t) {
+    if (!t->serial || tex_pinned_release(t->serial)) return 1;   // a queued job or the bound targets still name it: dropped at its last unpin
     pthread_mutex_lock(&g_bk); tex_drop(t->serial); pthread_mutex_unlock(&g_bk);
+    return 1;
 }
 // nvn_queue.inc polls the CPU's texture rewrites (nvn_ft_poll, tex_dirty_upload) between mtl_sub_begin and mtl_sub_commit, on the replay thread, which holds g_bk all that
 // time: these answers take g_bk only when the calling thread does not hold it already. Taken again, it deadlocked the replay at the first rewrite the poll saw: Ocarina of
@@ -3235,6 +3236,9 @@ void dm_gfx_memtrim(void) {}
 int mtl_gpu_done(uint64_t f, uint64_t *t1) { (void)f; (void)t1; return -1; }
 int mtl_present_texture_ready(uint64_t tk, uint64_t ev) { (void)tk; (void)ev; return 1; }
 void mtl_set_fstep_fine(int on) { (void)on; }
+int mtl_tex_init_gl(tex_t *t, uint32_t name) { (void)t; (void)name; return 0; }
+void mtl_dlss_forget(uint64_t serial) { (void)serial; }
+void mtl_wait_gl_event(void *event, uint64_t value) { (void)event; (void)value; }
 uint64_t mtl_present_screen_wait(double period) { (void)period; return 0; }
 uint64_t mtl_link_drain_take_ns(void) { return 0; }
 void mtl_sub_ready(uint64_t guest_ns) { (void)guest_ns; }

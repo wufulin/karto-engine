@@ -145,6 +145,9 @@ int dm_win_fcntl(int fd, int cmd, ...);
 #ifndef RENAME_SWAP
 #define RENAME_SWAP 2
 #endif
+#ifndef RENAME_EXCL
+#define RENAME_EXCL 4
+#endif
 int dm_win_clonefile(const char *src, const char *dst, int flags);
 int dm_win_renamex_np(const char *from, const char *to, unsigned flags);
 int dm_win_swap_by_renames(const char *from, const char *to);

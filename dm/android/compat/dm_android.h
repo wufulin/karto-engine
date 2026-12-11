@@ -229,6 +229,7 @@ static inline const uint8_t *getsectiondata(const struct mach_header_64 *mh, con
 #define ENOATTR ENODATA
 #endif
 #define RENAME_SWAP 2
+#define RENAME_EXCL 4
 int dm_android_clonefile(const char *src, const char *dst, int flags);   // plat_android.c: a recursive copy (no copy-on-write clone on Android's file systems)
 int dm_android_renamex_np(const char *from, const char *to, unsigned flags);   // plat_android.c: RENAME_SWAP = renameat2 RENAME_EXCHANGE, or plain renames where it is refused (sdcardfs)
 int dm_android_swap_by_renames(const char *from, const char *to);   // plat_android.c: that swap of plain renames through <to>.swap

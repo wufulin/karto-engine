@@ -406,6 +406,13 @@ void dm_android_swap_recover(const char *p) {
     else LOG("swap: deleted %s, the version that a swap cut short by a kill had already replaced", side);
 }
 int dm_android_renamex_np(const char *from, const char *to, unsigned flags) {
+    if (flags & RENAME_EXCL) {
+        if (!syscall(SYS_renameat2, AT_FDCWD, from, AT_FDCWD, to, RENAME_NOREPLACE)) return 0;
+        if (errno != EINVAL) return -1;
+        struct stat st;
+        if (!lstat(to, &st)) { errno = EEXIST; return -1; }
+        return rename(from, to);
+    }
     if (!(flags & RENAME_SWAP)) return rename(from, to);
     if (!syscall(SYS_renameat2, AT_FDCWD, from, AT_FDCWD, to, RENAME_EXCHANGE)) return 0;
     if (errno != EINVAL) return -1;

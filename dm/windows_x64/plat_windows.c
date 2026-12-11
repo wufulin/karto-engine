@@ -369,6 +369,11 @@ void dm_win_swap_recover(const char *path) {
 
 int dm_win_renamex_np(const char *from, const char *to, unsigned flags) {
     if (flags & RENAME_SWAP) return dm_win_swap_by_renames(from, to);
+    if (flags & RENAME_EXCL) {
+        if (MoveFileExA(from, to, 0)) return 0;
+        errno = GetLastError() == ERROR_ALREADY_EXISTS ? EEXIST : EIO;
+        return -1;
+    }
     return MoveFileExA(from, to, MOVEFILE_REPLACE_EXISTING) ? 0 : -1;
 }
 

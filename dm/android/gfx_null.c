@@ -141,7 +141,7 @@ int mtl_link_tick(uint64_t n, double *target, double *lead_ms, int *ticks, doubl
 void mtl_set_tex_pool_n(int n) { (void)n; }
 void mtl_set_frame(uint64_t f) { (void)f; }
 void mtl_tex_init(const tex_t *t) { (void)t; }
-void mtl_tex_release(tex_t *t) { (void)t; }
+int mtl_tex_release(tex_t *t) { (void)t; return 1; }
 void mtl_tex_cpu_written(const tex_t *t) { (void)t; }
 int mtl_tex_gpu_owned(uint64_t serial) { (void)serial; return 0; }
 int mtl_tex_cpu_rewritten(const tex_t *t) { (void)t; return MTL_REWRITE_UPLOADED; }   // nothing is drawn: the storage is the content
@@ -252,6 +252,9 @@ void dm_gfx_memtrim(void) {}
 int mtl_gpu_done(uint64_t f, uint64_t *t1) { (void)f; (void)t1; return -1; }
 int mtl_present_texture_ready(uint64_t tk, uint64_t ev) { (void)tk; (void)ev; return 1; }
 void mtl_set_fstep_fine(int on) { (void)on; }
+int mtl_tex_init_gl(tex_t *t, uint32_t name) { (void)t; (void)name; return 0; }
+void mtl_dlss_forget(uint64_t serial) { (void)serial; }
+void mtl_wait_gl_event(void *event, uint64_t value) { (void)event; (void)value; }
 uint64_t mtl_present_screen_wait(double period) { (void)period; return 0; }
 uint64_t mtl_link_drain_take_ns(void) { return 0; }
 void mtl_sub_ready(uint64_t guest_ns) { (void)guest_ns; }
