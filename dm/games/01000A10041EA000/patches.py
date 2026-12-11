@@ -1,30 +1,11 @@
-# The Elder Scrolls V: Skyrim 1.1.404. The stencil cut was found on 1.0.12 by seedds/nxnative PR #444 (joopyz) and is carried to this build here.
-#
-# Scene initialization mode 7 (main+0xbf7690's switch at +0xbf7cd8, 1.0.12's at +0xb551c0) clears depth through NVN, then dispatches compute
-# a76fe13a8630d619, which writes the stencil through a storage buffer laid over the D24S8 texture's storage (1600x900: 6,553,600 bytes).
-# The hosts keep a texture's depth and stencil in a Metal or Vulkan image of their own, which those buffer writes never reach, so the stencil
-# holds whatever the last frame left there (255 from the interface, PR #444 found on 1.0.12). Inside Helgen Keep the shadow mask (f83614ab6954bec4) reads its
-# shadow class from the stencil's upper three bits, and 7 picks secondary-shadow data the scene does not have: the lights flicker
-# (droidplay-core#444). w21 is 1 in mode 7 and 0 in mode 1, the other case that clears this way, so NEG gives the stencil mask 0xffffffff
-# in mode 7 alone: its depth clear also clears the stencil to 0, whose upper bits are what the compute writes there. The dispatch is kept;
-# the lower five bits it writes are not carried into the image (on 1.0.12 the eight shaders that read this stencil take only its upper three, PR #444).
-#
-# The audio buffer pool (the object at *main+0x219afe8) keeps two libc++ std::deque<void *> free lists: wave buffers at +0x1c0 (each an
-# nn::audio::WaveBuffer over a 4 KB block of the memory pool at +0x170) and ADPCM header records at +0x1f0. Four functions are their only users:
-# main+0xabd548 takes a wave buffer (pop, then nn::audio::CopyMemoryPoolData into it), main+0xabd5f0 gives one back, main+0xabd428 / +0xabd4b8
-# take and give back a header record. Nothing locks them, and two threads call them at once: BSTaskManager when a sound loads (main+0xac0cd8
-# then the first fill, main+0xac0f48) and LibAudioUpdate when it refills a stream (main+0xac134c) or frees one (main+0xabfaf8, any thread holding
-# the last reference). Two threads in a pop and a push lose an update of the deque's start or size, after which a pop hands out a slot nothing
-# filled: droidplay-core#444's two crashes (a garbage header pointer into nn::audio::ParseAdpcmHeader, pc=sdk+0x1ca880 lr=main+0xac0d24, and a
-# null wave buffer, pc=main+0xabd5c8 lr=main+0xac11bc) and the Mac's one in 620 s. The Switch runs the same unlocked code; the window is a few
-# instructions wide, so how often it shows depends on how often the two threads meet there. Each entry now branches to a wrapper that holds an
-# nn::os::MutexType around the original function, as the voice functions beside them already hold a lock of their own (main+0x219afa8). The
-# wrappers sit in the zero padding after the text, inside its executable page (text ends at +0x1265968, read-only data starts at +0x1266000);
-# the mutex is the first 32 bytes after the bss the module uses (MOD0's bss end is +0x3a857d0, the NSO's bss runs to +0x3a86000, and no code or
-# relocation names an address past +0x3a857cc). Zero is an unlocked, non-recursive mutex to SDK 14.3's LockMutex / UnlockMutex (InitializeMutex
-# stores only zeros there but the state byte, which neither reads), which main imports (PLT +0x12634b0 / +0x12634c0).
-# dm/tools/tests/test_skyrim_audio_pool.py runs the wrappers in unicorn.
-from nso_asm import ADDI, ADRP, B, LDP, LDP_POST, LDRX, STP, STP_PRE, STRX
+"""Compatibility patches for The Elder Scrolls V: Skyrim's main module."""
+# Combines:
+# 1. Scene initialization mode 7 stencil clear & audio buffer pool mutex wrappers for 1.1.404 (droidplay-core / PR #444).
+# 2. Havok startup thread registration guard for v0 (1.0.12.517175) and 1.1.404.0 (seedds/nxnative).
+
+from functools import partial
+
+from nso_asm import ADDI, ADRP, B, BEQ, CMPR, LDP, LDP_POST, LDRX, STP, STP_PRE, STRX, SUBI
 
 build = '0c0cac3fcf0f0beb9dcf79cb68e30739'
 pool_mutex = 0x3a85800
@@ -44,8 +25,7 @@ def bl(frm, to): return B(frm, to) | 0x80000000
 
 
 def pool_wrapper(at, entry, first):
-    """The words of one wrapper at `at`: lock the pool mutex, call the original function with x0-x3 as they came, unlock, return its x0.
-    The callee's first instruction runs from the wrapper's tail, which branches on to entry + 4; the wrapper itself uses x0-x3 only, and LockMutex / UnlockMutex clobber nothing a caller of these functions keeps"""
+    """The words of one wrapper at `at`: lock the pool mutex, call the original function with x0-x3 as they came, unlock, return its x0."""
     w = []
     def emit(*words): w.extend(words)
     def mutex_x0(): emit(ADRP(0, at + 4 * len(w), pool_mutex)); emit(ADDI(0, 0, pool_mutex & 0xfff))
@@ -80,6 +60,60 @@ CUTS = {
     ] + pool_cuts(),
 }
 
+
+def havok_startup_threads(ctx, *, frame_size, file_io_ref, input_member):
+    # Both startup singletons normally enter BSThread before its Havok listener is
+    # installed. If both reach it late, they leave no router for the SaveLoad thread.
+    # Ignore these objects in Havok's listener for both entry and exit events.
+    startup = ctx.others['game startup']
+    input_init = ctx.others['input singleton initializer']
+    if startup is None or input_init is None:
+        return
+    file_io_slot = ctx.address(startup + file_io_ref)
+    input_thread = ctx.address(input_init + 0x10) + input_member
+    listener = ctx.base
+    prologue = SUBI(31, 31, frame_size)
+    ctx.site(listener, prologue.to_bytes(4, 'little').hex())
+    start = ctx.here()
+    skip = start + 4 * 13
+    ctx.emit(LDRX(8, 1))  # event.thread
+    ctx.emit(ADRP(9, ctx.here(), file_io_slot))
+    ctx.emit(LDRX(9, 9, (file_io_slot & 0xfff) // 8))  # GOT -> file I/O singleton
+    ctx.emit(ADDI(9, 9, 1, sh=1))
+    ctx.emit(ADDI(9, 9, 0x310))  # AsyncFileIOThread member at +0x1310
+    ctx.emit(CMPR(8, 9))
+    ctx.emit(BEQ(ctx.here(), skip))
+    ctx.emit(ADRP(9, ctx.here(), input_thread))
+    ctx.emit(ADDI(9, 9, input_thread & 0xfff))
+    ctx.emit(CMPR(8, 9))
+    ctx.emit(BEQ(ctx.here(), skip))
+    ctx.emit(prologue)
+    ctx.emit(B(ctx.here(), listener + 4))
+    assert ctx.here() == skip
+    ctx.emit(0x2a1f03e0)  # mov w0, wzr (continue to other listeners)
+    ctx.emit(0xd65f03c0)  # ret
+    ctx.put(listener, [B(listener, start)], description)
+
+
+description = 'keep startup input and file I/O outside the Havok router table'
+
+MATCH_STUBS = {'main': [
+    {'name': description, 'size': 864,  # v0 (1.0.12.517175)
+     'fingerprints': ['3cacce1d53cede34e974d96b9862d7ce30edce8969c17358b392ca1c18583d7d'],
+     'stub': partial(havok_startup_threads, frame_size=0x50, file_io_ref=0x84, input_member=0x498),
+     'others': {
+         'game startup': {'size': 6164, 'fingerprints': ['044ca04724bdb8103c3dd107310f41ec7ec81f0f323771a5d2b3b84dd928a877']},
+         'input singleton initializer': {'size': 252, 'fingerprints': ['62360440d22409d9aea11a473be76ebd7909a90bb1fcad529bbde067378708b7']},
+     }},
+    {'name': description, 'size': 856,  # update 1.1.404.0
+     'fingerprints': ['d38dcdd2abbcfd0c2a84bce18b3a72fa2e6074151c259827f9dcb5295cdf3947'],
+     'stub': partial(havok_startup_threads, frame_size=0x60, file_io_ref=0x88, input_member=0x490),
+     'others': {
+         'game startup': {'size': 6760, 'fingerprints': ['2c14c257b4994a5c5c2656956b50e6219229fc0fc42d88771eebf95c37577114']},
+         'input singleton initializer': {'size': 268, 'fingerprints': ['411c3ef2f0cf0268d40416be0c16b16916b3802d19bd793b5fa6bfdf1efc6b68']},
+     }},
+]}
+
 # How general each patch is and could be (dm/tools/docs_patches.py "Binding", listed in docs/agents/game-patches.md)
 BINDING = [
     {'what': 'scene initialization mode 7: its depth clear also clears the stencil', 'now': 'build', 'goal': 'game', 'purpose': 'rendering',
@@ -88,4 +122,7 @@ BINDING = [
     {'what': "the audio buffer pool's four deque functions under one mutex", 'now': 'build', 'goal': 'game', 'purpose': 'race',
      'why': "a data race in the game's own audio pool: its free lists have no lock, and BSTaskManager and LibAudioUpdate use them at once",
      'checked': "1.1.404's main: the four functions are the only callers of the deques (8 call sites, 4 loads of the pool), the padding and the bss tail unused (2026-11-13)"},
+    {'what': description, 'now': 'game', 'goal': 'game', 'purpose': 'race',
+     'why': 'Skyrim starts the two helper threads before installing its Havok listener and their entry notifications can arrive after it is installed. The guard follows Skyrim’s singleton initializers',
+     'checked': 'listener and singleton initialization on v0 and 1.1.404.0, a new build-ID copy of the update, and delayed-thread boot tests on the Mac'},
 ]

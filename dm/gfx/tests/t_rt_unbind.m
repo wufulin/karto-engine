@@ -379,7 +379,151 @@ static void leading_subset(prog_t *red_pg, prog_t *green_pg, id<MTLLibrary> lib,
         pixels(&c0,0,255,"clear during leading-subset continuation lands on c0");
         pixels(&c1,0,255,"clear during leading-subset continuation leaves trailing target c1 intact");
     }
+    // Pool/bindless shader across redundant SetRenderTargets(same): continues with no barrier, splits after a barrier or with an image pool.
+    {
+        prog_t pool_pg = {.serial=882025}, imgp_pg = {.serial=882026};
+        NvProg *pp = [NvProg new]; pp->sh[0] = vs; pp->sh[1] = [NvShader new];
+        pp->sh[1]->stage = 1; pp->sh[1]->fn = [lib newFunctionWithName:@"green"]; strcpy(pp->sh[1]->key, "rt-pool-cont");
+        pp->sh[1]->rf.bindless = 1; pp->sh[1]->rf.pool = 1; pp->sh[1]->rf.color_known = 1; pp->sh[1]->rf.color_mask = 1;
+        pp->sh[1]->rf.nb = 2; pp->sh[1]->rf.b[0] = (nvn_rbind){.kind=NVN_RB_TEXP,.dtt=MTLTextureType2D,.dpf=NVN_DPF_FLOAT};
+        pp->sh[1]->rf.b[1] = (nvn_rbind){.kind=NVN_RB_GMEM};
+        serial_put(pool_pg.serial, pp);
+        NvProg *ip = [NvProg new]; ip->sh[0] = vs; ip->sh[1] = [NvShader new];
+        ip->sh[1]->stage = 1; ip->sh[1]->fn = [lib newFunctionWithName:@"green"]; strcpy(ip->sh[1]->key, "rt-imgp-split");
+        ip->sh[1]->rf.bindless = 1; ip->sh[1]->rf.pool = 1; ip->sh[1]->rf.color_known = 1; ip->sh[1]->rf.color_mask = 1;
+        ip->sh[1]->rf.nb = 1; ip->sh[1]->rf.b[0] = (nvn_rbind){.kind=NVN_RB_IMGP,.dtt=MTLTextureType2D,.dpf=NVN_DPF_FLOAT};
+        serial_put(imgp_pg.serial, ip);
+        for (int bar_kind = 0; bar_kind < 3; bar_kind++) {
+            chain c = {0};
+            emit(&c, OP_SET_RT, &sub, sizeof sub); program(&c, red_pg, 3); triangle(&c);
+            if (bar_kind == 1) { uint32_t bits = NVN_BARRIER_ORDER_PRIMITIVES_BIT | NVN_BARRIER_ORDER_FRAGMENTS_BIT; emit(&c, OP_BARRIER, &bits, 4); }
+            else if (bar_kind == 2) { uint32_t bits = NVN_BARRIER_ORDER_FRAGMENTS_BIT | NVN_BARRIER_INVALIDATE_TEXTURE_BIT; emit(&c, OP_BARRIER, &bits, 4); }
+            emit(&c, OP_SET_RT, &sub, sizeof sub); program(&c, &pool_pg, 3); triangle(&c);
+            chain warm = c; run(&warm);
+            uint64_t before = g_stat_pass; run(&c);
+            CHECK(g_stat_pass - before == (bar_kind == 2 || !rtc_on() ? 2u : 1u),
+                  bar_kind == 2 ? "bindless pool draw splits after a cache-invalidating barrier"
+                  : bar_kind == 1 ? "bindless pool draw continues across an ordering-only (0x3) barrier"
+                  : "bindless pool draw continues across a barrier-free redundant SetRenderTargets");
+            pixels(&c0, 0, 255, "bindless pool continuation renders expected pixels");
+        }
+        {
+            chain c = {0};
+            emit(&c, OP_SET_RT, &sub, sizeof sub); program(&c, red_pg, 3); triangle(&c);
+            emit(&c, OP_SET_RT, &sub, sizeof sub); program(&c, &imgp_pg, 3); triangle(&c);
+            chain warm = c; run(&warm);
+            uint64_t before = g_stat_pass; run(&c);
+            CHECK(g_stat_pass - before == 2u, "image pool draw still splits across redundant SetRenderTargets");
+        }
+    }
     mtl_tex_release(&c0); mtl_tex_release(&c1); mtl_tex_release(&small);
+}
+static void pixel_at(tex_t *t, NSUInteger x, NSUInteger y, int r, int g, int b, const char *label) {
+    id<MTLTexture> mt = tex_mtl(t);
+    id<MTLBuffer> buf = [g_dev newBufferWithLength:256 options:MTLResourceStorageModeShared];
+    CHECK(mt && buf, "point readback resources allocate"); if (!mt || !buf) return;
+    id<MTLCommandQueue> q = [g_dev newCommandQueue]; id<MTLCommandBuffer> cb = [q commandBuffer];
+    id<MTLBlitCommandEncoder> en = [cb blitCommandEncoder];
+    [en copyFromTexture:mt sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(x, y, 0) sourceSize:MTLSizeMake(1, 1, 1) toBuffer:buf destinationOffset:0 destinationBytesPerRow:256 destinationBytesPerImage:256 options:MTLBlitOptionNone];
+    [en endEncoding]; [cb commit]; [cb waitUntilCompleted];
+    CHECK(cb.status == MTLCommandBufferStatusCompleted, "point readback completes");
+    if (cb.status != MTLCommandBufferStatusCompleted) return;
+    const uint8_t *p = (const uint8_t *)buf.contents;
+    CHECK(p[0] == r && p[1] == g && p[2] == b && p[3] == 255, label);
+}
+static void large_render_area(const prog_t *red_pg, const prog_t *green_pg, tex_t *other) {
+    // 4096x4096 = 16M pixels (hits the large-target render-area threshold).
+    tex_t big = texture(882030);
+    big.d.width = big.d.height = 4096;
+    nvn_tex_layout(&big.d, &big.L);
+    void *mem = NULL;
+    if (posix_memalign(&mem, getpagesize(), getpagesize())) abort();
+    memset(mem, 0, getpagesize()); mtl_pool_add(mem, getpagesize());
+    p_set_rt rt = {.n = 1}, empty_rt = {0}, other_rt = {.n = 1};
+    rt.color[0] = &big; other_rt.color[0] = other;
+    p_clear_color blue = {.index = 0, .rgba = {0, 0, 1, 1}, .mask = 15};
+    p_scissor full_sc = {.w = 4096, .h = 4096};
+    chain seed = {0};
+    emit(&seed, OP_SET_RT, &rt, sizeof rt);
+    emit(&seed, OP_SCISSOR, &full_sc, sizeof full_sc);
+    emit(&seed, OP_CLEAR_COLOR, &blue, sizeof blue);
+    // 1. Interleaved disjoint scissors across same-target continuation, barrier, deferred uniform update, and occlusion queries
+    {
+        chain c = {0};
+        p_scissor a = {.x = 360, .y = 3600, .w = 480, .h = 496};    // far (840, 4096)
+        p_scissor b = {.x = 1090, .y = 3800, .w = 42, .h = 190};    // far (1132, 3990)
+        p_scissor d = {.x = 1178, .y = 3700, .w = 34, .h = 194};    // far (1212, 3894)
+        uint32_t bar = NVN_BARRIER_ORDER_PRIMITIVES_BIT | NVN_BARRIER_INVALIDATE_TEXTURE_BIT;
+        struct { uint64_t dst, n; uint32_t val[4]; } ub = {(uint64_t)(uintptr_t)mem, 16, {1, 2, 3, 4}};
+        uint64_t cnt_type = NVN_COUNTER_TYPE_SAMPLES_PASSED;
+        struct { uint64_t type, addr; } rep = {NVN_COUNTER_TYPE_SAMPLES_PASSED, (uint64_t)(uintptr_t)mem + 64};
+        emit(&c, OP_SET_RT, &rt, sizeof rt); program(&c, red_pg, 3);
+        emit(&c, OP_SCISSOR, &a, sizeof a); triangle(&c);
+        emit(&c, OP_BARRIER, &bar, sizeof bar);
+        emit(&c, OP_UPDATE_UB, &ub, sizeof ub);
+        emit(&c, OP_SET_RT, &rt, sizeof rt); program(&c, green_pg, 3);
+        emit(&c, OP_SCISSOR, &b, sizeof b); triangle(&c);
+        emit(&c, OP_REPORT_COUNTER, &rep, sizeof rep);
+        emit(&c, OP_RESET_COUNTER, &cnt_type, sizeof cnt_type);
+        emit(&c, OP_SET_RT, &rt, sizeof rt); program(&c, red_pg, 3);
+        emit(&c, OP_SCISSOR, &a, sizeof a); triangle(&c);
+        emit(&c, OP_SET_RT, &rt, sizeof rt); program(&c, green_pg, 3);
+        emit(&c, OP_SCISSOR, &d, sizeof d); triangle(&c);
+        CHECK(seeded_replay(&seed, &c) == 1u, "interleaved disjoint scissors on a 16M-pixel target stay in one pass");
+        CHECK(rpa_on() ? (g_rp_aw == 1212 && g_rp_ah == 4096) : (g_rp_aw == 0 && g_rp_ah == 0),
+              "render area covers the union of all interleaved scissors");
+        pixel_at(&big, 400, 3700, 255, 0, 0, "first scissor rectangle rendered red");
+        pixel_at(&big, 1100, 3850, 0, 255, 0, "second disjoint scissor rectangle rendered green");
+        pixel_at(&big, 1190, 3750, 0, 255, 0, "third disjoint scissor rectangle rendered green");
+        pixel_at(&big, 2000, 2000, 0, 0, 255, "pixels outside the capped render area stay intact");
+    }
+    // 2. Deferred empty unbind + rebind merges into the union area when unb_on(), splits when disabled
+    {
+        chain c = {0};
+        p_scissor a = {.x = 360, .y = 3600, .w = 480, .h = 496};    // far (840, 4096)
+        p_scissor b = {.x = 1090, .y = 3800, .w = 42, .h = 190};    // far (1132, 3990)
+        emit(&c, OP_SET_RT, &rt, sizeof rt); program(&c, red_pg, 3);
+        emit(&c, OP_SCISSOR, &a, sizeof a); triangle(&c);
+        emit(&c, OP_SET_RT, &empty_rt, sizeof empty_rt);
+        emit(&c, OP_SCISSOR, &b, sizeof b);
+        emit(&c, OP_SET_RT, &rt, sizeof rt); program(&c, green_pg, 3); triangle(&c);
+        CHECK(seeded_replay(&seed, &c) == (unb_on() ? 1u : 2u),
+              unb_on() ? "deferred empty unbind continues in one union-sized pass" : "disabled unbind deferral splits the pass");
+        if (rpa_on()) CHECK(unb_on() ? (g_rp_aw == 1132 && g_rp_ah == 4096) : (g_rp_aw == 1132 && g_rp_ah == 3990),
+                            "deferred unbind render area matches pass boundary");
+    }
+    // 3. Union exceeding half the target falls back to the whole target instead of splitting
+    {
+        chain c = {0};
+        p_scissor a = {.x = 0, .y = 3600, .w = 400, .h = 496};      // far (400, 4096) = 9.8%
+        p_scissor b = {.x = 2500, .y = 3600, .w = 400, .h = 496};   // union (2900, 4096) = 70.8% > 50%
+        emit(&c, OP_SET_RT, &rt, sizeof rt); program(&c, red_pg, 3);
+        emit(&c, OP_SCISSOR, &a, sizeof a); triangle(&c);
+        emit(&c, OP_SET_RT, &rt, sizeof rt); program(&c, green_pg, 3);
+        emit(&c, OP_SCISSOR, &b, sizeof b); triangle(&c);
+        CHECK(seeded_replay(&seed, &c) == 1u, "wide scissor union exceeding half the target stays in one uncapped pass");
+        CHECK(g_rp_aw == 0 && g_rp_ah == 0, "wide scissor union leaves render area uncapped");
+        pixel_at(&big, 100, 3700, 255, 0, 0, "left draw in uncapped pass rendered red");
+        pixel_at(&big, 2600, 3700, 0, 255, 0, "right draw in uncapped pass rendered green");
+        pixel_at(&big, 3500, 500, 0, 0, 255, "untouched region in uncapped pass stayed blue");
+    }
+    // 4. Target switch stops rpa_scan so a later target's scissor does not inflate the pass's area
+    {
+        chain c = {0};
+        emit(&c, OP_SCISSOR, &full_sc, sizeof full_sc);
+        emit(&c, OP_SET_RT, &other_rt, sizeof other_rt);
+        triangle(&c);
+        emit(&c, OP_END, NULL, 0);
+        R.rt = rt; R.has_rt = 1; R.sc = (p_scissor){.x = 0, .y = 3600, .w = 473, .h = 496}; R.has_sc = 1;
+        g_pass.tw = g_pass.th = 4096; g_pass.samples = 1;
+        g_exec_next = c.p; g_ret_n = 0; g_nrest = 0;
+        NSUInteger w = 0, h = 0;
+        int capped = rpa_scan(4096, 4096, &w, &h);
+        g_exec_next = NULL;
+        CHECK(capped && w == 473 && h == 4096, "target switch stops render-area lookahead before inflating the area");
+    }
+    mtl_pool_del(mem); free(mem);
+    mtl_tex_release(&big);
 }
 int main(void) { @autoreleasepool {
     alarm(60); setvbuf(stdout,NULL,_IONBF,0); mtl_init();
@@ -415,6 +559,7 @@ int main(void) { @autoreleasepool {
     replay_vertex_handles(&pg, lib, &t, &depth, &other);
     replay_handles(&pg,&green_pg,lib,pr->sh[0],&t,&cp); handles(&t);
     leading_subset(&pg,&green_pg,lib,pr->sh[0]);
+    large_render_area(&pg,&green_pg,&t);
     mtl_tex_release(&t); mtl_tex_release(&cp);
     mtl_tex_release(&depth); mtl_tex_release(&other);
     printf("render target unbind: %d checks, %d failed\n",checks,failed); return failed!=0;

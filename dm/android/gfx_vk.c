@@ -2882,8 +2882,8 @@ uint64_t mtl_present_slept_ns(uint64_t *end_ns) {
     return on ? g_psleep_ns : 0;
 }
 static uint64_t g_pace_per; static int g_pace_due;   // the period of the present mtl_present_pace sleeps after (both on the replay thread)
-uint64_t mtl_present(const tex_t *t, double period_s, const int crop[4], int vi_hdr, uint64_t *copy) {
-    (void)vi_hdr;
+uint64_t mtl_present(const tex_t *t, double period_s, const int crop[4], unsigned flags, uint64_t *copy) {
+    (void)flags;
     if (copy) *copy = 0;
     pthread_mutex_lock(&g_bk);
     pcache_made_n(0);   // the driver's cache file, when a request for it came inside the gap after the last write (gfx_vk_draw.inc)
@@ -3247,6 +3247,8 @@ int mtl_hdr_vi_answer(void) { return 0; }
 double mtl_gpu_queue_ms(uint64_t f) { (void)f; return -1.0; }
 int mtl_present_queue_ms(uint64_t n, double *ms) { (void)n; (void)ms; return 0; }
 void mtl_pc_claim(void) {}
+const prog_t *own_prog_record(const prog_t *p) { return p; }
+const prog_t *own_prog_find(uint64_t serial) { (void)serial; return NULL; }
 uint64_t mtl_present_screen_wait(double period) { (void)period; return 0; }
 uint64_t mtl_link_drain_take_ns(void) { return 0; }
 void mtl_sub_ready(uint64_t guest_ns) { (void)guest_ns; }
