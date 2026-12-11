@@ -3219,6 +3219,22 @@ void mtl_suspend_drain(void) { mtl_drain(); }
 int mtl_sub_stream_on(void) { return 0; }
 void mtl_prog_snapshot_pin(prog_t *copy, const prog_t *source) { mtl_prog_snapshot(copy, source); }
 void mtl_dbnd_stats(uint64_t *ops, uint64_t *draws, uint64_t *calls, uint64_t *empty) { *ops = *draws = *calls = *empty = 0; }
+void mtl_pkg_edge_stats(uint64_t *allocs, uint64_t *bytes, uint64_t *peak_bytes, uint64_t *fails, uint64_t *fail_bytes) { *allocs = *bytes = *peak_bytes = *fails = *fail_bytes = 0; }
+void mtl_spare_stats(uint64_t *held, uint64_t *trimmed, uint64_t *trimmed_mb) { *held = *trimmed = *trimmed_mb = 0; }
+int mtl_tex_movie_active(const tex_t *t) { (void)t; return 0; }
+void mtl_tex_movie_drop(const tex_t *t) { (void)t; }
+int mtl_tex_movie_write(const tex_t *t, const void *src, int w, int h, size_t row) { (void)t; (void)src; (void)w; (void)h; (void)row; return 0; }
+void mtl_sparse_alias_delta(int delta) { (void)delta; }
+int mtl_present_screen_ready(void) { return 1; }
+int mtl_present_screen_wait_timeout(double period, uint64_t timeout_ns, uint64_t *waited_ns) { (void)period; (void)timeout_ns; if (waited_ns) *waited_ns = 0; return 1; }
+int mtl_snap_acquire_ready(void) { return 1; }
+int mtl_snap_acquire_wait_timeout(uint64_t timeout_ns, uint64_t *waited_ns) { (void)timeout_ns; if (waited_ns) *waited_ns = 0; return 1; }
+int mtl_link_ready_ticks(int ticks) { (void)ticks; return 1; }
+int mtl_link_ready_tick(int vsyncs) { (void)vsyncs; return 1; }
+void dm_gfx_memtrim(void) {}
+int mtl_gpu_done(uint64_t f, uint64_t *t1) { (void)f; (void)t1; return -1; }
+int mtl_present_texture_ready(uint64_t tk, uint64_t ev) { (void)tk; (void)ev; return 1; }
+void mtl_set_fstep_fine(int on) { (void)on; }
 uint64_t mtl_present_screen_wait(double period) { (void)period; return 0; }
 uint64_t mtl_link_drain_take_ns(void) { return 0; }
 void mtl_sub_ready(uint64_t guest_ns) { (void)guest_ns; }

@@ -357,6 +357,7 @@ static inline kern_return_t mach_port_deallocate(mach_port_t t, mach_port_t p) {
 kern_return_t vm_read_overwrite(mach_port_t task, vm_address_t addr, vm_size_t size, vm_address_t data, vm_size_t *out);
 kern_return_t vm_allocate(mach_port_t task, vm_address_t *addr, vm_size_t size, int flags);
 kern_return_t vm_deallocate(mach_port_t task, vm_address_t addr, vm_size_t size);
+#define mach_vm_deallocate(t, a, s) vm_deallocate((t), (vm_address_t)(a), (vm_size_t)(s))
 typedef struct { vm_prot_t protection, max_protection; int shared, reserved; } vm_region_basic_info_data_64_t;
 kern_return_t vm_region_64(mach_port_t t, vm_address_t *a, vm_size_t *s, int f, vm_region_info_t i, mach_msg_type_number_t *n, mach_port_t *o);
 #define mach_vm_region(t, a, s, f, i, n, o) vm_region_64(t, (vm_address_t *)(a), (vm_size_t *)(s), f, i, n, o)

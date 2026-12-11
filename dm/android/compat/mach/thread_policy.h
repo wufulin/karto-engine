@@ -10,6 +10,9 @@ typedef int thread_policy_flavor_t;
 #define THREAD_TIME_CONSTRAINT_POLICY 2
 #define THREAD_TIME_CONSTRAINT_POLICY_COUNT 4
 typedef struct { uint32_t period, computation, constraint; boolean_t preemptible; } thread_time_constraint_policy_data_t;
+#define THREAD_PRECEDENCE_POLICY 3
+#define THREAD_PRECEDENCE_POLICY_COUNT 1
+typedef struct { int32_t importance; } thread_precedence_policy_data_t;
 kern_return_t dm_android_rt_declare(mach_port_t t, uint64_t period_ns, uint64_t comp_ns);   // plat_android.c
 int dm_android_rt_declared(mach_port_t t, uint64_t *period_ns, uint64_t *comp_ns);
 // mach time units are nanoseconds here (mach_timebase_info is 1 / 1)

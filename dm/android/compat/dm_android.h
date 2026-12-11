@@ -74,6 +74,7 @@ static inline kern_return_t vm_allocate(mach_port_t task, vm_address_t *addr, vm
     *addr = (vm_address_t)p; return KERN_SUCCESS;
 }
 static inline kern_return_t vm_deallocate(mach_port_t task, vm_address_t addr, vm_size_t size) { (void)task; return munmap((void *)addr, size) ? KERN_FAILURE : KERN_SUCCESS; }
+#define mach_vm_deallocate(t, a, s) vm_deallocate((t), (vm_address_t)(a), (vm_size_t)(s))
 // Diagnostics that suspend another thread to read its registers (hang reports, the sampling probe) have no Linux counterpart without
 // ptrace: they report failure and the callers skip that thread
 #define ARM_THREAD_STATE64 6

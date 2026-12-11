@@ -33,3 +33,4 @@ int front_user_select(const front_user *users, int count, int allow_create, int 
     if (allow_create) return FRONT_USER_CREATE;
     return -1;
 }
+int front_screen_capable_fps(void) { return front_screen_max_fps(); }
