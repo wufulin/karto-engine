@@ -13,24 +13,19 @@ pthread_mutex_t g_smu = PTHREAD_MUTEX_INITIALIZER;
 
 // The change generation of what serials resolve to: +1 when an entry is added, replaced or removed, a shared texture goes or is renamed, or the replay layer changes what a serial's
 // object stands for (a packaged texture's upload replaced, own_note / own_epoch). Downstream caches (texture views, programs, pool tables) record it at fetch time and use what they
-// fetched while it is unchanged. Which serial each change was about, for the texture ID cache (ser_sync): own_note records it; a change with no note (own_epoch: an upgrade, a pool's
-// shared textures dropped, an upload lost) sends every texture ID down the slow path at the next sync. A full list is the same as a missing note. The same notes by generation, for the
-// pool tables (pool_gpu), which outlive the texture ID cache's next sync: an entry whose generation is not the one asked for (a change without a note, or one the ring has overwritten)
-// makes the table be built whole. Under g_snote_lk (taken under g_smu or alone, never the other way)
+// fetched while it is unchanged. Which serial each change was about is recorded by generation in g_ser_log[SER_LOG] (own_note_at) for both the texture ID cache (ser_sync) and the
+// pool tables (pool_walk, img_pool_gpu): a change with no note (own_epoch: an upgrade, a pool's shared textures dropped, an upload lost) or one the ring has overwritten leaves its
+// generation absent, sending every texture ID down the slow path or rebuilding the pool table whole. Under g_snote_lk (taken under g_smu or alone, never the other way)
 _Atomic uint64_t g_ser_gen = 1;
-static os_unfair_lock g_snote_lk = OS_UNFAIR_LOCK_INIT; static uint64_t g_snote[SER_NOTES]; static unsigned g_nsnote;
+static os_unfair_lock g_snote_lk = OS_UNFAIR_LOCK_INIT;
 typedef struct { uint64_t gen, serial; } ser_lnote;
 static ser_lnote g_ser_log[SER_LOG];
 void own_note(uint64_t serial) {
-    os_unfair_lock_lock(&g_snote_lk); if (g_nsnote < SER_NOTES) g_snote[g_nsnote++] = serial;
+    os_unfair_lock_lock(&g_snote_lk);
     uint64_t g = atomic_fetch_add(&g_ser_gen, 1) + 1; g_ser_log[g % SER_LOG] = (ser_lnote){g, serial};
     os_unfair_lock_unlock(&g_snote_lk);
 }
 void own_epoch(void) { atomic_fetch_add(&g_ser_gen, 1); }
-unsigned own_notes_take(uint64_t out[SER_NOTES], uint64_t *gen) {
-    os_unfair_lock_lock(&g_snote_lk); *gen = g_ser_gen; unsigned n = g_nsnote; memcpy(out, g_snote, n * sizeof *out); g_nsnote = 0; os_unfair_lock_unlock(&g_snote_lk);
-    return n;
-}
 int own_note_at(uint64_t gen, uint64_t *serial) {
     os_unfair_lock_lock(&g_snote_lk); const ser_lnote *sn = &g_ser_log[gen % SER_LOG]; int known = sn->gen == gen; if (known) *serial = sn->serial; os_unfair_lock_unlock(&g_snote_lk);
     return known;
@@ -207,6 +202,42 @@ static void alias_put(const alias_key *k, id o, uint64_t seen) {   // an entry k
 }
 id own_alias_get_locked(const alias_key *k) { return hm_get_id(&g_alias, k); }
 id own_alias_peek(const alias_key *k) { pthread_mutex_lock(&g_smu); id o = hm_get_id(&g_alias, k); pthread_mutex_unlock(&g_smu); return o; }
+int own_alias_has_any(const alias_key *k, const uint8_t *twins) {
+    if (!k || !k->pool) return 0;
+    pthread_mutex_lock(&g_smu);
+    int ok = nvn_hm_get(&g_alias, k) != NULL;
+    if (!ok && twins) {
+        alias_key tk; memcpy(&tk, k, sizeof tk);
+        for (int j = 0; j < 4 && twins[j] && !ok; j++) {
+            tk.d.format = twins[j];
+            ok = nvn_hm_get(&g_alias, &tk) != NULL;
+        }
+    }
+    pthread_mutex_unlock(&g_smu);
+    return ok;
+}
+int own_alias_overlaps(const alias_key *nk) {
+    if (!nk || !nk->pool || nk->off < 0) return 0;
+    nvn_texlayout L; nvn_tex_layout(&nk->d, &L);
+    if (!L.size) return 0;
+    int64_t lo = nk->off, hi = nk->off + (int64_t)L.size;
+    if (hi <= lo) return 0;
+    pthread_mutex_lock(&g_smu);
+    int hit = 0;
+    for (int64_t c = lo >> ALIAS_CELL; c <= (hi - 1) >> ALIAS_CELL && !hit; c++) {
+        uint64_t ck[2] = {nk->pool, (uint64_t)c};
+        const alias_cell *v = nvn_hm_get(&g_alias_cells, ck);
+        for (uint32_t i = 0; v && i < v->n; i++) {
+            const alias_key *k = &v->e[i].k;
+            if (k->off >= hi || v->e[i].end <= lo) continue;
+            if (c != (k->off > lo ? k->off : lo) >> ALIAS_CELL) continue;
+            if (!memcmp(k, nk, sizeof *k)) continue;
+            if (nvn_hm_get(&g_alias, k)) { hit = 1; break; }
+        }
+    }
+    pthread_mutex_unlock(&g_smu);
+    return hit;
+}
 void own_alias_put_locked(const alias_key *k, id o, uint64_t seen) { alias_put(k, o, seen); }
 int own_alias_del_locked(const alias_key *k) { return alias_del(k); }
 // A new shared texture takes over storage: entries of the same pool whose storage overlaps the new texture's under another description go, unless a live texture object still resolves

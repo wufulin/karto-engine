@@ -3249,6 +3249,14 @@ int mtl_present_queue_ms(uint64_t n, double *ms) { (void)n; (void)ms; return 0; 
 void mtl_pc_claim(void) {}
 const prog_t *own_prog_record(const prog_t *p) { return p; }
 const prog_t *own_prog_find(uint64_t serial) { (void)serial; return NULL; }
+mtl_ubq *mtl_ubq_begin(void) { return NULL; }
+void mtl_ubq_take(mtl_ubq *t, uint64_t addr, uint64_t size) { (void)t; (void)addr; (void)size; }
+void mtl_ubq_seal(mtl_ubq *t) { (void)t; }
+void mtl_ubq_set(mtl_ubq *t) { (void)t; }
+void mtl_ubq_release(mtl_ubq *t, uint64_t fence) { (void)t; (void)fence; }
+int mtl_ub_snap_mode(void) { return 0; }
+void mtl_set_vrr_fps(int fps) { (void)fps; }
+void mtl_frame_pacing_times(uint64_t n, uint64_t since, double *a, double *b) { (void)n; (void)since; if (a) *a = 0; if (b) *b = 0; }
 uint64_t mtl_present_screen_wait(double period) { (void)period; return 0; }
 uint64_t mtl_link_drain_take_ns(void) { return 0; }
 void mtl_sub_ready(uint64_t guest_ns) { (void)guest_ns; }

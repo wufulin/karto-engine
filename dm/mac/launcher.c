@@ -24,6 +24,7 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include "dm_lan_peers.h"
 #include "romfs_image.h"
 #include "save_sync.h"
 #include "session_events.h"
@@ -96,7 +97,7 @@ static void env_file(const char *path) {   // KEY=VALUE lines, # starts a commen
     fclose(f);
 }
 
-// Cloud saves: the folder chosen in the settings window (Launcher.swift CloudSavesSection, cloudSaves.folder in the app's preferences) becomes DM_SAVE_SYNC
+// Cloud saves: the folder chosen in the settings window (Launcher.swift CloudSavesRow, cloudSaves.folder in the app's preferences) becomes DM_SAVE_SYNC
 // (dm/host/save_sync.h), with or without the window; a DM_SAVE_SYNC the launch environment or an env file set wins. A front end may write the key too (docs/frontends.md, The cloud saves folder)
 static void cloud_saves_folder(void) {
     CFStringRef domain = CFBundleGetIdentifier(CFBundleGetMainBundle());
@@ -126,6 +127,15 @@ static void microphone_at_launch(void) {
     if (value && CFGetTypeID(value) == CFStringGetTypeID() && CFStringGetCString(value, uid, sizeof uid, kCFStringEncodingUTF8) && *uid)
         setenv("DM_MIC_DEVICE", uid, 0);
     if (value) CFRelease(value);
+}
+
+// Permission only. The game process advertises; this process stays alive beside it and must not register a second console.
+// A prompt that has not been answered yet does not hold the launch. The player's choice stays lan.
+static void lan_at_launch(void) {
+    const char *enabled = getenv("DM_NETWORK");
+    if (!enabled || strcmp(enabled, "lan")) return;
+    dm_lan_apply_saved_peers();
+    dm_lan_request_access();
 }
 
 // A game of several programs (Super Mario 3D All-Stars): pack_app.py's table of them, with this app's paths filled in (it may move), for oe::ExecuteProgram (DM_PROGRAMS, hle_oe.c)
@@ -190,6 +200,7 @@ int main(int argc, char **argv) {
     dm_prewarm_upload_schedule();
     cloud_saves_folder();
     microphone_at_launch();
+    lan_at_launch();
     setenv("DM_ROOT", sup, 0); setenv("DM_ROMFS", romfs, 0); setenv("DM_TEMP", temp, 0);
     snprintf(p, sizeof p, "%s/Pictures/nxnative/%s", home, id); setenv("DM_ALBUM_DIR", p, 0);   // local album screenshots (hle_album.c); created lazily on first save
     snprintf(p, sizeof p, "%s/Library/Application Support/nxnative/system", home); setenv("DM_SYSTEM_DIR", p, 0);   // the player's own console files, for every game

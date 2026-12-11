@@ -58,7 +58,10 @@ file(GLOB HOST_C ${DM}/host/*.c)
 list(REMOVE_ITEM HOST_C
   ${DM}/host/hle_movie_avc.c
   ${DM}/host/hle_movie_av1.c
-  ${DM}/host/hle_cheats.c)
+  ${DM}/host/hle_cheats.c
+  ${DM}/host/hle_net_backend.c
+  ${DM}/host/hle_net_resolve.c
+  ${DM}/host/hle_ldn.c)
 file(GLOB GFX_C ${DM}/gfx/*.c ${DM}/gfx/nvn/*.c ${DM}/gfx/tex/*.c)
 list(FILTER GFX_C EXCLUDE REGEX "/nvn_bcdec\\.c$")
 file(GLOB_RECURSE VPX_C ${DM}/third_party/libvpx/*.c)

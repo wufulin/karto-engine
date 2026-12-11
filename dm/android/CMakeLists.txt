@@ -68,8 +68,8 @@ endforeach()
 # Host sources: every dm/host/*.c, as the Mac Makefile's wildcard, less the ones Android replaces
 file(GLOB HOST_C ${DM}/host/*.c)
 list(REMOVE_ITEM HOST_C ${DM}/host/hle_movie_avc.c ${DM}/host/hle_movie_av1.c)   # VideoToolbox / dav1d: media_android.c and av1_android.c (MediaCodec)
-# Not on Android yet, stubbed in apple_stubs.c: the cheat engine (blocks and dispatch queues)
-list(REMOVE_ITEM HOST_C ${DM}/host/hle_cheats.c)
+# Not on Android yet, stubbed in apple_stubs.c: the cheat engine (blocks and dispatch queues) and Darwin network backend/DNS-SD resolver
+list(REMOVE_ITEM HOST_C ${DM}/host/hle_cheats.c ${DM}/host/hle_net_backend.c ${DM}/host/hle_net_resolve.c)
 # Graphics: the NVN interface layer and texture code (the Metal replay layer, the Vulkan and GL layers are Objective-C on Metal: backend_*.c stand in)
 file(GLOB GFX_C ${DM}/gfx/*.c ${DM}/gfx/nvn/*.c ${DM}/gfx/tex/*.c)
 list(FILTER GFX_C EXCLUDE REGEX "/nvn_bcdec\\.c$")

@@ -327,8 +327,10 @@ static void *alias_windows_thread(void *arg);
 static void *regions_thread(void *arg);
 static void mem_init_once(void) {
     size_t pg = (size_t)getpagesize();
+    size_t alignment = DM_GAME_MEM_ALIAS_ALIGN;
     if (RESERVE < 0x10000000 || DM_GAME_MEM_ALIAS > RESERVE - 0x10000000 ||
         DM_GAME_MEM_STACK > RESERVE - 0x10000000 - DM_GAME_MEM_ALIAS ||
+        (alignment && ((alignment & (alignment - 1)) || (alignment & (pg - 1)))) ||
         ((RESERVE | DM_GAME_MEM_ALIAS | DM_GAME_MEM_STACK) & (pg - 1)))
         die("guest address-space profile has invalid native boundaries");
     // The alias region is the console's on the Mac (64 GB for Switch 1, 128 GB for Switch 2; or the profile's, when larger): games lay their regions out for that much, and what the
@@ -342,18 +344,16 @@ static void mem_init_once(void) {
     // (droidplay-core#291: Trails in the Sky 1st Chapter asks for 0x81200000). The region is address space; SetHeapSize's pool check still bounds the heap, as Horizon's does
     size_t pool = ((size_t)DM_GAME_APP_POOL + 0x1fffff) & ~(size_t)0x1fffff;
     if (heap < pool) heap = pool;
-#endif
-    g_reserve = 0x10000000 + heap + DM_GAME_MEM_STACK + alias;
-#ifdef DM_ANDROID
     // 32 MB-aligned, as the Mac's mmap of a block this size happens to give it: Linux aligns it to a page, so the heap (256 MB in) started 32 KB-aligned, where Horizon's
     // heap is at least 2 MB-aligned. Metroid Prime Remastered then crashed at its first nnMain steps, writing through 0x6aaac0 (docs/reference/memory.md)
-    { const size_t al = 0x2000000; uint8_t *raw = mmap(NULL, g_reserve + al, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
-      if (raw == MAP_FAILED) die("reserve guest AS (%.2f GiB, errno %d)", g_reserve / 1073741824.0, errno);
-      g_as = (uint8_t *)(((uintptr_t)raw + al - 1) & ~(uintptr_t)(al - 1));
-      if (g_as > raw) munmap(raw, (size_t)(g_as - raw));
-      if (raw + g_reserve + al > g_as + g_reserve) munmap(g_as + g_reserve, (size_t)(raw + g_reserve + al - (g_as + g_reserve))); }
-#else
-    g_as = mmap(NULL, g_reserve, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (alignment < 0x2000000) alignment = 0x2000000;
+#endif
+    size_t alias_offset = 0x10000000 + heap + DM_GAME_MEM_STACK;
+    size_t padding = alignment ? alignment - pg : 0;
+    if (alias_offset > SIZE_MAX - padding || alias > SIZE_MAX - alias_offset - padding)
+        die("guest address-space reservation is too large");
+    g_reserve = alias_offset + alias;
+    g_as = mmap(NULL, g_reserve + padding, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (g_as == MAP_FAILED) {
 #if TARGET_OS_IPHONE
         if (g_reserve > ((size_t)6 << 30))
@@ -361,7 +361,15 @@ static void mem_init_once(void) {
 #endif
         die("reserve guest AS (%.2f GiB, errno %d)", g_reserve / 1073741824.0, errno);
     }
-#endif
+    if (padding) {
+        // Keep the heap and stack sizes while choosing the guest alias region's base alignment.
+        size_t before = -(uintptr_t)(g_as + alias_offset) & (alignment - 1);
+        size_t after = padding - before;
+        if ((before && munmap(g_as, before)) ||
+            (after && munmap(g_as + before + g_reserve, after)))
+            die("trim aligned guest address-space reservation (errno %d)", errno);
+        g_as += before;
+    }
     guest_file_init();
     // Fixed partition (all inside the reserved block): 256 MB in front, the heap, the stacks, then the alias region. Mario: a heap region of 1.625 GB, stack 256 MB, alias 2.875 GB.
     // The alias region is last because a Switch's addresses stay below 2^39 and a 64 GB alias region cannot: macOS 27 reserves 0x1000000000-0x7000000000, which leaves exactly 64 GB below
@@ -1453,7 +1461,8 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
     case 0x29: {  // GetInfo(out*, id, handle, subid) → x1 = value
         uint32_t id = (uint32_t)regs[1]; uint64_t v = 0;
         switch (id) {
-        case I_CoreMask: v = 7; break;
+        // The application has cores 0–5 on Switch 2 and 0–2 on Switch (the NPDM thread capabilities).
+        case I_CoreMask: v = dm_sdk_ounce() ? 0x3f : 0x7; break;
         case I_PriorityMask: v = 0; break;
         case I_AliasAddr: v = (uint64_t)g_alias; break;   case I_AliasSize: v = g_alias_cap; break;
         case I_HeapAddr:  v = (uint64_t)g_heap;  break;   case I_HeapSize:  v = g_heap_cap;  break;

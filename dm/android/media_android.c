@@ -26,6 +26,7 @@ struct mavc {
     int order, held; long fed;   // order: the SPS's pictures leave in decode order (avc_sps.h); held: this decoder kept one back all the same; fed: access units with a picture sent
     int hold0, hold;              // reordering streams: the pictures a take leaves in the decoder, as the SPS bounds them (hold0) and as this decoder has shown it keeps (hold)
     uint8_t *au; size_t aucap;
+    uint8_t *held_pic;            // last picture handed out by mavc_take_picture, kept alive until the next take/drop/free
 };
 mavc *mavc_new(struct movie_vt_control *control) {
     (void)control;
@@ -40,6 +41,7 @@ static void close_codec(mavc *a) {
     pthread_mutex_lock(&a->mu); a->fed = a->arrived; pthread_mutex_unlock(&a->mu);   // what a closed decoder held never arrives
 }
 void mavc_drop(mavc *a) {
+    free(a->held_pic); a->held_pic = NULL;
     pthread_mutex_lock(&a->mu); for (int i = 0; i < a->nq; i++) free(a->q[i].buf); a->nq = 0; pthread_mutex_unlock(&a->mu);
     if (a->mc) AMediaCodec_flush(a->mc);
     pthread_mutex_lock(&a->mu); a->fed = a->arrived; pthread_mutex_unlock(&a->mu);   // nor what a flush took out
@@ -202,7 +204,8 @@ static void nv12_rgba(const uint8_t *src, int sw, int sh, uint8_t *dst, int w, i
         }
     }
 }
-int mavc_take(mavc *a, int flush, uint8_t *dst, int w, int h, int64_t *pts_us) {
+static int mavc_pop(mavc *a, int flush, pic_t *out) {
+    free(a->held_pic); a->held_pic = NULL;
     if (a->mc && !a->eos) {
         if (flush) {   // the end of the stream: every picture comes out
             ssize_t i = AMediaCodec_dequeueInputBuffer(a->mc, 100000);
@@ -213,14 +216,6 @@ int mavc_take(mavc *a, int flush, uint8_t *dst, int w, int h, int64_t *pts_us) {
             for (int k = 0; k < 100 && a->arrived < a->rendered; k++) { struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); ts.tv_nsec += 10000000; if (ts.tv_nsec >= 1000000000) { ts.tv_sec++; ts.tv_nsec -= 1000000000; } pthread_cond_timedwait(&a->cv, &a->mu, &ts); }
             pthread_mutex_unlock(&a->mu);
         } else if (!a->held) {
-            // Decode order: the next picture out is the one of the access unit just sent, so it is waited for (up to 0.5 s). A take hands out one picture per packet, and taking
-            // only what had come out after 5 ms left any picture of a slow decode behind for the rest of the stream: Donkey Kong Country Returns HD's opening movie fell four
-            // pictures behind in its first second on an Odin 2, and its player, which sends no end of stream, never got the last four and held the 3,566th for good.
-            // A decoder that keeps a picture back anyway (reordering for its whole picture buffer, whatever the SPS) is not waited for again.
-            // B-frames: every picture but the `hold` the decoder may keep for reordering is due. Taking what had come out after 5 ms let The World Ends with You: Final Remix's opening
-            // movie (720p High profile, I P B B B, one picture reordered) run 6-7 pictures behind its packets on the Thor Pro, where the console runs about one behind: its player
-            // then held every audio output, waited for a picture still in the decoder, and the movie froze (droidplay-core#480). A decoder that keeps more back than the SPS
-            // says is waited for as far as it shows it goes, after one 0.5 s wait.
             int due = 1;
             for (int k = 0; k < 100 && due; k++) { pthread_mutex_lock(&a->mu); due = a->arrived < a->fed - a->hold; pthread_mutex_unlock(&a->mu); if (due) drain(a, 5000); }
             pthread_mutex_lock(&a->mu); long behind = a->fed - a->arrived; due = behind > a->hold; if (due && a->order) a->fed = a->arrived; pthread_mutex_unlock(&a->mu);
@@ -232,8 +227,13 @@ int mavc_take(mavc *a, int flush, uint8_t *dst, int w, int h, int64_t *pts_us) {
     if (!a->nq && a->mc && !flush) { struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); ts.tv_nsec += 5000000; if (ts.tv_nsec >= 1000000000) { ts.tv_sec++; ts.tv_nsec -= 1000000000; }
         pthread_cond_timedwait(&a->cv, &a->mu, &ts); }   // a picture decoded just now is on its way to the reader
     if (!a->nq) { pthread_mutex_unlock(&a->mu); return 0; }
-    pic_t p = a->q[0]; memmove(a->q, a->q + 1, --a->nq * sizeof a->q[0]);
+    *out = a->q[0]; memmove(a->q, a->q + 1, --a->nq * sizeof a->q[0]);
     pthread_mutex_unlock(&a->mu);
+    return 1;
+}
+int mavc_take(mavc *a, int flush, uint8_t *dst, int w, int h, int64_t *pts_us) {
+    pic_t p;
+    if (!mavc_pop(a, flush, &p)) return 0;
     if (pts_us) *pts_us = p.pts;
     if (a->rgba) nv12_rgba(p.buf, p.w, p.h, dst, w, h);
     else {
@@ -243,6 +243,21 @@ int mavc_take(mavc *a, int flush, uint8_t *dst, int w, int h, int64_t *pts_us) {
         for (int r = 0; r < chh / 2; r++) memcpy(dst + (size_t)w * h + (size_t)r * w, p.buf + (size_t)p.w * p.h + (size_t)r * p.w, (size_t)cw);
     }
     free(p.buf);
+    return 1;
+}
+int mavc_take_picture(mavc *a, int flush, mavc_picture *out) {
+    if (!a || !out || a->rgba) return 0;
+    pic_t p;
+    if (!mavc_pop(a, flush, &p)) return 0;
+    a->held_pic = p.buf;
+    out->y = p.buf;
+    out->uv = p.buf + (size_t)p.w * p.h;
+    out->ystride = (size_t)p.w;
+    out->uvstride = (size_t)p.w;
+    out->w = p.w;
+    out->h = p.h;
+    out->matrix = mavc_bt709(a, p.h) ? 2 : 1;
+    out->pts_us = p.pts;
     return 1;
 }
 
