@@ -398,7 +398,7 @@ typedef dm_win_ucontext_t ucontext_t;
 // Thread CPU time & monotonic clock
 typedef uint64_t dm_cpuclock_t;
 typedef struct { uint32_t numer, denom; } mach_timebase_info_data_t;
-static inline void mach_timebase_info(mach_timebase_info_data_t *t) { t->numer = 1; t->denom = 1; }
+static inline int mach_timebase_info(mach_timebase_info_data_t *t) { t->numer = 1; t->denom = 1; return 0; }
 uint64_t mach_absolute_time(void);
 kern_return_t mach_wait_until(uint64_t deadline);
 #ifndef CLOCK_UPTIME_RAW
@@ -436,6 +436,12 @@ static inline int dm_setname_two(pthread_t t, const char *n) { (void)t; return d
 #define pthread_setname_np(...) DM_SETNAME_PICK(__VA_ARGS__, dm_setname_two, dm_setname_self)(__VA_ARGS__)
 #define DM_SETNAME_PICK(a, b, f, ...) f
 static inline int pthread_threadid_np(pthread_t t, uint64_t *id) { (void)t; *id = (uint64_t)dm_win_tid(); return 0; }
+static inline int pthread_cond_timedwait_relative_np(pthread_cond_t *c, pthread_mutex_t *m, const struct timespec *rel) {
+    struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_sec += rel->tv_sec; ts.tv_nsec += rel->tv_nsec;
+    if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
+    return pthread_cond_timedwait(c, m, &ts);
+}
 #ifdef pthread_getcpuclockid
 #undef pthread_getcpuclockid
 #endif

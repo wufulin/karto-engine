@@ -7,7 +7,7 @@
 #include <string.h>
 
 struct mavc { int rgba; };
-mavc *mavc_new(void) { return (mavc *)calloc(1, sizeof(mavc)); }
+mavc *mavc_new(struct movie_vt_control *control) { (void)control; return (mavc *)calloc(1, sizeof(mavc)); }
 void mavc_free(mavc *a) { free(a); }
 void mavc_param_sets(mavc *a, const uint8_t *p, size_t n) { (void)a; (void)p; (void)n; }
 void mavc_avcc(mavc *a, const uint8_t *p, size_t n) { (void)a; (void)p; (void)n; }
@@ -22,7 +22,7 @@ void mavc_set_rgba(mavc *a) { if (a) a->rgba = 1; }
 void mavc_drop(mavc *a) { (void)a; }
 
 struct mav1 { int unused; };
-mav1 *mav1_new(void) { return (mav1 *)calloc(1, sizeof(mav1)); }
+mav1 *mav1_new(struct movie_vt_control *control) { (void)control; return (mav1 *)calloc(1, sizeof(mav1)); }
 void mav1_free(mav1 *a) { free(a); }
 void mav1_reset(mav1 *a) { (void)a; }
 int mav1_decode(mav1 *a, const uint8_t *data, size_t n, int64_t ts, mav1_picture *out) {

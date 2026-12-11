@@ -21,7 +21,8 @@ struct mav1 {
     pthread_mutex_t mu; pthread_cond_t cv; pic_t q[QMAX]; int nq; long sent, arrived;
     pic_t cur;   // the picture the last mav1_decode handed out, valid until the next call
 };
-mav1 *mav1_new(void) {
+mav1 *mav1_new(struct movie_vt_control *control) {
+    (void)control;
     mav1 *a = calloc(1, sizeof *a); if (!a) die("movie: AV1 decoder allocation failed");
     pthread_mutex_init(&a->mu, NULL); pthread_cond_init(&a->cv, NULL);
     return a;

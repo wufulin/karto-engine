@@ -27,7 +27,8 @@ struct mavc {
     int hold0, hold;              // reordering streams: the pictures a take leaves in the decoder, as the SPS bounds them (hold0) and as this decoder has shown it keeps (hold)
     uint8_t *au; size_t aucap;
 };
-mavc *mavc_new(void) {
+mavc *mavc_new(struct movie_vt_control *control) {
+    (void)control;
     mavc *a = calloc(1, sizeof *a); if (!a) die("movie: AVC decoder allocation failed");
     pthread_mutex_init(&a->mu, NULL); pthread_cond_init(&a->cv, NULL);
     return a;

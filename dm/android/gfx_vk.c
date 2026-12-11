@@ -3213,6 +3213,12 @@ void mtl_present_layer(uint32_t w, uint32_t h) { (void)w; (void)h; }   // the pi
 void mtl_present_screen(uint32_t w, uint32_t h) { (void)w; (void)h; }
 void mtl_present_progress(uint64_t *queued, uint64_t *done) { *queued = *done = atomic_load(&g_presents); }   // presents are shown when made
 void mtl_present_recorded(uint64_t frame) { (void)frame; }
+void mtl_set_present_suspended(int on) { (void)on; }
+void mtl_drop_queued_presents(void) {}
+void mtl_suspend_drain(void) { mtl_drain(); }
+int mtl_sub_stream_on(void) { return 0; }
+void mtl_prog_snapshot_pin(prog_t *copy, const prog_t *source) { mtl_prog_snapshot(copy, source); }
+void mtl_dbnd_stats(uint64_t *ops, uint64_t *draws, uint64_t *calls, uint64_t *empty) { *ops = *draws = *calls = *empty = 0; }
 uint64_t mtl_present_screen_wait(double period) { (void)period; return 0; }
 uint64_t mtl_link_drain_take_ns(void) { return 0; }
 void mtl_sub_ready(uint64_t guest_ns) { (void)guest_ns; }

@@ -1,6 +1,6 @@
 # Mario Kart World (`0400C3F00006E000`)
 
-A Switch 2 game. Brought up on the base game (v0), SDK 19.3.3 built for the Switch 2 (`sdk` names its spec `Ounce`), NVN2 API 231.16. Nintendo EPD's engine (sead / agl / gsys, Phive, Havok, Pia), modules `main`, `subsdk0` (a Mono runtime, `nn::ecli`) and `sdk`. **Reaches a race on the Mac** (M6, 16 GB): the title, the main menu, the Single Player and Grand Prix menus, character, kart, cup and class selection, the Mushroom Cup's opening and the first race of Mario Bros. Circuit at 50cc, driven with items, at 60 fps on that Mac (see [Frame rate](#frame-rate)). Update 1.8.0 is packed from a profile derived from this one and reaches the first race on a Mac with the host's frame step (see [1.8.0](#180)). iOS is not tested.
+A Switch 2 game. Brought up on the base game (v0), SDK 19.3.3 built for the Switch 2 (`sdk` names its spec `Ounce`), NVN2 API 231.16. Nintendo EPD's engine (sead / agl / gsys, Phive, Havok, Pia), modules `main`, `subsdk0` (a Mono runtime, `nn::ecli`) and `sdk`. **Reaches a race on the Mac** (M6, 16 GB): the title, the main menu, the Single Player and Grand Prix menus, character, kart, cup and class selection, the Mushroom Cup's opening and the first race of Mario Bros. Circuit at 50cc, driven with items, at 60 fps on that Mac (see [Frame rate](#frame-rate)). Update 1.8.0 is packed from a profile derived from this one. Its Mac race test and reported iOS gameplay are in [1.8.0](#180).
 
 ## What it needs
 
@@ -16,17 +16,32 @@ Render conditions, which the host evaluates for every game ([Conditional renderi
 ## Files
 
 - Packed from a dump folder (`base/` only) with [`scripts/pack_dump.py`](../../../scripts/pack_dump.py): 205,902 RomFS entries, 21.7 GB.
-- Shaders: 11,560 in [`shader_map.tsv`](shader_map.tsv) (compute 726, domain 12, pixel 7,261, vertex 3,561), from `Shader/` (bfsha, `Drive.Nin_Ounce_NVN2.release.sarc.zs`), `Lib/` (agl, gsys), `Effect/`, `Layout/` and 40 in `main`.
+- [`shader_map.tsv`](shader_map.tsv) lists 11,558 shaders (726 compute, 18 mesh, 7,261 pixel, 7 task, 3,546 vertex) from `Shader/` (bfsha, `Drive.Nin_Ounce_NVN2.release.sarc.zs`), `Lib/` (agl, gsys), `Effect/`, `Layout/` and `main` (40 shaders).
 - The rewriter (`dm/tools/patch_nso.py`) rewrites the three modules with no cut. The SDK-wide address region rules of `dm/tools/sdk_patches.py` match no function of this `sdk`.
 
 ## Shaders
 
-The full Mac build translates all 11,561. Getting there took four things, all general:
+The registered v0 split resolves the strict packing failure. First-copy selection changes 36 map rows, 31 from the BNSH at `0x3328000` and 5 from `0x3345000`. There are 22 source-label changes and 14 additional index-only changes. The 96 embedded occurrences form 40 keys, and all 22 duplicate groups have byte-identical complete controls and code. The full first-copy and last-copy splits emit the same 11,558 records byte for byte by key. The 726 shader facts, 5,171 shader pairs and 4,377 supplemental pairs each match the registered table. [Issue #2950](https://github.com/seedds/nxnative/issues/2950)
+
+The v0 split also verifies the BAHS record filter. It rejects two candidates for the already-removed `agl_common.sharcb` key `9b3f57f8a4011005` and one candidate at `0x2efac` in `DrivePassShaderDefault.sharcb`. All three candidates lie outside the binary entry slots. The v0 map drops the remaining key `492c73d1f5f3d6d6`, so the next 1,079 rows in `vs_shader.bin` each decrease by one index. That removal and reindexing reproduce the last-copy map in order. [BAHS record validation](../../../docs/reference/shaders.md#a-control-sections-words-read-as-a-bahs-entry)
+
+The standard Mac app build passed strict packing on macOS 27.2.1 with Xcode 27.2. Chain `8d8fd1496933` built the host, all 11,558 Metal libraries, 9,548 render pipeline bases and 726 compute pipelines for `applegpu_g16s`. The signed app contains the verified map and pair tables, and its constant-buffer tables and library carry the same input stamp. Gameplay and iOS were not rerun for this refresh.
+
+The Mac shader build relies on four general changes.
 
 - 25 are task and mesh shaders (7 task, 18 mesh), which the split used to file as vertex and domain: [NVN2 task and mesh shaders](../../../docs/reference/shaders.md#nvn2-task-and-mesh-shaders). They draw the bushes and grass tufts beside the track.
 - 8 pixel shaders use UP2UR with masks 8 and 0x40, and one compute shader (`ab77eaee44cfef88`) SURED: [Ampere shader code](../../../docs/reference/shaders.md#ampere-shader-code-switch-2).
 - The 168 compute shaders of `DrivePassShaderDefault` that declare 48 KB of shared memory build since [Compute shared memory past 32 KB](../../../docs/reference/shaders.md#compute-shared-memory-past-32-kb); before it, the 3D scene of the title had sky and clouds over black geometry. A probe on the base game (2026-11-09) counted their dispatches from the title to the first race: all direct, of 1 to 3 workgroups, 700 to 2,400 every 300 frames before the race and 6 a frame in it, so the slices indexed modulo 512 they had before never collided here (pull request #1242).
 - `dcb0504c844f1ecc` copies a flat per-primitive attribute into an R8Uint target, so it needs the integer entry point `fs_uint` now gives such a shader.
+
+### RomFS duplicate controls
+
+Two v0 RomFS keys have copies whose complete controls differ. The full first-copy and last-copy splits choose the same record for each key. Within each group the stage and code match, and the original program starts with an unconditional Ampere `EXIT`.
+
+- **Compute `134406a70d2133de`.** Its 11 occurrences have three local sizes at control offset `0x58`, `32×1×1` (registered), `1×1×1`, and `8×4×1`. Swapping the control bytes with the registered facts held fixed produced identical output. Using each control's local size in the facts changed only SPIR-V `LocalSize` and the reflected dimensions the host uses for dispatch. The generated MSL and Metal libraries were byte-identical. On an Apple M4 Pro, the empty kernel completed both direct and indirect Metal dispatches at all three sizes.
+- **Pixel `9bff82dccc5b4c09`.** Its 100 occurrences have two values, 0 and 1, at control byte `0x5d`. Both variants produced byte-identical SPIR-V, reflection, MSL, and Metal libraries.
+
+The v0 Mac trace on chain `8d8fd1496933` covered boot, the title screen and Grand Prix menus, and Mario Bros. Circuit at 50cc with the kart stationary. It reached frame 12,600 and recorded 119 compute and 1,106 render pipeline entries. Neither key appeared in the program-load, draw, dispatch, or pipeline logs.
 
 ## Rendering
 
@@ -43,6 +58,8 @@ To the race:
 4. `CRASH pc=0` from `main+0x19e77a0` when the cup's opening movie starts: `nn::syncpt::sdk::TryWaitSyncPointEvent` went through the SDK's null table, as `CreateSyncPointEvent` did on Donkey Kong Bananza; the host answers it from the event's SystemEvent (`hle_codec_video.c`). The movie player is in `main` and takes SDK 19's decoder forms ([SDK 19's decoder forms](../../../docs/reference/movies.md#sdk-19s-decoder-forms)): VP9 at 2560x1440.
 
 ## Frame rate
+
+The host handles [cube face splitting and pass merging](../../../docs/reference/rendering.md#a-draw-into-the-six-faces-of-a-cube-level-at-once-ran-short-of-threads) and [guest compute dispatch ordering](../../../docs/reference/frame-rate.md#compute-dispatches-that-wait-for-each-other). The shader chain [compares bounded uniform reads by row where it can prove the component is in range](../../../docs/reference/shaders.md#reads-past-a-uniform-bindings-size). The performance measurements are recorded with those mechanisms.
 
 The first race on the 16 GB M6, in order of the fixes:
 
@@ -69,6 +86,16 @@ Game speed: the framework picks each frame's interval, 1 or 2 vsyncs, which the 
 
 The 0.977 window was the host holding frames 3 vsyncs while the stub stepped 2: the stub now declares its largest step, 2, and the host holds and pays back within it ([Frames held longer than the game's largest step](../../../docs/reference/frame-rate.md#frames-held-longer-than-the-games-largest-step)). On an M4 Max (issue [#1823](https://github.com/seedds/nxnative/issues/1823), 2026-11-11, the reporter's numbers) races ran at about 40 fps with the hold and 60 without it (`DM_FPS_HOLD=off`: 1,800 of 1,800 frames at hold 1 per window, 57.5–61 fps, game time 0.99–1.02, about 28% of frames late by a few ms), 6.6 ms of GPU time in the long frames: three near-miss frames in a row stepped to 30 about once a second. The hold now rises only when the frames also fall short of 60 on average ([Three late frames among frames on time raised the hold](../../../docs/reference/frame-rate.md#three-late-frames-among-frames-on-time-raised-the-hold)). The reporter's retest (2026-11-12, `8a5c5e7e`, 144 Hz screen) confirmed it: most windows at 1,800 / 0 / 0, game time 1.003–1.013. Five one-second dips to 30 were left, four of them just after a single long frame of 43–68 ms (693 first texture uploads; shader libraries and a hybrid pipeline; two with nothing listed). A stall now no longer counts toward that average ([A lone stall among near-misses raised the hold](../../../docs/reference/frame-rate.md#a-lone-stall-among-near-misses-raised-the-hold), resolved in `t_fstep` with the reporter's numbers; not retested on the M4 Max). Open: the stalls themselves. At two of the rises the logged cost was 0.42–0.48 vsyncs on the stall's own present, which suggests the time went to the acquire's wait rather than the game's work, if `[longframe]`'s frame numbers match the presents.
 
+### Submission streaming
+
+[Submission streaming](../../../docs/reference/frame-rate.md#a-submission-copied-whole-before-its-first-commands-could-start) removes the wait for the game thread to copy the whole submission before replay starts. In the author's [PR #2996](https://github.com/seedds/nxnative/pull/2996) tests, v1.0 on a 36 GB M3 Max (AC power, macOS 27.0.1, Xcode 27.2, chain `03a3ac831bfb`) alternated streaming off and on every 300 frames in Mario Bros. Circuit, with the starting phase reversed in a second run. After dropping each phase's first 75 frames, the 2,700-frame samples improved from 76.1 to 81.7 fps docked (frame p50 12.61 to 11.62 ms) and 97.9 to 108.4 fps handheld (10.00 to 8.97 ms). Separate capped runs improved from 57.35 to 59.86 fps; two-vsync holds fell from 62 to 0 of 1,800 frames.
+
+**Open:** the first fixed-setting docked streaming run had a 2,917.42 ms wall-time outlier at frame 2212, with 15.09 ms of GPU time and no new pipeline or shader library. Its cause is unknown; those counters do not establish a scheduling, memory or queue cause. The reversed-order fixed comparison did not repeat it (longest frame 20.25 ms on main, 34.67 ms with streaming). The original M3 Max run's raw logs and thread samples were not available for this review.
+
+Current-main validation (2026-11-21): on the 16 GB M6, macOS 27.2.1, Xcode 27.2, local 1.8.0 build and chain `df1800562702`, main `d0824312` and streaming built all 11,601 shaders with identical outputs and passed all 9,591 pipeline interfaces. Both completed the 200-second Grand Prix route (frames 9,749 and 11,479), with no new red diagnostic. A native sampling attempt overlapped the baseline's long stalls and timed out, so that pair's performance figures are not used to claim a speedup. Its guest dumps show the main thread waiting for workers or an NVN fence, and other submitters waiting for the submission mutex; they do not identify its holder or explain the original M3 Max event.
+
+A separate 200-second run reused the warmed pipeline archive and alternated `DM_NVN_SUB_STREAM=ab` every 300 frames (`DM_AB=300`), with no native sampler. It passed the route at frame 11,503, with no 500 ms hitch dump after the first 100 seconds. The largest frame in that interval was 397.16 ms with streaming off. This does not reproduce or explain the original 2.9-second event. In the 150-190 s window, discarding each phase's first 75 frames, both modes had a 16.65-16.66 ms median at the 60 fps target; one alternating run across changing race scenes is not a new measurement of the author's uncapped gains.
+
 ## Terrain and movies
 
 The flat ground with blocky seams behind the title and the menu was terrain tiles the CPU wrote with no flush, read as zeros: [Uncompressed storage the CPU wrote, in a pool the GPU has not written](../../../docs/reference/nvn-objects.md#uncompressed-storage-the-cpu-wrote-in-a-pool-the-gpu-has-not-written). The title now shows real terrain, with hills, lawns and road edges.
@@ -85,6 +112,10 @@ Whole groups of trees and bushes vanished or appeared in one frame while the cam
 
 Resolved on the base game, on chain `d5fe9ae8bfba` (M6, 16 GB, another session's game running at the same time): at Crown City the array's `y` stays at or below 0.9 and the sky shots show no panels, and desert scenes checked with an earlier host that remapped the slots show none either. The first race, on the route of `measure.sh`, keeps a frame median of 16.6 to 16.7 ms and a 95th percentile of 17 to 18 ms, with GPU time 7.2 to 7.7 ms and resident memory 11.4 GB. That matches runs from before the fix, so reading real data costs nothing measurable there. One run reached 14 to 15 ms of GPU time and did not repeat. 1.8.0 has not been run here.
 
+## Startup and menu hitches
+
+Resolved on the tested Mac route through the v1.0 title, Grand Prix menus and cup intro. On an M3 Max, four 72-second launches in ABBA order used the same save and copies of one prepared archive. With the timed writes deferred during presentation, the longest frames after ten seconds fell from 1,340 and 1,609 ms to 158 and 91 ms. Both runs with deferral wrote their captures at quit. The first terrain load still took 309–399 ms. iOS gameplay is untested.
+
 ## Driving it on the Mac
 
 The work folder `0400C3F00006E000-work` beside the dump has `rewrite.sh`, `rebuild.sh` (host copy `build/mkwhost`), `split.sh`, `shaders.sh`, `play.sh` (boots headless with `DM_CTL=run/ctl.txt`), `ctl.sh` (control lines; `wait S`, `snap NAME`), `to_race.sh` and `measure.sh <log>`. From a boot at the title (about 80 s): `to_race.sh` presses L+R, then A nine times with waits (Single Player, Grand Prix, Mario, the kart, the Mushroom Cup, 50cc, "Start Grand Prix?"). The opening and the race's start then take about a minute; `A~40` drives. `measure.sh` does all of this, waits for the race (over 1,500 draws a frame, no movie thread), and writes the timing and the `restop` residency lines to `run/<log>.res`. Control presses run in order, so `A~40` holds up later lines.
@@ -95,92 +126,9 @@ Update 1.8.0 (v917504, SDK 21.4.0). Pull request #1116 ported it, and its facts 
 
 Frame step (current): the framework's interval function is `main+0x69cbb0` on 1.8.0, 0x28c bytes where v0's is 0x290. Its mode load is at +0xa4 and its interval store at +0x140, 0x9c apart as on v0, so the v0 fingerprint did not match and 1.8.0 ran the game's own interval logic (`[RED] frame step "frame interval from the host's step" skipped`), the slow motion of [Frame rate](#frame-rate) on a slower Mac. The rule now has a second reviewed implementation with 1.8.0's fingerprint and offsets, read by disassembly: nothing branches to the instruction after the site (two branches reach the site, two the store), and the function uses neither x16 nor x17. There is no v0 main on this Mac, so it was found by the mode load and the interval store 0x9c apart (the only such pair in 1.8.0's main), not with `nso_fnmap.py`. It stays fingerprint-bound: of the function's calls, `nn::vi::QueryDisplayHdrStatus` and `QueryDisplayHdrPaperWhite` have two callers each, so no rule anchored on an import can find it. On the 48 GB M4 Pro (2026-11-12, the build's host on chain `cb2e91c138e3`, `DM_FPS_TARGET=60`), from the title into the Mushroom Cup's first race at 50cc with items, the game time for each of six 30 s windows was 1.000, 1.000, 0.984, 0.980, 0.984, 1.000 of real time. Each window under 1 held 31–33 frames for 3 vsyncs, where the stub gives the game at most 2, as on v0 before the stub declared its largest step; the 1.8.0 rewrite now has `STEP_MAX 2` as well (not run since). Not run: iOS, and a check against Time Trials' clock.
 
-## Android
+The 1.8.0 dump contained descriptor-shaped payload outside the BAHS binary record entry slots. In `DrivePassShaderDefault.sharcb`, the candidate at `0xa1de4` paired compute control with vertex code. The record-based split removes two false shader keys and leaves 11,601. The false vertex key `9b3f57f8a4011005` also appeared at the same offset in the v0 map. All 640 mapped offsets, stages and keys from `agl_common.sharcb` matched between the two versions before the fix. The full [v0 split](#shaders) verified that removal. [PR #2943](https://github.com/seedds/nxnative/pull/2943) reports that all 11,601 built for Mac and iOS and that its 1.8.0 build reached gameplay on an iPhone Duo with iOS 27.2.1 and Xcode 27.2.
 
-Packed for Android as its own game app (`--game-apk`, the 21.9 GB RomFS as the data file beside it), from the 1.8.0 update.
-
-- **Ayn Odin 2 (Adreno 740), 2026-11-08:** the world map at about 55 fps, then the attract drive at about 3.4 fps, with no input given; the terrain untextured.
-- **Galaxy S25 Edge (Adreno 830, Qualcomm's driver), 2026-11-10 to 11, `main` 5736949c and later:**
-  - About 10 s after the world map, as the 3D scene starts, three submissions in a row run about 250 ms each until the driver's hang recovery cuts them short, then the device is lost. Fault addresses look like floats (`0x3f80…`, 1.0f's bit pattern plus an offset) or null plus an offset.
-  - GPU breadcrumbs (`DM_VK_BC`, pull request [#212](https://github.com/enjoyerofslop/droidplay-core/pull/212)) name compute shader `2a89b6d4df731b8d` every time, begun and never ended. It animates a 24-bone skeleton:
-    - one workgroup of 64 invocations, 4 of them past an early return;
-    - three counted loops to 24;
-    - its inputs sound: a valid parent tree, identity matrices, a 24×636 RGBA16F animation texture with 3 layers.
-  - With it skipped (a local test switch), `e2a5bd13907993e3`, of the same kind, hangs next. `04dedc705a7ef88b` is a third of them.
-  - **Not the cause:** #191, raw global memory, robust buffer and image access, the texture pool by ID, compute `spv_wide` (#189; these shaders have no warp operations).
-  - **Rewrites of the three that still hang:** the loop bound loaded once, the early return made an `if`, both, a constant bound of 24, while loops tested at the top, for loops with an unroll hint, and the module re-emitted by glslang unchanged.
-- **Galaxy Z Flip 7 (Xclipse 950), 2026-11-10:** the same module ends. The 3D desert highway draws with Mario's kart animated, at about 2.5 fps, the GPU 26–29 ms a frame.
-- **Galaxy S25 Edge with Mr. Purple's Turnip T30 (`DM_VK_DRIVER`), 2026-11-11:**
-  - The same module ends there too.
-  - The title ("Press L + R to start") on a fresh save. L+R opens the main menu.
-  - Single Player → Grand Prix → Mario → Standard Kart → Mushroom Cup → 50cc → OK, then the cup's VP9 movie (1,423 pictures).
-  - A race at Mario Bros. Circuit: A held through the countdown (a rocket start), then driving, steered with the on-screen stick.
-- **The cause, 2026-11-11 (q171): compute shared memory past the driver's limit.**
-  - `2a89b6d4df731b8d` declares `shared uint _44[12288]`, 48 KB of workgroup memory. So do 167 more of the game's 728 compute modules: the same `DrivePassShaderDefault` kernels the Mac moves to device memory ([Compute shared memory past 32 KB](../../../docs/reference/shaders.md#compute-shared-memory-past-32-kb)).
-  - Qualcomm's driver on the Adreno 830 reports `maxComputeSharedMemorySize` 32,768. Vulkan doesn't allow a module more, and the Android path has no such move.
-  - Run alone in a standalone test with that dispatch's captured inputs (uniform and storage buffers at their bound sizes, its 24×636 texture, the replay's memory types and image flags), it finished in 0.2 ms, even 64 workgroups at once. In the game it never ends.
-  - With the three shaders' arrays declared at 32 KB (they use about 4.5 KB for a 24-bone skeleton), Qualcomm's driver ran 150 s with no GPU loss. The next dispatch to stop was `a8310cf7c7acd0fe`, another of the 168.
-  - Turnip and the Xclipse 950 run them as they are, so presumably with a higher limit (not read there).
-- **OnePlus Pad 3 (Adreno 830, Qualcomm's driver 0x8032004a), 2026-11-11, with shared memory past the limit taken from a storage buffer** ([Compute shared memory past the GPU's limit on Vulkan](../../../docs/reference/shaders.md#compute-shared-memory-past-the-gpus-limit-on-vulkan)):
-  - No slow submission and no GPU loss in about 11 minutes, through the world map, the attract drive on the desert highway, L+R to the main menu, Single Player → Grand Prix → Mario → Standard Kart → Mushroom Cup → 50cc → OK, and a race at Mario Bros. Circuit: A held through the countdown (a rocket start), driving, steering, an item box.
-  - The 168 modules were rewritten as they were made, `a8310cf7c7acd0fe` first, with no red line from the rewrite.
-  - Frame times: the attract drive 178–209 ms a frame (the GPU 28–31 ms), the menus 26–37 ms, the race 236–303 ms (the GPU 32–38 ms). The replay's CPU holds the 3D scenes, as on Turnip.
-  - With the rewrite off (`DM_SPV_TGSPILL=0`) the same build lost the GPU 17 s in, after three submissions cut short, each with `2a89b6d4df731b8d` among its dispatches.
-- **The replay's CPU on the Pad 3, 2026-11-11** ([Read-only storage buffers compared at every bind](../../../docs/reference/rendering.md#read-only-storage-buffers-compared-at-every-bind)):
-  - A CPU sampler on the replay thread (simpleperf is denied there) put 92% of it in 3D under `ucopy`: a 9.56 MB read-only storage buffer, past `sb_keep`'s 8 MB and rewritten every frame, bound about 370 times a frame and compared whole with a shadow at each bind (228 of 280 ms a frame). Qualcomm's driver was 3%.
-  - With that compare replaced by the dirty tracker, in the same build (`DM_VK_SB_DIRTY=0` for the old way):
-
-    | Scene | Old compare: frame / replay CPU | Dirty tracker: frame / replay CPU |
-    |---|---|---|
-    | Attract drive / title | 181–220 ms | 41–47 ms / 32–37 ms |
-    | Race | 216–312 ms / 200–294 ms (1,625–2,443 draws) | 47–65 ms / 36–52 ms (1,017–1,889 draws), the GPU 20–28 ms |
-
-  - With the replay this fast, the real title ("Press L + R to start") shows; the slow replay ran the attract demo first, which takes no input until it hands back to the title (about frame 1,600).
-  - `DM_VK_SB_CHECK=1` over the attract drive, the menus and a race: 1,840,757 binds compared with the shadow, none different; 218 copies were made again after a write the tracker saw.
-  - Memory is tight in the fast runs: 0.5–0.7 GB available in the race, 4 GB of the game swapped.
-- **Crashes in the menus and races, 2026-11-11** ([A refused virtual pool mapping left a hole in the pool's reservation on Android](../../../docs/reference/nvn-objects.md#a-refused-virtual-pool-mapping-left-a-hole-in-the-pools-reservation-on-android)):
-  - A SIGSEGV in Qualcomm's driver at a chunk's submit on the Pad 3, and one in the replay's copy into an arena block on a Galaxy S25 Edge, both right after `virtual pool remap … failed` lines.
-  - Every such request left a hole in the virtual pool's reservation, where later mappings landed and were then unmapped by the next request. The S25's log shows the faulting block inside a failed request's destination.
-  - With requests that fail leaving the reservation whole, two more races on the S25 ran without a fault. On a Pixel 9 Pro XL (Mali-G715) 4 of 4 runs into a race failed without the change (three faults in Mali's driver and a freeze) and 4 of 4 ran the race out with it.
-- **Raw global memory on a Galaxy S25 Edge, 2026-11-11** (Adreno 830, Qualcomm's driver, 12 GB, the AHardwareBuffer route). The profile's [`android_defaults.txt`](android_defaults.txt) now turns it on (`DM_VK_RAW_GMEM=1`). None of the game's shaders read through the raw pool table (no table was built in any run), so what it gives is storage buffers bound in their placed pools instead of copied ([Raw global memory on the Vulkan replay](../../../docs/reference/rendering.md#raw-global-memory-on-the-vulkan-replay-android)). The same Mushroom Cup race at Mario Bros. Circuit, A held, on `main` at c03656cf with the dirty tracker above, plus that session's CPU sampler and counters, off and on (the q204 runs):
-
-  | | Off | On |
-  |---|---|---|
-  | The race | 14.5 fps | 19.5 fps |
-  | The replay's CPU a frame | 53.7 ms | 38.7 ms |
-  | Placed | none | 451 pieces, 155 MiB of the pools' 1,282 MiB: 598 chunks for bindings, none for pointers |
-  | Low-memory kills of the game | none | none |
-
-  - **In place:** 3.9 million read-only bindings and 453,000 written ones by the end of the measured race. Copied as before: 19 that crossed two pieces and 606,000 at an offset that isn't a multiple of 64.
-  - **Memory in the race with it on:** 4.09 GB resident, 1.41 GB swapped, 1.32 GB available on the phone. No red line from raw global memory.
-  - **The picture** is right in the race both ways.
-  - **Whole pools were what failed before:** on the OnePlus Pad 3, before pools were placed in chunks, raw global memory placed 1.3 GB and the faster runs were killed.
-- **The same on the OnePlus Pad 3, 2026-11-11** (Adreno 830, Qualcomm's driver, 12 GB, the AHardwareBuffer route, the tablet where whole pools were killed). The game app built with `main`'s host and the profile's default in its `defaults.txt`, so with no switch in `env.txt`; the same race, five launches. Against it, two launches with `DM_VK_RAW_GMEM=0`. Each number is over the race's 300-frame windows:
-
-  | | Off (2 launches, 11 windows) | On, the default (5 launches, 31 windows) |
-  |---|---|---|
-  | The race | 14.7–22.1 fps, median 18.4 | 19.8–29.0 fps, median 22.8 |
-  | Where a frame has 1,800 draws or more | median 15.1 fps | median 21.7 fps |
-  | The replay's CPU a frame | median 42.6 ms | median 32.1 ms |
-  | GPU p50 | median 26.8 ms | median 24.3 ms |
-  | Placed | none | 462–485 pieces, 126–128 MiB of the pools' 1,160–1,443 MiB |
-  | Low-memory kills of the game | none | none |
-
-  - **Memory is tight either way:** the tablet's MemAvailable fell to 0.21–0.32 GB at some point in every launch with it on and to 0.29–0.31 GB with it off, with 5.8–8.0 GB of swap free. Nothing was killed, and raw global memory logged no red line.
-  - **The picture** is the race as before: the kart, the other racers, the scenery, the track's surface untextured.
-- **Keep the GPU clock up, on by default, 2026-11-17** (Galaxy Z Fold 8, Adreno 840, warm). The profile's [`android_defaults.txt`](android_defaults.txt) turns on `DM_VK_GPU_FLOOR=100` for phones with Qualcomm's KGSL driver; the settings screen still turns it off.
-
-  | Three 10.5-minute Mushroom Cup launches in turn | Off | On | Off |
-  |---|---|---|---|
-  | Race median (worst minute) | 24.2 fps (19.5) | 29.1 fps (23.8) | 24.4 fps (20.0) |
-  | GPU clock median | 342 MHz | 646 MHz | 342 MHz |
-  | Lowest thermal cap | 578 MHz | 461 MHz from minute 4 | 578 MHz |
-  | Skin temperature | 39.1 → 41.2 °C | 41.1 → 43.7 °C | 39.2 → 41.4 °C |
-
-  - The race needs only about 18 ms of GPU a frame, so it holds 27–30 fps every minute even at the 461 MHz cap. Without the floor the governor keeps the GPU near 342 MHz.
-  - The cost is about 2 °C more and thermal status 2. One launch on, and it started 2 °C warmer than the others.
-  - PSS grew from about 9 to 10 GB and swap from 3.5 to 4.9 GB over 10 minutes either way, with no kill. One launch with it off stopped on a black loading screen before a race, as on the Pad 3.
-- **Frame times on Turnip:** menus and the movie 28–41 ms a frame; 3D scenes, the race included, 300–500 ms, of which the GPU is 21–45 ms and the replay's submit and present the rest. The track's surface is untextured (15 sparse images over the image limit), roadside bushes are missing (mesh draws skipped), and "virtual pool remap … failed" is logged several thousand times a run (Android cannot alias the private memory a virtual pool maps).
+Mac regression on the M4 Pro with macOS 27.2.1 and Xcode 27.2, 2026-11-19. Both main `79f28b06` and the updated parser on chain `03a3ac831bfb` used the corrected split. All 11,601 shader manifests matched, all 9,591 pipeline interfaces passed, and both revisions completed the 200-second Grand Prix route past its 6,000-frame target.
 
 ## Open
 
@@ -194,8 +142,25 @@ Packed for Android as its own game app (`--game-apk`, the 21.9 GB RomFS as the d
 
 - 2026-11-17, MacBook Pro M4 Pro, macOS 27.2.1, local v917504 build: full `regress.py check` of the [shared audio output-route rework](../../../docs/reference/audio.md#stereo-only-on-a-51-system) against main `2925d7af` found the same Metal `setRenderPipelineState:` crash at frame 113 in both revisions. The SDK 21 six-input DeviceSink starts before the crash; the candidate queues its eight-value representation. The harness reports PASS for unchanged failures (one shader fails in both), but the race route did not run and this is not successful gameplay or surround validation. Kirby's Dream Buffet covers the full renderer route instead. We should leave this independent graphics failure out of the audio change.
 
+## Metal startup crash
+
+- **Resolved on the Mac, v917504.** On an M4 Pro with macOS 27.2.1 (26B131) and Xcode 27.2, direct encoding crashed around frame 110 in `setRenderPipelineState:`, with and without the pipeline archive. A frame-112 dump shows a pipeline miss for `1ee7ea5a03bdd780` / `e9c6f339b7550c71` in a newly opened 512×512 pass. Predicting later pipelines touched a 6144×6144 two-layer sparse texture, and `gpu_read_wait` ended the 512×512 pass before the draw bound its pipeline. See [Pipeline look-ahead must leave future attachments unresolved](../../../docs/reference/shaders.md#pipeline-look-ahead-must-leave-future-attachments-unresolved).
+- **Grand Prix check.** With the startup fix on both sides, direct encoding completed the route before and after the primitive-barrier change in #2945. The standard input sequence was extended from 200 to 260 seconds to sample more of the race from a fresh save. With prescan on, pass dumps every 600 frames recorded 0 masking splits in 24 samples per run, including four baseline and five candidate race frames. The periodic counter reported one split on each run after 3,600 masking batches. The shader results matched (11,602 of 11,603 built) and the candidate added no red lines.
+- **Cold first use (2026-11-19).** M4 Pro, macOS 27.2.1, v917504, shader chain `cf3be507e0eb`, the 295-second Grand Prix route into Mario Bros. Circuit from the same fresh save. `MTL_SHADER_CACHE_SIZE=0 DM_PSO_ARCHIVE=off DM_PSO_MANIFEST=off DM_PSO_PREBUILD=0`, zero archive hits. Two reversed-order pairs before and after the startup fix used deferred encoding because the old direct build crashes. Cumulative render pipeline waits over the route were 40.78 → 41.53 s and 40.79 → 40.64 s. The four 300-frame intervals covering race entry went 4.05 → 4.13 s and 3.71 → 4.26 s. Across all sampled race intervals the totals fell 13.97 → 12.79 s and 14.92 → 13.69 s. Summed base compiler time across threads rose 376 → 455 s and 387 → 446 s, with calls overlapping. The fixed direct build completed one cold run with 38.33 s of route waits, 3.35 s at race entry and a longest race-entry frame of 1.38 s.
+- **Cold rerun on main (2026-11-19).** Main `48f6bd3b`, shader chain `e4610aa56a7b`, used the same M4 Pro, cold settings, fresh save and route as above. All runs used direct encoding and had zero archive hits. Race-entry pipeline waits were 4.27 s across 74 draws and 3.75 s across 64 draws on main, against 4.26 s across 73 draws in a fresh `cf3be507e0eb` control run between them. The earlier direct run recorded 3.35 s across 59 draws. Frame-time p99 over the first 1,200 race frames was 136.72 and 135.02 ms on main and 134.88 ms in the fresh control. The longest frames were 1.450 and 1.396 s on main and 1.375 s in the control. A trial that overlapped a background build was stopped and repeated.
+- **Race-entry hitch trace (2026-11-19).** On the same main build and M4 Pro, cold direct encoding reproduced the hitch at frame 9584 (1.375 s total, 1.304 s of pipeline work, 10.0 ms GPU time). Five draws waited 1.263 s in all on already-running Metal 4 bases from `DriveRefreshUber.Driver_Vehicle`. The longest wait was 1.155 s for `c4445f9caa787dca_b` / `13c8c00fab51c58e_b` (variation 100, 2560×1440 `RG11B10Float` with `Depth32Float_Stencil8`, one sample). Look-ahead saw all five draws with their attachments resolved. It runs after the first new miss and only scans the rest of that submission. The longest wait's Metal call began 3.95 ms before its draw and took 1.159 s, with up to 75 traced render-base calls in flight. Its vertex-pulling fallback spent 1.138 s on a utility queue before its compile began.
+  In a second run with only that exact pipeline prewarmed, its base took 127 ms to compile before the first frame and the pair produced no draw wait at race entry. The longest race-entry frame still took 1.274 s. The largest wait moved to `e70a8f10fdc2ced6_b` / `50dc047c07006cee_b` (903 ms), another driver/vehicle pipeline whose 922 ms Metal call in the first run overlapped the original wait. The calls measure elapsed time inside Metal, including any internal scheduling. Both traces had zero archive hits.
+- **Driver/vehicle batch prewarm (2026-11-19).** On the same build, M4 Pro and cold direct-encoding route, the existing manifest path warmed all 365 `DriveRefreshUber.Driver_Vehicle` pipelines recorded across four prior runs, then all 426 in an expanded list that included variants from the first prewarm run and a fresh cold control. Prepare took 3.38 s and 3.78 s on 14 workers with zero archive hits. Launch to first frame was 3.0 s without the manifest and 6.7 s and 7.0 s with it. The driver/vehicle hitch 62 frames into the race fell from 1.250 s in the fresh control to 556 ms and 414 ms. A separate early frame, whose largest wait was a `DriveRefreshUber.Others` pipeline, stayed at 532–548 ms. Across the first 600 race frames, driver/vehicle draw waits fell from 1.283 s to 440 ms and 346 ms. Each prewarm run still encountered six blocking pipeline variants outside its list, and none of the listed pipelines blocked a draw.
+
 ## Found on this game
 
+- [A timed archive write stalls active presentation](../../../docs/reference/rendering.md#a-timed-archive-write-stalls-active-presentation).
+- [An unregistered NUP build loses its numeric version label](../../../docs/reference/packing.md#an-unregistered-nup-build-loses-its-numeric-version-label).
+- [CPU deswizzle copies use slice and row offsets](../../../docs/reference/nvn-objects.md#cpu-deswizzle-copies-use-slice-and-row-offsets): three sparse terrain textures decoded 12,392 tiles on the replay thread before the grid. With a warm pipeline archive on an M3 Max, the matching load frame took 432–468 ms on `087faba9` and 281–283 ms with the shared row copier (two launches each, reversed order, handheld at 60 fps). It compiled no new pipelines in any of the four launches. Pipeline first-use and other loading stalls remain open.
+- [The split shader tables differ from a game profile's](../../../docs/reference/packing.md#the-split-shader-tables-differ-from-a-game-profiles).
+- [Relative thread waits can hold back the replay clock](../../../docs/reference/threads.md#relative-thread-waits-can-hold-back-the-replay-clock): v0 stalled at frame 2 in `SleepThread` ([PR #2027](https://github.com/seedds/nxnative/pull/2027)). On 1.8.0 the main thread at `main+0x8ec38` waited indefinitely in `WaitForAddress` while a BaseProcExecutor worker was in `SleepThread` waiting for the replay clock. In the 60 s Mac smoke (Apple M6, macOS 27.2, Xcode 27.2, `DM_DETCLOCK=16666667 DM_DETCLOCK_PACE=1`), main `4b92e232` stalled at frame 20 and the fix reached frame 875. The candidate's frame median over seconds 55–60 was 17.55 ms. The clock-off main control reached the same texture CPU-fallback warning, and resident memory at frame 600 was 7,918 MB on that control and 7,735 MB on the candidate.
+- [Submission streaming](../../../docs/reference/frame-rate.md#a-submission-copied-whole-before-its-first-commands-could-start) lets replay start at the first event wait while the game thread copies the rest of the race submission.
+- [Pipeline look-ahead must leave future attachments unresolved](../../../docs/reference/shaders.md#pipeline-look-ahead-must-leave-future-attachments-unresolved): the direct Metal startup crash.
 - [Cached dirty-range lookups with overlapping pools](../../../docs/reference/nvn-objects.md#cached-dirty-range-lookups-with-overlapping-pools): sparse-texture lookup locality motivated the cache; overlapping-pool missed writes are reproduced by CPU fixtures, not attributed to a particular gameplay image.
 - [GPU timestamps per submission segment](../../../docs/reference/frame-rate.md#gpu-timestamps-per-submission-segment): dynamic resolution never stepped down with one time per submission; with the GPU's idle gaps counted it swung and distant detail flickered
 - [A fixed frame step plays in slow motion on a slow Mac](../../../docs/reference/frame-rate.md#a-fixed-frame-step-plays-in-slow-motion-on-a-slow-mac): the interval chosen from CPU time.
@@ -225,7 +190,7 @@ Packed for Android as its own game app (`--game-apk`, the 21.9 GB RomFS as the d
 - [The guest stayed anonymous when its pool fitted the room but the host's memory did not](../../../docs/reference/memory.md#the-guest-stayed-anonymous-when-its-pool-fitted-the-room-but-the-hosts-memory-did-not) (an iPad with 11.97 GB of room ended it after 28 minutes, issue #1184; the iPad run with the margin is open)
 - [Compute shared memory past 32 KB](../../../docs/reference/shaders.md#compute-shared-memory-past-32-kb)
 - [Uniform references past the first kilobyte](../../../docs/reference/shaders.md#uniform-references-past-the-first-kilobyte)
-- [A control section's words read as a BAHS entry](../../../docs/reference/shaders.md#a-control-sections-words-read-as-a-bahs-entry) (resolved, [issue #1592](https://github.com/seedds/nxnative/issues/1592)): `cs_lib.bin` 74, `797e77c2ec4341c5` at `agl_common.sharcb#BAHS@0x5c778`, was no shader. Dropping it and its fact moved the 69 `cs_lib.bin` rows after it (`agl_common`, `agl_ndsr`, `agl_technique_pfx`, gsys `common`) down one index, as the reporter's split of the base game has them; not split again here, as the game's files are not on this Mac.
+- [A control section's words read as a BAHS entry](../../../docs/reference/shaders.md#a-control-sections-words-read-as-a-bahs-entry) (resolved, [issue #1592](https://github.com/seedds/nxnative/issues/1592)): `cs_lib.bin` 74, `797e77c2ec4341c5` at `agl_common.sharcb#BAHS@0x5c778`, was no shader. Dropping it and its fact reduced the index of the next 69 `cs_lib.bin` rows (`agl_common`, `agl_ndsr`, `agl_technique_pfx`, gsys `common`) by one, as in the reporter's base-game split. The full [v0 split](#shaders) confirms the removal. [1.8.0](#180) also has false entries outside control sections.
 - [SDK 19's decoder forms](../../../docs/reference/movies.md#sdk-19s-decoder-forms)
 - [A version without one of the profile's modules stops the host at boot](../../../docs/reference/packing.md#a-version-without-one-of-the-profiles-modules-stops-the-host-at-boot)
 - [The controller applet waits for players](../../../docs/reference/services.md#the-controller-applet-waits-for-players) (1.8.0, pull request #1596; GitHub issue #1640: the player screen closed when the second controller had not pressed yet)
