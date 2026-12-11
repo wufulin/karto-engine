@@ -1119,7 +1119,7 @@ static uint8_t *gc_alloc(int cls, int *blk, VkDeviceSize *off) {
         if (g_gc_nblk && g_gc_blk[g_gc_nblk - 1].used + n <= GC_BLOCK) { gc_blk *b = &g_gc_blk[g_gc_nblk - 1]; *blk = g_gc_nblk - 1; *off = b->used; b->used += n; return b->p + *off; }
         if (g_gc_nblk < (int)(GC_BUDGET / GC_BLOCK)) {
             gc_blk *b = &g_gc_blk[g_gc_nblk]; memset(b, 0, sizeof *b);
-            VkBufferCreateInfo bc = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = GC_BLOCK, .usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT};   // storage: sb_keep
+            VkBufferCreateInfo bc = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = GC_BLOCK, .usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT};   // storage: sb_keep; texel: tbuf_view cache
             if (vkCreateBuffer(g_vk.dev, &bc, NULL, &b->b) != VK_SUCCESS) return NULL;
             VkMemoryRequirements mr; vkGetBufferMemoryRequirements(g_vk.dev, b->b, &mr);
             uint32_t mt = vkb_mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
@@ -1463,6 +1463,22 @@ static size_t spv_fit_harr(const uint32_t *code, size_t nw, const char *what, ui
 
 // ---------------- Render passes and framebuffers ----------------
 typedef struct { VkFormat color[8]; VkFormat depth; uint32_t ncolor, samples; } rp_key;
+static int vk_fmt_has_depth(VkFormat f) {
+    return f == VK_FORMAT_D16_UNORM || f == VK_FORMAT_X8_D24_UNORM_PACK32 || f == VK_FORMAT_D32_SFLOAT ||
+           f == VK_FORMAT_D16_UNORM_S8_UINT || f == VK_FORMAT_D24_UNORM_S8_UINT || f == VK_FORMAT_D32_SFLOAT_S8_UINT;
+}
+static int vk_fmt_has_stencil(VkFormat f) {
+    return f == VK_FORMAT_S8_UINT || f == VK_FORMAT_D16_UNORM_S8_UINT || f == VK_FORMAT_D24_UNORM_S8_UINT || f == VK_FORMAT_D32_SFLOAT_S8_UINT;
+}
+static VkPipelineRenderingCreateInfoKHR *dr_pipe_info(const rp_key *rk, VkPipelineRenderingCreateInfoKHR *out) {
+    memset(out, 0, sizeof *out);
+    out->sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO_KHR;
+    out->colorAttachmentCount = rk->ncolor;
+    out->pColorAttachmentFormats = rk->ncolor ? rk->color : NULL;
+    out->depthAttachmentFormat = vk_fmt_has_depth(rk->depth) ? rk->depth : VK_FORMAT_UNDEFINED;
+    out->stencilAttachmentFormat = vk_fmt_has_stencil(rk->depth) ? rk->depth : VK_FORMAT_UNDEFINED;
+    return out;
+}
 static nvn_hmap g_rps = {.klen = sizeof(rp_key)}, g_fbs = {.klen = 9 * sizeof(VkImageView) + 12};
 static VkRenderPass rp_get(const rp_key *k) {
     VkRenderPass rp = nvn_hm_get(&g_rps, k); if (rp) return rp;
@@ -1487,6 +1503,8 @@ static VkRenderPass rp_get(const rp_key *k) {
     return rp;
 }
 static struct { int active, layered; VkRenderPass rp; rp_key key; uint32_t w, h, layers; VkFramebuffer fb; vtex *cv[8], *dv; uint32_t clv[8], cly[8];
+                VkImageView cvw[8], dvw;
+                uint8_t pend_cmask, pend_dmask, pend_smask; VkClearColorValue pend_cval[8]; VkClearDepthStencilValue pend_dsval; p_set_rt pend_rt;
                 uint8_t *snap[8]; size_t snap_cap[8], snap_n[8]; uint8_t *snap_dst[8]; VkImage snap_img[8]; } P;   // snap: a linear target's guest bytes at rp_prepare (lsnap_take), until its write-back takes them
 static uint64_t g_passes;
 // DM_VK_DUMP=<frame>: every render pass of that frame (counted in presents from 1) has its colour targets copied out when it ends, written to
@@ -1553,7 +1571,14 @@ static void occl_end(void) { if (g_q_act >= 0 && C && C->open) vkCmdEndQuery(C->
 static void occl_begin(void) {   // a draw while samples passed are counted: inside a query of this pass
     if (!g_q_on || g_q_act != -1 || !C || !C->qp || C->nq >= 1024) return;
     int mode = occl_mode();
-    if (!mode) { g_qres[g_qslot++ % QRES] = 1; g_q_act = -2; g_q_noq++; return; }   // the stretch's slot reads 1 with no query (DM_VK_OCCLUSION=0; the completion thread reads only the slots of queries)
+    if (mode == 3) {
+        if (!g_occl_auto_locked && !g_occl_auto_skip && g_q_reports >= OCCL_AUTO_PROBE && (g_rc_landed + g_rc_flying + g_q_rep_read) == 0) {
+            g_occl_auto_skip = 1;
+            LOG("[vk] DM_VK_OCCLUSION=auto: %llu samples-passed reports with 0 render_cond reads -> auto-skipping unread occlusion queries", (unsigned long long)g_q_reports);
+        }
+        mode = g_occl_auto_skip ? 0 : 2;
+    }
+    if (!mode) { g_qres[g_qslot++ % QRES] = 1; g_q_act = -2; g_q_noq++; return; }   // the stretch's slot reads 1 with no query (DM_VK_OCCLUSION=0 or auto-skipped; the completion thread reads only the slots of queries)
     g_q_act = C->nq++; C->qg[g_q_act] = g_qslot++; g_q_queries++;
     vkCmdBeginQuery(C->cb, C->qp, (uint32_t)g_q_act, mode == 2 && g_vk_feat.occlusionQueryPrecise ? VK_QUERY_CONTROL_PRECISE_BIT : 0);
 }
@@ -1712,9 +1737,17 @@ static void lin_writeback(int i) {   // attachment i of the pass that ends
         if (P.snap[i] && P.snap_dst[i] == dst && P.snap_n[i] == pitch * rows) { *(lsnap_on() ? &w->snap : &w->dsnap) = P.snap[i]; w->snap_cap = P.snap_cap[i]; P.snap[i] = NULL; P.snap_cap[i] = 0; } }
     static int nlog; if (nlog++ < 4) LOG("[vk] linear render target s%llu %ux%u (format %#x) written back to guest memory after its pass", (unsigned long long)v->serial, v->w, v->h, v->desc.format);
 }
+static int rp_start(void);
+static void rp_flush_clears(void) {
+    if (!g_dyn_rend || P.active || !(P.pend_cmask || P.pend_dmask || P.pend_smask)) return;
+    if (rp_start()) { g_dr_clr_flushed++; rp_end(); }
+    else { P.pend_cmask = 0; P.pend_dmask = 0; P.pend_smask = 0; }
+}
 static void rp_end(void) {
-    if (!P.active) return;
-    occl_end(); vkCmdEndRenderPass(C->cb); prof_pass_end(); P.active = 0; lsc_copy(1); if (dump_on()) dump_pass_end();   // the profile's end timestamp after the pass: on a tiler the tiles' stores are part of it (a timestamp inside a pass is written per tile, and only the last tile's draws came before it)
+    if (!P.active) { rp_flush_clears(); return; }
+    occl_end();
+    if (g_dyn_rend && !P.rp) { rec_end_rendering(C->cb); cb_rp_end_barrier(); } else vkCmdEndRenderPass(C->cb);
+    prof_pass_end(); P.active = 0; lsc_copy(1); if (dump_on()) dump_pass_end();   // the profile's end timestamp after the pass: on a tiler the tiles' stores are part of it (a timestamp inside a pass is written per tile, and only the last tile's draws came before it)
     for (int i = 0; i < 8; i++) if (g_bcrt_pend[i].sh) {
         if (g_bcrt_pend[i].base->conv) bcd_decode(g_bcrt_pend[i].base, g_bcrt_pend[i].sh, g_bcrt_pend[i].lv, g_bcrt_pend[i].ly);   // decoded on the GPU into the image the game samples
         else bcrt_copy(g_bcrt_pend[i].base, g_bcrt_pend[i].sh, g_bcrt_pend[i].lv, g_bcrt_pend[i].ly, 1);
@@ -1812,6 +1845,10 @@ static uint32_t g_lbase;   // a layered pass's first layer past its targets' vie
 static int rp_prepare_(int layered) {
     layered = layered && layered_on();
     if (P.active && (P.layered || !layered)) return 1;
+    if (!P.active && g_dyn_rend && (P.pend_cmask || P.pend_dmask || P.pend_smask)) {
+        if ((P.layered || !layered) && R.has_rt && !memcmp(&P.pend_rt, &R.rt, sizeof R.rt)) return 1;
+        rp_flush_clears();
+    }
     if (P.active) rp_end();   // a draw that writes the layer, in a pass of one layer: the pass again, layered
     lsnap_drop_all();   // an earlier rp_prepare's that no pass used
     if (!R.has_rt) { RED_ONCE(83, "draw with no render target set"); return 0; }
@@ -1875,14 +1912,26 @@ static int rp_prepare_(int layered) {
     layer_pad(&k, cvw, w, h, layers);   // after slot 0 is filled: the slots it adds come after the game's
     nv = 0; for (uint32_t i = 0; i < k.ncolor; i++) if (cvw[i]) views[nv++] = cvw[i];
     if (dvw) views[nv++] = dvw;
-    VkRenderPass rp = rp_get(&k); if (!rp) { lsnap_drop_all(); return 0; }
-    struct { VkImageView v[9]; uint32_t w, h, l; } fk; memset(&fk, 0, sizeof fk); memcpy(fk.v, views, sizeof views); fk.w = w; fk.h = h; fk.l = layers;
-    VkFramebuffer fb = nvn_hm_get(&g_fbs, &fk);
-    if (!fb) {
-        VkFramebufferCreateInfo fc = {.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, .renderPass = rp, .attachmentCount = nv, .pAttachments = views, .width = w, .height = h, .layers = layers};
-        if (vkCreateFramebuffer(g_vk.dev, &fc, NULL, &fb) != VK_SUCCESS) { RED_ONCE(85, "framebuffer %ux%u failed", w, h); lsnap_drop_all(); return 0; }
-        nvn_hm_put(&g_fbs, &fk, fb);
+    VkRenderPass rp = VK_NULL_HANDLE; VkFramebuffer fb = VK_NULL_HANDLE;
+    if (g_dyn_rend) {
+        // Synthetic non-zero handle for prof_pass_begin continuation tracking without creating VkRenderPass / VkFramebuffer
+        uint64_t fh = 14695981039346656037ULL;
+        const uint8_t *fp_b = (const uint8_t *)views;
+        for (size_t i = 0; i < sizeof views; i++) { fh ^= fp_b[i]; fh *= 1099511628211ULL; }
+        fh ^= ((uint64_t)w << 32) | h; fh *= 1099511628211ULL; fh ^= layers;
+        if (!fh) fh = 1;
+        fb = (VkFramebuffer)(uintptr_t)fh;
+    } else {
+        rp = rp_get(&k); if (!rp) { lsnap_drop_all(); return 0; }
+        struct { VkImageView v[9]; uint32_t w, h, l; } fk; memset(&fk, 0, sizeof fk); memcpy(fk.v, views, sizeof views); fk.w = w; fk.h = h; fk.l = layers;
+        fb = nvn_hm_get(&g_fbs, &fk);
+        if (!fb) {
+            VkFramebufferCreateInfo fc = {.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, .renderPass = rp, .attachmentCount = nv, .pAttachments = views, .width = w, .height = h, .layers = layers};
+            if (vkCreateFramebuffer(g_vk.dev, &fc, NULL, &fb) != VK_SUCCESS) { RED_ONCE(85, "framebuffer %ux%u failed", w, h); lsnap_drop_all(); return 0; }
+            nvn_hm_put(&g_fbs, &fk, fb);
+        }
     }
+    memcpy(P.cvw, cvw, sizeof P.cvw); P.dvw = dvw;
     P.rp = rp; P.key = k; P.w = w; P.h = h; P.layers = layers; P.fb = fb; P.layered = layered; if (layers > 1) g_layered_passes++;
     memcpy(g_lsc_pend, lsc, sizeof lsc); for (int i = 0; i < 8; i++) if (lsc[i].sc) { g_layer_scratch++; break; }
     return 1;
@@ -1891,11 +1940,57 @@ static int rp_prepare(void) { return rp_prepare_(0); }
 static void copied_depth_pass(VkCommandBuffer c);   // gfx_vk_dscopy.inc
 static int rp_start(void) {
     if (P.active) return 1;
+    // Save and clear pending clears before cb() so cb()->rp_end()->rp_flush_clears() cannot recurse
+    uint8_t pcm = P.pend_cmask, pdm = P.pend_dmask, psm = P.pend_smask;
+    P.pend_cmask = 0; P.pend_dmask = 0; P.pend_smask = 0;
     VkCommandBuffer c = cb(); if (!c) return 0;
     lsc_copy(0);   // the layers into their scratch images, each time the pass begins (gfx_vk_layerscratch.inc)
-    VkRenderPassBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = P.rp, .framebuffer = P.fb, .renderArea = {{0, 0}, {P.w, P.h}}};
-    if (prof_on()) prof_pass_begin();
-    vkCmdBeginRenderPass(c, &bi, VK_SUBPASS_CONTENTS_INLINE); bf_reset(); crumb('p', NULL, NULL, P.w, P.h);
+    if (g_dyn_rend && !P.rp) {
+        cb_rp_barrier();
+        VkRenderingAttachmentInfoKHR ca[8], da, sa;
+        for (uint32_t i = 0; i < P.key.ncolor && i < 8; i++) {
+            memset(&ca[i], 0, sizeof ca[i]);
+            ca[i].sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO_KHR;
+            ca[i].imageView = P.cvw[i];
+            ca[i].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+            if (P.cvw[i] && (pcm & (1u << i))) {
+                ca[i].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+                ca[i].clearValue.color = P.pend_cval[i];
+                g_dr_clr_merged++;
+            } else {
+                ca[i].loadOp = P.cvw[i] ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+            }
+            ca[i].storeOp = P.cvw[i] ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        }
+        int has_d = P.dvw && vk_fmt_has_depth(P.key.depth);
+        int has_s = P.dvw && vk_fmt_has_stencil(P.key.depth);
+        if (has_d) {
+            memset(&da, 0, sizeof da);
+            da.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO_KHR;
+            da.imageView = P.dvw; da.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+            if (pdm) { da.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR; da.clearValue.depthStencil = P.pend_dsval; g_dr_clr_merged++; }
+            else da.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+            da.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        }
+        if (has_s) {
+            memset(&sa, 0, sizeof sa);
+            sa.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO_KHR;
+            sa.imageView = P.dvw; sa.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+            if (psm) { sa.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR; sa.clearValue.depthStencil = P.pend_dsval; g_dr_clr_merged++; }
+            else sa.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+            sa.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        }
+        VkRenderingInfoKHR ri = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO_KHR, .renderArea = {{0, 0}, {P.w, P.h}}, .layerCount = P.layers ? P.layers : 1,
+                                 .colorAttachmentCount = P.key.ncolor, .pColorAttachments = P.key.ncolor ? ca : NULL,
+                                 .pDepthAttachment = has_d ? &da : NULL, .pStencilAttachment = has_s ? &sa : NULL};
+        if (prof_on()) prof_pass_begin();
+        rec_begin_rendering(c, &ri); bf_reset(); crumb('p', NULL, NULL, P.w, P.h);
+        g_dr_passes++;
+    } else {
+        VkRenderPassBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = P.rp, .framebuffer = P.fb, .renderArea = {{0, 0}, {P.w, P.h}}};
+        if (prof_on()) prof_pass_begin();
+        vkCmdBeginRenderPass(c, &bi, VK_SUBPASS_CONTENTS_INLINE); bf_reset(); crumb('p', NULL, NULL, P.w, P.h);
+    }
     copied_depth_pass(c);   // a depth target a copy wrote: a draw Qualcomm's driver needs first (gfx_vk_dscopy.inc)
     P.active = 1; g_passes++;
     return 1;
@@ -1908,7 +2003,7 @@ static void draw_chunk_reset(chunk *c) {
     if (ds_recycle()) ds_chunk_done(c);
     else { for (int i = 0; i < c->ndp; i++) vkResetDescriptorPool(g_vk.dev, c->dp[i], 0); c->dp_cur = 0; c->ndsc = 0; c->nbcd = 0; c->nups = 0; }   // the reset freed the copies' and decodes' sets too
     c->dsc_used = 0; c->bcd_used = 0; c->ups_used = 0;   // the depth-stencil copies' sets (gfx_vk_dscopy.inc), the BC decodes' (gfx_vk_bcdec.inc) and the upscaler's (gfx_vk_upsq.inc), free again
-    for (int i = 0; i < c->nbv; i++) vkDestroyBufferView(g_vk.dev, c->bv[i], NULL); c->nbv = 0;
+    for (int i = 0; i < c->nbv; i++) vkDestroyBufferView(g_vk.dev, c->bv[i], NULL); c->nbv = 0; c->ntbv = 0;
 }
 
 // ---------------- Pipelines ----------------
@@ -2247,7 +2342,7 @@ static void *prewarm_thread(void *arg) {
             if (!wrong++) LOG("[RED] [vk] start-up list: an entry with %s shader %s in the %s slot is left out (the replay makes no such pipeline; a build that drew those shaders wrote it)",
                               sh_stage_name(k.sh[slot]->stage), k.sh[slot]->key, PK_SLOT[slot]);
             out = 1; }
-        if (ok && !out) { k.z = z; k.rk = rk; k.rp = rp_get(&rk); memcpy((uint8_t *)&k + pk_tail_off(), r + sizeof h + 4 + sizeof rk, PK_TAIL); if (!k.rp) ok = 0; }
+        if (ok && !out) { k.z = z; k.rk = rk; k.rp = g_dyn_rend ? VK_NULL_HANDLE : rp_get(&rk); memcpy((uint8_t *)&k + pk_tail_off(), r + sizeof h + 4 + sizeof rk, PK_TAIL); if (!g_dyn_rend && !k.rp) ok = 0; }
         if (!out) { if (!ok) bad++; else if (nvn_hm_get(&g_pipes, &k)) had++; else { pipe_prep(&k); mk = 1; } }
         pthread_mutex_unlock(&g_bk);
         VkResult pr = VK_SUCCESS; pipe_t *pp = NULL; uint32_t ns, nva; VkPrimitiveTopology tp;
@@ -2411,7 +2506,9 @@ static VkResult pipe_make(const pipe_key *k, pipe_t *pp, uint32_t *ons, uint32_t
     VkDynamicState dyn[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_BLEND_CONSTANTS, VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK,
                             VK_DYNAMIC_STATE_STENCIL_WRITE_MASK, VK_DYNAMIC_STATE_STENCIL_REFERENCE, VK_DYNAMIC_STATE_DEPTH_BIAS, VK_DYNAMIC_STATE_LINE_WIDTH};
     VkPipelineDynamicStateCreateInfo dy = {.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, .dynamicStateCount = sizeof dyn / sizeof *dyn, .pDynamicStates = dyn};
-    VkGraphicsPipelineCreateInfo pc = {.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .stageCount = ns, .pStages = st, .pVertexInputState = mesh ? NULL : &vi, .pInputAssemblyState = mesh ? NULL : &ia,
+    VkPipelineRenderingCreateInfoKHR prci;
+    VkGraphicsPipelineCreateInfo pc = {.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .pNext = g_dyn_rend && !k->rp ? dr_pipe_info(&k->rk, &prci) : NULL,
+        .stageCount = ns, .pStages = st, .pVertexInputState = mesh ? NULL : &vi, .pInputAssemblyState = mesh ? NULL : &ia,
         .pViewportState = &vp, .pRasterizationState = &rs, .pMultisampleState = &ms, .pDepthStencilState = &ds, .pColorBlendState = &cb_, .pDynamicState = &dy, .layout = pp->pl, .renderPass = k->rp};
     uint64_t t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC);
     const char *pbk[4]; uint32_t miss = 0; for (int i = 0; i < 4; i++) { pbk[i] = k->sh[i] ? k->sh[i]->key : NULL;
@@ -3032,27 +3129,70 @@ static size_t tbuf_bytes(const tex_t *t) {
     if (n > g_vk.props.limits.maxTexelBufferElements) n = g_vk.props.limits.maxTexelBufferElements;
     return (size_t)n * (size_t)bpb;
 }
+// DM_VK_TBUF_CACHE=0 (env.txt): disable format feature cache + persistent/in-chunk VkBufferView reuse (for A/B bisect)
+static int tbuf_cache_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_VK_TBUF_CACHE"); v = !(e && *e == '0'); if (!v) LOG("[vk] DM_VK_TBUF_CACHE=0: texel buffer format & view cache disabled"); } return v; }
+typedef struct { VkBuffer b; VkDeviceSize off, range; VkFormat fmt; } tbuf_vk_key;
+static nvn_hmap g_tbuf_views = {.klen = sizeof(tbuf_vk_key)};
+static VkFormatFeatureFlags g_tbuf_ff[256]; static uint8_t g_tbuf_ff_ok[256];
+static uint64_t g_tbuf_hit_gc, g_tbuf_hit_ch, g_tbuf_miss;
+static VkFormatFeatureFlags tbuf_fmt_features(VkFormat f) {
+    if (tbuf_cache_on() && (unsigned)f < 256 && g_tbuf_ff_ok[(unsigned)f]) return g_tbuf_ff[(unsigned)f];
+    VkFormatProperties fp; vkGetPhysicalDeviceFormatProperties(g_vk.pd, f, &fp);
+    if ((unsigned)f < 256) { g_tbuf_ff[(unsigned)f] = fp.bufferFeatures; g_tbuf_ff_ok[(unsigned)f] = 1; }
+    return fp.bufferFeatures;
+}
 static const char *g_alias_key = "";   // the shader stage_set binds, for own_alias's log
 static VkBufferView tbuf_view(const tex_t *t, int write, int cs) {   // cs: a dispatch binds it (a buffer image it writes may be bound in place, and its write-back is forwardable: buf_fwd)
     uint32_t m = 0; uint8_t swz[4];
     if (!t || t->d.target != NVN_TEXTURE_TARGET_BUFFER || !t->mem || !nvn_fmt_to_mtl(t->d.format, &m, swz) || !m) return VK_NULL_HANDLE;
     VkFormat f = vk_of_mtl(m); size_t bytes = tbuf_bytes(t);
     if (!f || !bytes) return VK_NULL_HANDLE;
-    VkFormatProperties fp; vkGetPhysicalDeviceFormatProperties(g_vk.pd, f, &fp);
-    if (!(fp.bufferFeatures & (write ? VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_BIT : VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER_BIT))) { RED_ONCE(101, "buffer texture format %d (NVN %#x) not usable as a %s texel buffer here", f, t->d.format, write ? "storage" : "uniform"); return VK_NULL_HANDLE; }
+    VkFormatFeatureFlags ff = tbuf_fmt_features(f);
+    if (!(ff & (write ? VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_BIT : VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER_BIT))) { RED_ONCE(101, "buffer texture format %d (NVN %#x) not usable as a %s texel buffer here", f, t->d.format, write ? "storage" : "uniform"); return VK_NULL_HANDLE; }
     if (t->d.width > g_vk.props.limits.maxTexelBufferElements) RED_ONCE(102, "buffer texture of %u elements over the GPU's %u: cut", (unsigned)t->d.width, g_vk.props.limits.maxTexelBufferElements);
+    int cache = tbuf_cache_on();
     VkBuffer b; VkDeviceSize off;
+    int can_ch_cache = 0;
     if ((!write || cs) && tb_fwd((uint64_t)(uintptr_t)t->mem, bytes, write, &b, &off)) g_buf_fwd[write]++;   // on the GPU from a dispatch's pending write (buf_fwd)
     else if (own_alias(g_alias_key, (uint64_t)(uintptr_t)t->mem, bytes, g_vk.props.limits.minTexelBufferOffsetAlignment, &b, &off)) {}   // a range another binding of this shader wrote
-    else { uint8_t *d = ar_alloc(bytes, &b, &off); if (!d) return VK_NULL_HANDLE;
+    else if (cache && !write) {
+        // L1: persistent dirty-tracked GPU copy in gc_blk (zero per-draw copy & zero vkDestroyBufferView on vk-done)
+        VkDeviceSize al = g_vk.props.limits.minTexelBufferOffsetAlignment; if (!al) al = 1;
+        int inpool = mtl_addr((uint64_t)(uintptr_t)t->mem, bytes, NULL, NULL);
+        if (inpool && bytes <= GC_MAXN && g_tbuf_views.n < 4096) {
+            uint8_t *fill = NULL; gc_ent *ge = gc_get((uintptr_t)t->mem, bytes, 0, bytes, &fill);
+            if (ge && (ge->off % al) == 0) {
+                if (fill) memcpy(fill, t->mem, bytes);
+                tbuf_vk_key vk_k; memset(&vk_k, 0, sizeof vk_k); vk_k.b = gc_buf(ge); vk_k.off = ge->off; vk_k.range = bytes; vk_k.fmt = f;
+                VkBufferView pv = nvn_hm_get(&g_tbuf_views, &vk_k);
+                if (!pv) {
+                    VkBufferViewCreateInfo vc = {.sType = VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO, .buffer = vk_k.b, .format = f, .offset = vk_k.off, .range = bytes};
+                    if (vkCreateBufferView(g_vk.dev, &vc, NULL, &pv) == VK_SUCCESS) nvn_hm_put(&g_tbuf_views, &vk_k, pv);
+                    else pv = VK_NULL_HANDLE;
+                }
+                if (pv) { g_tbuf_hit_gc++; return pv; }
+            }
+        }
+        // L2: same-chunk read-only reuse within current barrier/copy epoch
+        for (int i = C->ntbv - 1; i >= 0; i--) {
+            if (C->tbv[i].mem == t->mem && C->tbv[i].bytes == bytes && C->tbv[i].fmt == f && C->tbv[i].ep == g_ep) { g_tbuf_hit_ch++; return C->tbv[i].v; }
+        }
+        uint8_t *d = ar_alloc(bytes, &b, &off); if (!d) return VK_NULL_HANDLE;
+        if (inpool) memcpy(d, t->mem, bytes); else { memset(d, 0, bytes); RED_ONCE(103, "buffer texture outside every memory pool: reads 0"); }
+        can_ch_cache = inpool;
+    } else {
+        uint8_t *d = ar_alloc(bytes, &b, &off); if (!d) return VK_NULL_HANDLE;
         int inpool = mtl_addr((uint64_t)(uintptr_t)t->mem, bytes, NULL, NULL);
         if (inpool) memcpy(d, t->mem, bytes); else { memset(d, 0, bytes); RED_ONCE(103, "buffer texture outside every memory pool: reads 0"); }
         if (write) { wb_t *w = wb_add(); uint8_t *snap = malloc(bytes); if (snap) { if (inpool) memcpy(snap, t->mem, bytes); else memset(snap, 0, bytes); }   // from guest memory: the arena may be write-combined (slow to read: ar_mem_type)
-            if (w) { *w = (wb_t){-1 - C->ar_last, (size_t)off, bytes, 1, bytes, bytes, t->mem, snap}; w->fwd = cs; if (cs) C->nfwd++; } } }
+            if (w) { *w = (wb_t){-1 - C->ar_last, (size_t)off, bytes, 1, bytes, bytes, t->mem, snap}; w->fwd = cs; if (cs) C->nfwd++; } }
+    }
     VkBufferViewCreateInfo vc = {.sType = VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO, .buffer = b, .format = f, .offset = off, .range = bytes};
     VkBufferView v; if (vkCreateBufferView(g_vk.dev, &vc, NULL, &v) != VK_SUCCESS) return VK_NULL_HANDLE;
     if (C->nbv == C->cbv) { C->cbv = C->cbv ? 2 * C->cbv : 64; C->bv = realloc(C->bv, C->cbv * sizeof *C->bv); }
     C->bv[C->nbv++] = v;
+    g_tbuf_miss++;
+    if (can_ch_cache && C->ntbv < TBV_CH_MAX) C->tbv[C->ntbv++] = (tbv_ent){t->mem, bytes, f, g_ep, v};
     return v;
 }
 // a storage image view of a texture: its own image (created with storage usage for NVN_TEXTURE_FLAGS_IMAGE, or given it when first bound to an image slot: vt_storage_up), at the view's level and layers
@@ -4526,7 +4666,7 @@ static VkRect2D clear_rect(void) {   // the scissor on the pass's targets (windo
         sc = (VkRect2D){{x0, y0}, {(uint32_t)(x1 > x0 ? x1 - x0 : 0), (uint32_t)(y1 > y0 ? y1 - y0 : 0)}}; }
     return sc;
 }
-typedef struct { VkRenderPass rp; uint32_t ncolor, idx, mask, samples, stencil_mask, depth; } cpk_t;
+typedef struct { VkRenderPass rp; rp_key rk; uint32_t ncolor, idx, mask, samples, stencil_mask, depth; } cpk_t;
 static nvn_hmap g_clr_pipes = {.klen = sizeof(cpk_t)};
 static VkPipelineLayout g_clr_pl; static VkShaderModule g_clr_vs, g_clr_fs;
 static VkPipeline clear_pipe(const cpk_t *k) {
@@ -4553,7 +4693,9 @@ static VkPipeline clear_pipe(const cpk_t *k) {
     VkPipelineColorBlendStateCreateInfo cb_ = {.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, .attachmentCount = k->ncolor, .pAttachments = cba};
     VkDynamicState dyn[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_STENCIL_REFERENCE};
     VkPipelineDynamicStateCreateInfo dy = {.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, .dynamicStateCount = 3, .pDynamicStates = dyn};
-    VkGraphicsPipelineCreateInfo pc = {.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .stageCount = 2, .pStages = st, .pVertexInputState = &vi, .pInputAssemblyState = &ia,
+    VkPipelineRenderingCreateInfoKHR prci;
+    VkGraphicsPipelineCreateInfo pc = {.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .pNext = g_dyn_rend && !k->rp ? dr_pipe_info(&k->rk, &prci) : NULL,
+        .stageCount = 2, .pStages = st, .pVertexInputState = &vi, .pInputAssemblyState = &ia,
         .pViewportState = &vp, .pRasterizationState = &rs, .pMultisampleState = &ms, .pDepthStencilState = &ds, .pColorBlendState = &cb_, .pDynamicState = &dy, .layout = g_clr_pl, .renderPass = k->rp};
     if (vkCreateGraphicsPipelines(g_vk.dev, pcache(), 1, &pc, NULL, &p) != VK_SUCCESS) { RED_ONCE(108, "clear pipeline creation failed"); return VK_NULL_HANDLE; }
     nvn_hm_put(&g_clr_pipes, k, p);
@@ -4590,17 +4732,24 @@ static VkClearRect clear_rect_layers(VkRect2D r) { return (VkClearRect){r, 0, P.
 // A colour clear of target idx limited by the scissor and / or a channel mask (gfx_vk.c clear_color takes the full ones)
 static void clear_color_pass(const p_clear_color *cc) {
     bf_reset();   // its pipeline and dynamic state are set behind the bind filter (bf_*)
-    uint32_t nl; if (!clear_rp_prepare(cc->index, (cc->mask & 0xf) == 0xf, &nl) || !rp_start()) return;
+    uint32_t nl; if (!clear_rp_prepare(cc->index, (cc->mask & 0xf) == 0xf, &nl)) return;
     VkRect2D r = clear_rect(); if (!r.extent.width || !r.extent.height) return;
     int ci = dup_slot(cc->index); VkFormat f = P.key.color[ci];
     if (nl > 1 && P.layers < nl) RED_ONCE(172, "clear of colour slot %d in a pass of %u layers, its view %u: the layers past the pass are not cleared", cc->index, P.layers, nl);
+    if (g_dyn_rend && !P.active && (cc->mask & 0xf) == 0xf && ci >= 0 && ci < 8 && P.cvw[ci] && r.offset.x == 0 && r.offset.y == 0 && r.extent.width == P.w && r.extent.height == P.h) {
+        P.pend_cval[ci] = clear_value(f, cc->rgba);
+        P.pend_cmask |= (uint8_t)(1u << ci);
+        P.pend_rt = R.rt;
+        return;
+    }
+    if (!rp_start()) return;
     if ((cc->mask & 0xf) == 0xf) {
         VkClearAttachment at = {VK_IMAGE_ASPECT_COLOR_BIT, (uint32_t)ci, {.color = clear_value(f, cc->rgba)}};
         VkClearRect cr = clear_rect_layers(r); vkCmdClearAttachments(C->cb, 1, &at, 1, &cr); return;
     }
     if (is_int_fmt(f)) { RED_ONCE(109, "masked clear of an integer target (format %d): not done", f); return; }
     if (P.layers > 1) RED_ONCE(171, "masked clear in a layered pass of %u layers: layer 0 alone is cleared", P.layers);
-    cpk_t k; memset(&k, 0, sizeof k); k.rp = P.rp; k.ncolor = P.key.ncolor; k.idx = (uint32_t)ci; k.mask = (uint32_t)cc->mask & 0xf; k.samples = P.key.samples;
+    cpk_t k; memset(&k, 0, sizeof k); k.rp = P.rp; k.rk = P.key; k.ncolor = P.key.ncolor; k.idx = (uint32_t)ci; k.mask = (uint32_t)cc->mask & 0xf; k.samples = P.key.samples;
     VkPipeline p = clear_pipe(&k); if (!p) return;
     float pc[5] = {cc->rgba[0], cc->rgba[1], cc->rgba[2], cc->rgba[3], 0};
     VkViewport vp = {0, 0, (float)P.w, (float)P.h, 0, 1};
@@ -4610,16 +4759,23 @@ static void clear_color_pass(const p_clear_color *cc) {
 // A depth-stencil clear limited by the scissor and / or a partial stencil mask
 static void clear_ds_pass(const p_clear_ds *cd, VkImageAspectFlags a) {
     bf_reset();   // as clear_color_pass
-    uint32_t nl; if (!clear_rp_prepare(-1, !(a & VK_IMAGE_ASPECT_STENCIL_BIT) || (cd->stencil_mask & 0xff) == 0xff, &nl) || !rp_start() || !P.key.depth) return;
+    uint32_t nl; if (!clear_rp_prepare(-1, !(a & VK_IMAGE_ASPECT_STENCIL_BIT) || (cd->stencil_mask & 0xff) == 0xff, &nl) || !P.key.depth) return;
     if (nl > 1 && P.layers < nl) RED_ONCE(172, "depth-stencil clear in a pass of %u layers, its view %u: the layers past the pass are not cleared", P.layers, nl);
     VkRect2D r = clear_rect(); if (!r.extent.width || !r.extent.height) return;
     uint32_t sm = (uint32_t)cd->stencil_mask & 0xff;
+    if (g_dyn_rend && !P.active && P.dvw && (!(a & VK_IMAGE_ASPECT_STENCIL_BIT) || sm == 0xff) && r.offset.x == 0 && r.offset.y == 0 && r.extent.width == P.w && r.extent.height == P.h) {
+        if (a & VK_IMAGE_ASPECT_DEPTH_BIT) { P.pend_dsval.depth = cd->depth; P.pend_dmask = 1; }
+        if (a & VK_IMAGE_ASPECT_STENCIL_BIT) { P.pend_dsval.stencil = (uint32_t)cd->stencil; P.pend_smask = 1; }
+        P.pend_rt = R.rt;
+        return;
+    }
+    if (!rp_start()) return;
     if (!(a & VK_IMAGE_ASPECT_STENCIL_BIT) || sm == 0xff) {
         VkClearAttachment at = {a, 0, {.depthStencil = {cd->depth, (uint32_t)cd->stencil}}};
         VkClearRect cr = clear_rect_layers(r); vkCmdClearAttachments(C->cb, 1, &at, 1, &cr); return;
     }
     if (P.layers > 1) RED_ONCE(171, "masked clear in a layered pass of %u layers: layer 0 alone is cleared", P.layers);
-    cpk_t k; memset(&k, 0, sizeof k); k.rp = P.rp; k.ncolor = P.key.ncolor; k.idx = 99; k.samples = P.key.samples; k.stencil_mask = sm; k.depth = (a & VK_IMAGE_ASPECT_DEPTH_BIT) != 0;
+    cpk_t k; memset(&k, 0, sizeof k); k.rp = P.rp; k.rk = P.key; k.ncolor = P.key.ncolor; k.idx = 99; k.samples = P.key.samples; k.stencil_mask = sm; k.depth = (a & VK_IMAGE_ASPECT_DEPTH_BIT) != 0;
     VkPipeline p = clear_pipe(&k); if (!p) return;
     float pc[5] = {0, 0, 0, 0, cd->depth};
     VkViewport vp = {0, 0, (float)P.w, (float)P.h, 0, 1};

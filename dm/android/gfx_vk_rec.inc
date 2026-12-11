@@ -19,7 +19,7 @@
 // DM_VK_RECORDER=1 (env.txt, or a game's android_defaults.txt): on. Off by default (the calls are made on the replay thread, as before) until more games and devices have run it
 #include <sched.h>
 enum { RQ_SIZE = 8u << 20 };   // about 25,000 records a frame of 30 to 200 bytes: several frames' worth
-enum { R_BEGINQ = 1, R_BEGINRP, R_BINDDS, R_BINDIB, R_BINDP, R_BINDVB, R_BLIT, R_CLRATT, R_CLRCOL, R_CLRDS, R_CPB2I, R_CPI, R_CPI2B, R_DISPATCH, R_DRAW, R_DRAWIDX, R_ENDQ, R_ENDRP,
+enum { R_BEGINQ = 1, R_BEGINRP, R_BEGINREND, R_BINDDS, R_BINDIB, R_BINDP, R_BINDVB, R_BLIT, R_CLRATT, R_CLRCOL, R_CLRDS, R_CPB2I, R_CPI, R_CPI2B, R_DISPATCH, R_DRAW, R_DRAWIDX, R_ENDQ, R_ENDRP, R_ENDREND,
        R_BARRIER, R_PUSH, R_RESETQ, R_RESOLVE, R_BLENDC, R_DBIAS, R_LINEW, R_SCISSOR, R_SCMASK, R_SREF, R_SWMASK, R_VIEWPORT, R_TS, R_BEGINCB, R_ENDCB, R_SUBMIT, R_WRAP, R_CPB, R_UPDDS, R_DRAWMESH, R_DISPIND, R_DRAWIDXIND, R_FILLB };
 typedef struct { uint32_t fn, n; VkCommandBuffer cb; } rq_hdr;   // n: the record's bytes, header included, a multiple of 16
 static uint8_t *g_rq;
@@ -83,6 +83,22 @@ static void rec_vkCmdBeginRenderPass(VkCommandBuffer cb, const VkRenderPassBegin
     if (!rec_on() || bi->pNext) { if (g_rq) { rec_drain(); g_rq_direct++; } vkCmdBeginRenderPass(cb, bi, c); return; }
     uint8_t *r = rq_take(R_BEGINRP, cb, sizeof(rq_hdr) + sizeof(a_beginrp) + bi->clearValueCount * sizeof(VkClearValue)), *d = r + sizeof(rq_hdr) + sizeof(a_beginrp);
     *(a_beginrp *)(void *)(r + sizeof(rq_hdr)) = (a_beginrp){*bi, c}; RQ_ARR(d, bi->pClearValues, bi->clearValueCount); rq_push(r);
+}
+typedef struct { VkRenderingInfoKHR ri; uint32_t has_d, has_s; } a_beginrend;
+static void rec_begin_rendering(VkCommandBuffer cb, const VkRenderingInfoKHR *ri) {
+    if (!rec_on() || ri->pNext) { if (g_rq) { rec_drain(); g_rq_direct++; } g_begin_rend(cb, ri); return; }
+    uint32_t hd = ri->pDepthAttachment != NULL, hs = ri->pStencilAttachment != NULL;
+    size_t sz = sizeof(rq_hdr) + sizeof(a_beginrend) + (size_t)(ri->colorAttachmentCount + hd + hs) * sizeof(VkRenderingAttachmentInfoKHR);
+    uint8_t *r = rq_take(R_BEGINREND, cb, sz), *d = r + sizeof(rq_hdr) + sizeof(a_beginrend);
+    *(a_beginrend *)(void *)(r + sizeof(rq_hdr)) = (a_beginrend){*ri, hd, hs};
+    RQ_ARR(d, ri->pColorAttachments, ri->colorAttachmentCount);
+    if (hd) RQ_ARR(d, ri->pDepthAttachment, 1);
+    if (hs) RQ_ARR(d, ri->pStencilAttachment, 1);
+    rq_push(r);
+}
+static void rec_end_rendering(VkCommandBuffer cb) {
+    if (!rec_on()) { g_end_rend(cb); return; }
+    rq_push(rq_take(R_ENDREND, cb, sizeof(rq_hdr)));
 }
 typedef struct { VkPipelineBindPoint bp; VkPipelineLayout l; uint32_t first, n, ndyn; } a_bindds;
 static void rec_vkCmdBindDescriptorSets(VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipelineLayout l, uint32_t first, uint32_t n, const VkDescriptorSet *s, uint32_t ndyn, const uint32_t *dyn) {
@@ -320,6 +336,11 @@ static void rq_make(const uint8_t *rec) {   // one record's call
     switch (h->fn) {
         case R_BEGINQ: { const a_beginq *a = (const void *)s; vkCmdBeginQuery(cb, a->p, a->q, a->f); break; }
         case R_BEGINRP: { const a_beginrp *a = (const void *)s; VkRenderPassBeginInfo bi = a->bi; bi.pClearValues = bi.clearValueCount ? (const VkClearValue *)(const void *)(s + sizeof *a) : NULL; vkCmdBeginRenderPass(cb, &bi, a->c); break; }
+        case R_BEGINREND: { const a_beginrend *a = (const void *)s; const uint8_t *p = s + sizeof *a; VkRenderingInfoKHR ri = a->ri;
+                            ri.pColorAttachments = ri.colorAttachmentCount ? RQ_GET(p, VkRenderingAttachmentInfoKHR, ri.colorAttachmentCount) : NULL;
+                            ri.pDepthAttachment = a->has_d ? RQ_GET(p, VkRenderingAttachmentInfoKHR, 1) : NULL;
+                            ri.pStencilAttachment = a->has_s ? RQ_GET(p, VkRenderingAttachmentInfoKHR, 1) : NULL;
+                            g_begin_rend(cb, &ri); break; }
         case R_BINDDS: { const a_bindds *a = (const void *)s; const uint8_t *p = s + sizeof *a; const VkDescriptorSet *ds = RQ_GET(p, VkDescriptorSet, a->n); const uint32_t *dy = RQ_GET(p, uint32_t, a->ndyn);
                          vkCmdBindDescriptorSets(cb, a->bp, a->l, a->first, a->n, ds, a->ndyn, a->ndyn ? dy : NULL); break; }
         case R_BINDIB: { const a_bindib *a = (const void *)s; vkCmdBindIndexBuffer(cb, a->b, a->o, a->t); break; }
@@ -344,6 +365,7 @@ static void rq_make(const uint8_t *rec) {   // one record's call
         case R_DRAWMESH: { const a_drawmesh *a = (const void *)s; g_draw_mesh(cb, a->x, a->y, a->z); break; }
         case R_ENDQ: { const a_endq *a = (const void *)s; vkCmdEndQuery(cb, a->p, a->q); break; }
         case R_ENDRP: vkCmdEndRenderPass(cb); break;
+        case R_ENDREND: g_end_rend(cb); break;
         case R_BARRIER: { const a_barrier *a = (const void *)s; const uint8_t *p = s + sizeof *a; const VkMemoryBarrier *m = RQ_GET(p, VkMemoryBarrier, a->nm);
                           const VkBufferMemoryBarrier *b = RQ_GET(p, VkBufferMemoryBarrier, a->nb); const VkImageMemoryBarrier *im = RQ_GET(p, VkImageMemoryBarrier, a->ni);
                           vkCmdPipelineBarrier(cb, a->ss, a->ds, a->df, a->nm, a->nm ? m : NULL, a->nb, a->nb ? b : NULL, a->ni, a->ni ? im : NULL); break; }

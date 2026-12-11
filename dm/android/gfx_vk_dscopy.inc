@@ -138,7 +138,7 @@ static int ds_copy_draw(vtex *s, vtex *d, unsigned sl, unsigned sz, unsigned dl,
 // depth clear of one pixel with vkCmdClearAttachments, or a draw with depth writes on and compare ALWAYS, even one that writes no pixel. So that first pass begins
 // with such a draw, of no pixels (a scissor of none), which leaves the image as it was. On Qualcomm's driver only (its driver ID, g_qcom_driver; not Turnip);
 // DM_VK_COPIED_DEPTH=0 (env.txt): off, =1: on any driver
-static VkShaderModule g_cdz_vs; static VkPipelineLayout g_cdz_pl; static nvn_hmap g_cdz_pipes = {.klen = sizeof(VkRenderPass)}; static uint64_t g_cdz_n;
+static VkShaderModule g_cdz_vs; static VkPipelineLayout g_cdz_pl; static nvn_hmap g_cdz_pipes = {.klen = sizeof(rp_key)}; static uint64_t g_cdz_n;
 static int cdz_on(void) {
     static int v = -1;
     if (v < 0) { const char *e = getenv("DM_VK_COPIED_DEPTH"); v = e && *e ? *e != '0' : g_qcom_driver;
@@ -146,7 +146,7 @@ static int cdz_on(void) {
     return v;
 }
 static VkPipeline cdz_pipe(void) {   // the draw's pipeline for the bound targets' pass: the copies' vertex shader, no fragment shader, no colour written, depth written with ALWAYS
-    VkPipeline p = nvn_hm_get(&g_cdz_pipes, &P.rp); if (p) return p;
+    VkPipeline p = nvn_hm_get(&g_cdz_pipes, &P.key); if (p) return p;
     static int failed; if (failed) return VK_NULL_HANDLE;
     if (!g_cdz_pl) {
         VkPipelineLayoutCreateInfo pl = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
@@ -164,11 +164,12 @@ static VkPipeline cdz_pipe(void) {   // the draw's pipeline for the bound target
     VkPipelineColorBlendStateCreateInfo cbs = {.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, .attachmentCount = P.key.ncolor, .pAttachments = cba};
     VkDynamicState dyn[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
     VkPipelineDynamicStateCreateInfo dy = {.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, .dynamicStateCount = 2, .pDynamicStates = dyn};
-    VkGraphicsPipelineCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .stageCount = 1, .pStages = &st, .pVertexInputState = &vi, .pInputAssemblyState = &ia,
+    VkPipelineRenderingCreateInfoKHR prci;
+    VkGraphicsPipelineCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .pNext = g_dyn_rend && !P.rp ? dr_pipe_info(&P.key, &prci) : NULL, .stageCount = 1, .pStages = &st, .pVertexInputState = &vi, .pInputAssemblyState = &ia,
                                        .pViewportState = &vp, .pRasterizationState = &rs, .pMultisampleState = &ms, .pDepthStencilState = &ds, .pColorBlendState = &cbs,
                                        .pDynamicState = &dy, .layout = g_cdz_pl, .renderPass = P.rp};
     if (vkCreateGraphicsPipelines(g_vk.dev, pcache(), 1, &ci, NULL, &p) != VK_SUCCESS) { RED_ONCE(189, "a render pass on a depth image a copy wrote: its draw's pipeline could not be made, so the pass is drawn as before"); return VK_NULL_HANDLE; }
-    nvn_hm_put(&g_cdz_pipes, &P.rp, p);
+    nvn_hm_put(&g_cdz_pipes, &P.key, p);
     return p;
 }
 // rp_start, in the pass just begun: the draw, when the pass's depth target was written by a copy since its last pass
