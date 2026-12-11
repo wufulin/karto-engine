@@ -20,7 +20,7 @@
 #include <sched.h>
 enum { RQ_SIZE = 8u << 20 };   // about 25,000 records a frame of 30 to 200 bytes: several frames' worth
 enum { R_BEGINQ = 1, R_BEGINRP, R_BEGINREND, R_BINDDS, R_BINDIB, R_BINDP, R_BINDVB, R_BLIT, R_CLRATT, R_CLRCOL, R_CLRDS, R_CPB2I, R_CPI, R_CPI2B, R_DISPATCH, R_DRAW, R_DRAWIDX, R_ENDQ, R_ENDRP, R_ENDREND,
-       R_BARRIER, R_PUSH, R_RESETQ, R_RESOLVE, R_BLENDC, R_DBIAS, R_LINEW, R_SCISSOR, R_SCMASK, R_SREF, R_SWMASK, R_VIEWPORT, R_TS, R_BEGINCB, R_ENDCB, R_SUBMIT, R_WRAP, R_CPB, R_UPDDS, R_DRAWMESH, R_DISPIND, R_DRAWIDXIND, R_FILLB };
+       R_BARRIER, R_PUSH, R_PUSHDESC, R_RESETQ, R_RESOLVE, R_BLENDC, R_DBIAS, R_LINEW, R_SCISSOR, R_SCMASK, R_SREF, R_SWMASK, R_VIEWPORT, R_TS, R_BEGINCB, R_ENDCB, R_SUBMIT, R_WRAP, R_CPB, R_UPDDS, R_DRAWMESH, R_DISPIND, R_DRAWIDXIND, R_FILLB };
 typedef struct { uint32_t fn, n; VkCommandBuffer cb; } rq_hdr;   // n: the record's bytes, header included, a multiple of 16
 static uint8_t *g_rq;
 static _Atomic uint64_t g_rq_w, g_rq_r;   // bytes written / made since the start (the ring offset is the count modulo RQ_SIZE)
@@ -32,11 +32,25 @@ static void *rq_thread(void *arg);
 static void hint_note(void);   // gfx_vk.c: the recorder is in the frame's performance hint session, with the threads it records for
 static void gpu_fault_log(VkResult r);   // gfx_vk.c: what VK_EXT_device_fault says of a lost device, once
 static VkResult submit_or_fence(VkCommandBuffer cb, VkFence f, const char *who);   // gfx_vk.c: a submission whose fence reaches the queue even when its work is refused
+// Per-game allowlist for DM_VK_RECORDER=auto (E2 P2.2): enabled by default only on E1-verified high-draw CPU-bound games; DM_VK_RECORDER=0|1 always overrides
+static int rec_allowlisted(void) {
+#ifdef DM_GAME_ID
+    static const char *const allow[] = {
+        "0100A3501946E000",   // OCTOPATH TRAVELER II (UE 4.27, ~2,040 draws/frame, E1 A/B-3 confirmed -15.6% reported frame work)
+    };
+    for (unsigned i = 0; i < sizeof allow / sizeof *allow; i++) if (!strcmp(DM_GAME_ID, allow[i])) return 1;
+#endif
+    return 0;
+}
 static int rec_on(void) {
     static int v = -1;
-    if (v < 0) { const char *e = getenv("DM_VK_RECORDER"); v = e && *e == '1';
-        if (v) { g_rq = malloc(RQ_SIZE); pthread_t t; if (!g_rq || pthread_create(&t, NULL, rq_thread, NULL)) { free(g_rq); g_rq = NULL; v = 0; LOG("[RED] [vk] DM_VK_RECORDER=1: the recorder thread could not start"); }
-                 else { pthread_detach(t); LOG("[vk] DM_VK_RECORDER=1: the vkCmd* calls are made on a recorder thread"); } } }
+    if (v < 0) { const char *e = getenv("DM_VK_RECORDER");
+        int auto_on = (!e || !*e || !strcmp(e, "auto")) && rec_allowlisted();
+        v = (e && *e == '1') || auto_on;
+        if (v) { g_rq = malloc(RQ_SIZE); pthread_t t; if (!g_rq || pthread_create(&t, NULL, rq_thread, NULL)) { free(g_rq); g_rq = NULL; v = 0; LOG("[RED] [vk] DM_VK_RECORDER: the recorder thread could not start"); }
+                 else { pthread_detach(t);
+                     if (auto_on) LOG("[vk] DM_VK_RECORDER=auto (allowlist match %s): the vkCmd* calls are made on a recorder thread (DM_VK_RECORDER=0: off)", DM_GAME_ID);
+                     else LOG("[vk] DM_VK_RECORDER=1: the vkCmd* calls are made on a recorder thread"); } } }
     return v;
 }
 static void rq_wake_c(void) { if (atomic_load(&g_rq_csleep)) { pthread_mutex_lock(&g_rq_mu); pthread_cond_signal(&g_rq_cdata); pthread_mutex_unlock(&g_rq_mu); } }
@@ -99,6 +113,16 @@ static void rec_begin_rendering(VkCommandBuffer cb, const VkRenderingInfoKHR *ri
 static void rec_end_rendering(VkCommandBuffer cb) {
     if (!rec_on()) { g_end_rend(cb); return; }
     rq_push(rq_take(R_ENDREND, cb, sizeof(rq_hdr)));
+}
+typedef struct { VkPipelineBindPoint bp; VkPipelineLayout pl; uint32_t set, n; } a_pushdesc;
+static void rec_push_desc_packed(VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipelineLayout pl, uint32_t set, uint32_t n, const uint8_t *packed, size_t sz) {
+    if (!n || !g_push_desc_fn) return;
+    g_pd_calls++;
+    if (!rec_on()) { VkWriteDescriptorSet w[RD_MAX]; rd_unpack(packed, n, w); g_push_desc_fn(cb, bp, pl, set, n, w); return; }
+    uint8_t *r = rq_take(R_PUSHDESC, cb, sizeof(rq_hdr) + sizeof(a_pushdesc) + sz);
+    *(a_pushdesc *)(void *)(r + sizeof(rq_hdr)) = (a_pushdesc){bp, pl, set, n};
+    memcpy(r + sizeof(rq_hdr) + sizeof(a_pushdesc), packed, sz);
+    rq_push(r);
 }
 typedef struct { VkPipelineBindPoint bp; VkPipelineLayout l; uint32_t first, n, ndyn; } a_bindds;
 static void rec_vkCmdBindDescriptorSets(VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipelineLayout l, uint32_t first, uint32_t n, const VkDescriptorSet *s, uint32_t ndyn, const uint32_t *dyn) {
@@ -370,6 +394,7 @@ static void rq_make(const uint8_t *rec) {   // one record's call
                           const VkBufferMemoryBarrier *b = RQ_GET(p, VkBufferMemoryBarrier, a->nb); const VkImageMemoryBarrier *im = RQ_GET(p, VkImageMemoryBarrier, a->ni);
                           vkCmdPipelineBarrier(cb, a->ss, a->ds, a->df, a->nm, a->nm ? m : NULL, a->nb, a->nb ? b : NULL, a->ni, a->ni ? im : NULL); break; }
         case R_PUSH: { const a_push *a = (const void *)s; vkCmdPushConstants(cb, a->l, a->st, a->off, a->n, s + sizeof *a); break; }
+        case R_PUSHDESC: { const a_pushdesc *a = (const void *)s; VkWriteDescriptorSet w[RD_MAX]; rd_unpack(s + sizeof *a, a->n, w); g_push_desc_fn(cb, a->bp, a->pl, a->set, a->n, w); break; }
         case R_RESETQ: { const a_resetq *a = (const void *)s; vkCmdResetQueryPool(cb, a->p, a->q, a->n); break; }
         case R_RESOLVE: { const a_resolve *a = (const void *)s; vkCmdResolveImage(cb, a->s, a->sl, a->d, a->dl, a->n, (const VkImageResolve *)(const void *)(s + sizeof *a)); break; }
         case R_BLENDC: { const a_blendc *a = (const void *)s; vkCmdSetBlendConstants(cb, a->c); break; }

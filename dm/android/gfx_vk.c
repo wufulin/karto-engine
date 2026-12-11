@@ -107,6 +107,9 @@ static int g_nonuni, g_null_desc;   // for the texture pool by ID (gfx_vk_pool.i
 static int g_dyn_rend, g_dr_unused;   // VK_KHR_dynamic_rendering enabled (DM_VK_DYNAMIC_RENDERING=0: off); VK_EXT_dynamic_rendering_unused_attachments enabled
 static PFN_vkCmdBeginRenderingKHR g_begin_rend; static PFN_vkCmdEndRenderingKHR g_end_rend;
 static uint64_t g_dr_passes, g_dr_clr_merged, g_dr_clr_flushed;
+static int g_push_desc; static uint32_t g_max_push_desc;   // VK_KHR_push_descriptor enabled (E2 P2.1; DM_VK_PUSH_DESC=0: off)
+static PFN_vkCmdPushDescriptorSetKHR g_push_desc_fn;
+static uint64_t g_pd_calls;
 static int g_pool_texn;   // the IDs of the game's texture pools in the host table (mtl_set_tex_pool_n, hle_nvn.c): the pool set's image count (gfx_vk_pool.inc)
 static vkb_ctx g_vk; static pthread_mutex_t g_vk_mu = PTHREAD_MUTEX_INITIALIZER; static _Atomic int g_vk_made; static int g_vk_ok;   // vkb; vkb_fallback makes it again
 #include "gfx_vk_floor.inc"   // DM_VK_GPU_FLOOR: a GPU clock floor through KGSL (the launcher's Keep the GPU clock up, off by default)
@@ -254,6 +257,16 @@ static int vk_try(char *why, size_t nwhy) {
     int dr_want = 0, dr_unused_ext = 0;
     { const char *e = getenv("DM_VK_DYNAMIC_RENDERING"); int en_dr = !(e && *e == '0');
       if (en_dr && has_ext(de, nd, "VK_KHR_dynamic_rendering")) { dr_want = 1; dr_unused_ext = has_ext(de, nd, "VK_EXT_dynamic_rendering_unused_attachments"); } }
+    // VK_KHR_push_descriptor (E2 P2.1): inline push descriptors for the hottest stage per pipeline layout (FS preferred, else VS; CS set 0). DM_VK_PUSH_DESC=0: off (also off when DM_VK_SET_REUSE=1 uses dynamic UBOs)
+    int pd_want = 0; uint32_t pd_max = 0;
+    { const char *e = getenv("DM_VK_PUSH_DESC"), *sr = getenv("DM_VK_SET_REUSE");
+      int en_pd = !(e && *e == '0') && !(sr && *sr == '1');
+      if (en_pd && has_ext(de, nd, "VK_KHR_push_descriptor")) {
+          VkPhysicalDevicePushDescriptorPropertiesKHR pdp = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PUSH_DESCRIPTOR_PROPERTIES_KHR};
+          VkPhysicalDeviceProperties2 p2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &pdp};
+          vkGetPhysicalDeviceProperties2(g_vk.pd, &p2);
+          if (pdp.maxPushDescriptors >= 8) { pd_want = 1; pd_max = pdp.maxPushDescriptors; dext[nde++] = "VK_KHR_push_descriptor"; }
+      } }
     int gm = gm_want(de, nd);   // raw global memory (gfx_vk_gmem.inc): asked for only with DM_VK_RAW_GMEM=1
     int dix = has_ext(de, nd, "VK_EXT_descriptor_indexing"), gmdi = gm && (dix || VK_API_VERSION_MINOR(g_vk.props.apiVersion) >= 2 || VK_API_VERSION_MAJOR(g_vk.props.apiVersion) > 1);   // its descriptor array's features
     free(de);
@@ -345,6 +358,14 @@ static int vk_try(char *why, size_t nwhy) {
         else LOG("[RED] [vk] VK_KHR_dynamic_rendering enabled but entry points missing: falling back to VkRenderPass");
     }
     LOG("[vk] dynamic rendering: %s", g_dyn_rend ? (g_dr_unused ? "on (VK_KHR_dynamic_rendering + unused_attachments; DM_VK_DYNAMIC_RENDERING=0: off)" : "on (VK_KHR_dynamic_rendering; DM_VK_DYNAMIC_RENDERING=0: off)") : "off (legacy VkRenderPass)");
+    g_push_desc = 0; g_max_push_desc = 0; g_push_desc_fn = NULL;
+    if (pd_want) {
+        g_push_desc_fn = (PFN_vkCmdPushDescriptorSetKHR)vkGetDeviceProcAddr(g_vk.dev, "vkCmdPushDescriptorSetKHR");
+        if (g_push_desc_fn) { g_push_desc = 1; g_max_push_desc = pd_max; }
+        else LOG("[RED] [vk] VK_KHR_push_descriptor enabled but vkCmdPushDescriptorSetKHR missing: falling back to descriptor sets");
+    }
+    LOG("[vk] push descriptors: %s", g_push_desc ? "on (VK_KHR_push_descriptor; DM_VK_PUSH_DESC=0: off)" : "off (descriptor sets)");
+    if (g_push_desc) LOG("[vk] push descriptors limit: maxPushDescriptors %u", g_max_push_desc);
     LOG("[vk] shader modules: %s", g_smid ? "made only for a pipeline the driver's cache does not have, which takes their identifiers (VK_EXT_shader_module_identifier; DM_VK_MODULE_ID=0: made at once)" : "made as each shader loads");
     if (gm) gm_device_made();
     if (pstats) ps_device_made();
@@ -447,7 +468,7 @@ typedef struct { uint64_t src, dst, n; uint32_t value; int fill; } cop_t;   // a
 // One chunk's descriptor sets of one set layout (a shader's dsl or dsl_tf; gfx_vk_draw.inc ds_get): s[0, used) handed out while the chunk records, s[used, n) free again
 typedef struct ds_list { VkDescriptorSet *s; int n, used, cap; } ds_list;
 typedef struct { const void *mem; size_t bytes; VkFormat fmt; uint32_t ep; VkBufferView v; } tbv_ent;
-enum { CR_MAX = 1280, TBV_CH_MAX = 64 };   // a chunk's breadcrumbs (crumb): its passes, draws and dispatches, the last 1280 kept: a chunk of DM_VK_MID_DRAWS=512 (Breath of the Wild) with a pass each, and its
+enum { CR_MAX = 1280, TBV_CH_MAX = 128 };   // a chunk's breadcrumbs (crumb): its passes, draws and dispatches, the last 1280 kept: a chunk of DM_VK_MID_DRAWS=512 (Breath of the Wild) with a pass each, and its
                          // dispatches (160 kept only the last 160 of such a chunk, which could leave out the draw that hung). About 40 KB a chunk
 typedef struct chunk {
     VkCommandPool pool; VkCommandBuffer cb; VkFence fence; int open, busy, ts, ndraw, held; uint64_t seq, nvn_fence, hold;
@@ -653,6 +674,7 @@ static VkCommandBuffer cb(void) {
 // Every transfer / clear is ordered after everything before it (the images stay in GENERAL; one full barrier between operations; a chunk also ends with one, which
 // orders it before every later submission on the queue)
 static uint32_t g_ep = 1;   // full barriers recorded (cb_barrier): what draws did to a copy in place is kept by this epoch (wb_live.h)
+static uint32_t g_cpu_wr_ep = 1;   // guest-memory CPU writes within a chunk (mtl_sub_copy/fill, OP_UPDATE_UB): invalidates same-chunk read-only tbuf_view cache without flushing on GPU pass barriers
 static void cb_barrier(void) {
     if (!C || !C->open) return;
     g_ep++;
@@ -2663,8 +2685,8 @@ static int cop_add(uint64_t src, uint64_t dst, uint64_t n, uint32_t value, int f
     C->cop[C->ncop++] = (cop_t){src, dst, n, value, fill};
     return 1;
 }
-void mtl_sub_copy(uint64_t src, uint64_t dst, uint64_t n) { if (!n || cop_add(src, dst, n, 0, 0)) return; mem_view(src, n, dst, n); memmove((void *)dst, (const void *)src, n); g_ep++; }
-void mtl_sub_fill(uint64_t dst, uint64_t n, uint32_t value) { if (cop_add(0, dst, n, value, 1) || gm_fill_gpu(dst, n, value)) return; mem_view(0, 0, dst, n); uint8_t *d = (uint8_t *)dst; for (uint64_t i = 0; i + 4 <= n; i += 4) memcpy(d + i, &value, 4); g_ep++; }
+void mtl_sub_copy(uint64_t src, uint64_t dst, uint64_t n) { if (!n || cop_add(src, dst, n, 0, 0)) return; mem_view(src, n, dst, n); memmove((void *)dst, (const void *)src, n); g_ep++; g_cpu_wr_ep++; }
+void mtl_sub_fill(uint64_t dst, uint64_t n, uint32_t value) { if (cop_add(0, dst, n, value, 1) || gm_fill_gpu(dst, n, value)) return; mem_view(0, 0, dst, n); uint8_t *d = (uint8_t *)dst; for (uint64_t i = 0; i + 4 <= n; i += 4) memcpy(d + i, &value, 4); g_ep++; g_cpu_wr_ep++; }
 // q0: the fence of the submission it ends (nvn_queue.inc ends a continuation at each signal), for the queue scheduler's event ordering (nvn_event_publish_gpu)
 void mtl_sub_event(volatile uint32_t *val, uint32_t mode, uint32_t v) { post((post_op){1, val, mode, v, 0, 0, atomic_load(&g_fence) + 1, 0}); }
 void mtl_sub_counter(uint64_t addr, uint32_t type) { post((post_op){2, NULL, 0, 0, addr, type}); }
@@ -2752,7 +2774,7 @@ void mtl_exec(const uint8_t *p) {
             case OP_FENCE_SYNC: { sync_t *s; memcpy(&s, a, 8); s->fence = atomic_load(&g_fence) + 1; s->fenced = 1; break; }
             case OP_CLEAR_BUF: { const p_clear_buf *c = (const p_clear_buf *)a; mtl_sub_fill(c->addr, c->size, c->value); break; }
             case OP_COPY_B2B: { uint64_t s, d, n; memcpy(&s, a, 8); memcpy(&d, a + 8, 8); memcpy(&n, a + 16, 8); mtl_sub_copy(s, d, n); break; }
-            case OP_UPDATE_UB: { uint64_t d, n; memcpy(&d, a, 8); memcpy(&n, a + 8, 8); mem_view(0, 0, d, n); if (n) memcpy((void *)d, a + 16, n); break; }
+            case OP_UPDATE_UB: { uint64_t d, n; memcpy(&d, a, 8); memcpy(&n, a + 8, 8); mem_view(0, 0, d, n); if (n) { memcpy((void *)d, a + 16, n); g_cpu_wr_ep++; } break; }
             case OP_COPY_STRIDE: { const p_copy_stride *c = (const p_copy_stride *)a; if (c->image) S.img = c->stride; else S.row = c->stride; break; }
             case OP_COPY_B2T: case OP_COPY_T2B: {   // the command buffer's copy strides travel in the record (nvn_obj.h copy_strides); none: tightly packed
                 const p_copy_strides *cs = copy_strides(a, h.size); S.row = cs ? cs->row : 0; S.img = cs ? cs->image : 0;
@@ -3165,6 +3187,8 @@ void mtl_mem_stat(unsigned long long frame, unsigned long long mb) { LOG("[vk] f
     LOG("[vk] render passes with every layer of their targets attached (a draw writes the layer): %llu (cumulative; gfx_vk_draw.inc rp_prepare_)", (unsigned long long)g_layered_passes);
     if (g_dyn_rend) LOG("[vk] dynamic rendering: %llu passes begun, %llu clears coalesced into LOAD_OP_CLEAR, %llu clear-only passes flushed (cumulative; DM_VK_DYNAMIC_RENDERING)",
                         (unsigned long long)g_dr_passes, (unsigned long long)g_dr_clr_merged, (unsigned long long)g_dr_clr_flushed);
+    if (g_push_desc) LOG("[vk] push descriptors: %llu vkCmdPushDescriptorSetKHR calls (cumulative; maxPushDescriptors %u, DM_VK_PUSH_DESC)",
+                         (unsigned long long)g_pd_calls, g_max_push_desc);
     LOG("[vk] indirect dispatches on the GPU's arguments whose shader reads no group count (no copy into its c0 bank, DM_VK_IND_CDIM): %llu, %llu of them after no barrier; compute shaders that read none: %llu (cumulative)", (unsigned long long)g_ind_nocpy, (unsigned long long)g_ind_nocpy_free, (unsigned long long)g_cdim_no);
     LOG("[vk] compute dispatches: %llu with no barrier before them, %llu after a barrier of the game's, %llu after a command of another kind (a full barrier), %llu runs closed by a later command (cumulative; %s)",
         (unsigned long long)g_cs_free, (unsigned long long)g_cs_gbarred, (unsigned long long)g_cs_first, (unsigned long long)g_cs_closed, cs_game() ? "ordered by the game's barriers, DM_VK_CS_BARRIER" : "DM_VK_CS_BARRIER=full");

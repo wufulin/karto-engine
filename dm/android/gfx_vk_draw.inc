@@ -135,7 +135,8 @@ typedef struct {
     uint8_t nost;   // its mod and modz have no memory writes (spv_nostore.h): its rasterized draws have the fragment form make them first (vsw_pre)
     uint32_t tf_stride[4]; VkDescriptorSetLayout dsl_tf;
     int ncb, nsb, ntx, nim; rb_cbuf cb[CB_MAX]; rb_sbuf sb[16]; rb_tex tx[64], im[16];
-    VkDescriptorSetLayout dsl;
+    VkDescriptorSetLayout dsl, dsl_push;
+    uint8_t can_push;   // VK_KHR_push_descriptor eligible (E2 P2.1: !ndyn, !modvsf, total descriptors <= g_max_push_desc)
     char vin[16];   // vertex inputs' types: 'f' float, 'u' uint, 's' int (res.json "vin")
     int vid;   // a vertex shader reading gl_VertexIndex: its draws keep their vertex numbers (bind_vbufs lo 0)
     uint32_t io_in, io_out;   // the locations of its user-defined inputs and outputs (bit n: location n)
@@ -1012,6 +1013,17 @@ static vshader *sh_get(const char *key) {
     VkDescriptorSetLayoutCreateInfo lc = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = nb, .pBindings = b};
     if (vkCreateDescriptorSetLayout(g_vk.dev, &lc, NULL, &s->dsl) != VK_SUCCESS) { LOG("[RED] [vk] descriptor layout of shader %s failed", s->key); return NULL; }
     for (uint32_t i = 0; i < nb; i++) s->ndesc += b[i].descriptorCount > TEX_ARR_MAX ? TEX_ARR_MAX : b[i].descriptorCount;
+    if (g_push_desc && !s->ndyn && !s->modvsf && (s->stage == SH_PS || s->stage == SH_VS || s->stage == SH_CS) && (s->set & 3) <= 1 && nb > 0 && nb <= RD_MAX) {
+        uint32_t tot = 0; int ok_pd = 1;
+        for (uint32_t i = 0; i < nb; i++) {
+            if (b[i].descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC || b[i].descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC || !rd_elem(b[i].descriptorType)) { ok_pd = 0; break; }
+            tot += b[i].descriptorCount;
+        }
+        if (ok_pd && tot <= g_max_push_desc) {
+            VkDescriptorSetLayoutCreateInfo plc = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR, .bindingCount = nb, .pBindings = b};
+            if (vkCreateDescriptorSetLayout(g_vk.dev, &plc, NULL, &s->dsl_push) == VK_SUCCESS) s->can_push = 1;
+        }
+    }
     if (!ds_fits(b, nb)) { s->dsbig |= 1; g_ds_toobig++;
         uint32_t big = 0; for (uint32_t i = 0; i < nb; i++) if (b[i].descriptorCount > big) big = b[i].descriptorCount;
         static int n; if (n++ < 4) LOG("[RED] [vk] shader %s: one descriptor set of its layout is larger than a whole pool (an array of %u elements): its draws are dropped", s->key, big); }
@@ -2127,7 +2139,7 @@ static const struct { const char *n; size_t o, s; } PK_F[] = {{"z", offsetof(pip
     {"topo", offsetof(pipe_key, topo), 1}, {"restart", offsetof(pipe_key, restart), 1}, {"depth_clamp", offsetof(pipe_key, depth_clamp), 1}, {"ll", offsetof(pipe_key, ll), 1},
     {"color", offsetof(pipe_key, color), sizeof(color_st)}, {"chmask", offsetof(pipe_key, chmask), sizeof(chmask_st)}, {"blend", offsetof(pipe_key, blend), sizeof(((pipe_key *)0)->blend)},
     {"ms", offsetof(pipe_key, ms), sizeof(ms_st)}, {"poly", offsetof(pipe_key, poly), sizeof(poly_st)}, {"ds", offsetof(pipe_key, ds), sizeof(ds_st)}};
-typedef struct { VkPipeline p; VkPipelineLayout pl; int alpha; VkShaderStageFlags lbpc; uint64_t heavy, last, seq; int ev; } pipe_t;   // alpha: the fragment module is spv_alpha.h's, and the draw sets its reference (a push
+typedef struct { VkPipeline p; VkPipelineLayout pl; int alpha; VkShaderStageFlags lbpc; uint64_t heavy, last, seq; int ev; int8_t push_i; } pipe_t;   // alpha: the fragment module is spv_alpha.h's, and the draw sets its reference (a push
                                                                                               // constant); lbpc: the stages whose modules read the layer base (spv_fit_lbase), which the draw sets;
                                                                                               // heavy: its scratch block's bytes, last, seq: the present and the chunk of its last bind, ev: destroyed unbound (gfx_vk_pheavy.inc)
 static uint64_t g_ph_back[2], g_ph_list, g_ph_list_bytes;   // pipelines with scratch blocks made again after being destroyed unbound (graphics, compute); the start-up list's not kept, their blocks (gfx_vk_pheavy.inc)
@@ -2423,8 +2435,13 @@ static VkResult pipe_make(const pipe_key *k, pipe_t *pp, uint32_t *ons, uint32_t
     VkDescriptorSetLayout sets[SPV_NOPTR_SET + 1] = {g_empty_dsl, g_empty_dsl, g_empty_dsl, g_empty_dsl, g_empty_dsl, g_empty_dsl}; uint32_t nset = 1; int gmnp = 0;
     VkPipelineShaderStageCreateInfo st[4]; lmod *lms[4]; uint32_t ns = 0; VkSpecializationInfo psi; memset(&psi, 0, sizeof psi);
     VkSpecializationMapEntry pme[1]; uint32_t psv = 0; const vshader *pspec = NULL;
+    int push_i = -1;
+    if (g_push_desc && k->tf == 0) {
+        if (k->sh[1] && k->sh[1]->can_push && k->sh[1]->dsl_push) push_i = 1;
+        else if (k->sh[0] && k->sh[0]->can_push && k->sh[0]->dsl_push) push_i = 0;
+    }
     for (int i = 0; i < 4; i++) { vshader *s = k->sh[i]; if (!s) continue;
-        sets[s->set & 3] = k->tf == 1 ? s->dsl_tf : s->dsl; if ((uint32_t)(s->set & 3) + 1 > nset) nset = (uint32_t)(s->set & 3) + 1;
+        sets[s->set & 3] = i == push_i ? s->dsl_push : (k->tf == 1 ? s->dsl_tf : s->dsl); if ((uint32_t)(s->set & 3) + 1 > nset) nset = (uint32_t)(s->set & 3) + 1;
         lmod *mod = k->tf == 1 ? s->modtf : k->tf == 3 && s->stage == SH_VS ? s->modvsp : (s->stage == SH_VS || s->stage == SH_MS) && k->z && s->modz ? s->modz : s->mod;
         if (s->stage == SH_PS) { int alpha = 0; mod = pipe_ps_mod(k, s, &alpha);   // the alpha test (spv_alpha.h) and unwritten inputs (spv_drop_inputs)
             if (alpha) {   // the variant's function, by SpecId (spv_alpha.h decorates it 0); the reference arrives in a push constant
@@ -2450,9 +2467,10 @@ static VkResult pipe_make(const pipe_key *k, pipe_t *pp, uint32_t *ons, uint32_t
                                    : (VkPushConstantRange){VK_SHADER_STAGE_FRAGMENT_BIT, 0, 4};   // the alpha test's reference (spv_alpha.h); unused by shaders that do not declare it
     VkShaderStageFlags lbpc = mesh || k->tf == 3 ? 0 : (k->sh[0] && k->sh[0]->lbpc ? VK_SHADER_STAGE_VERTEX_BIT : 0) | (k->sh[1] && k->sh[1]->lbpc ? VK_SHADER_STAGE_FRAGMENT_BIT : 0);
     VkPushConstantRange pcrs[2] = {pcr, {lbpc, SPV_LBASE_PC, 4}};   // [1]: the layer base the modules of those stages read (spv_fit_lbase); only then
+    if (g_push_desc && nset < 2) nset = 2;   // Mali v1.r54p1 bug: vkCmdPushDescriptorSetKHR(set=1) after pushing set=0 with setLayoutCount==1 derefs prev_layout->sets[1] (NULL+0x5c); padding set 1 with g_empty_dsl avoids it
     VkPipelineLayoutCreateInfo lc = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = nset, .pSetLayouts = sets, .pushConstantRangeCount = lbpc ? 2u : 1u, .pPushConstantRanges = pcrs};
     if (vkCreatePipelineLayout(g_vk.dev, &lc, NULL, &pp->pl) != VK_SUCCESS) return VK_ERROR_INITIALIZATION_FAILED;
-    pp->alpha = pspec != NULL; pp->lbpc = lbpc;
+    pp->alpha = pspec != NULL; pp->lbpc = lbpc; pp->push_i = (int8_t)push_i;
     VkVertexInputBindingDescription vb[32]; VkVertexInputAttributeDescription va[16]; VkVertexInputBindingDivisorDescriptionEXT vd[32]; uint32_t nvd = 0; uint32_t nvb = 0, nva = 0; uint32_t used = 0;
     for (int i = 0; i < 16; i++) {
         va_st a; memcpy(&a, &k->attr[i], 4);
@@ -3173,9 +3191,9 @@ static VkBufferView tbuf_view(const tex_t *t, int write, int cs) {   // cs: a di
                 if (pv) { g_tbuf_hit_gc++; return pv; }
             }
         }
-        // L2: same-chunk read-only reuse within current barrier/copy epoch
+        // L2: same-chunk read-only reuse within current CPU-write epoch (unaffected by GPU pass barriers)
         for (int i = C->ntbv - 1; i >= 0; i--) {
-            if (C->tbv[i].mem == t->mem && C->tbv[i].bytes == bytes && C->tbv[i].fmt == f && C->tbv[i].ep == g_ep) { g_tbuf_hit_ch++; return C->tbv[i].v; }
+            if (C->tbv[i].mem == t->mem && C->tbv[i].bytes == bytes && C->tbv[i].fmt == f && C->tbv[i].ep == g_cpu_wr_ep) { g_tbuf_hit_ch++; return C->tbv[i].v; }
         }
         uint8_t *d = ar_alloc(bytes, &b, &off); if (!d) return VK_NULL_HANDLE;
         if (inpool) memcpy(d, t->mem, bytes); else { memset(d, 0, bytes); RED_ONCE(103, "buffer texture outside every memory pool: reads 0"); }
@@ -3192,7 +3210,7 @@ static VkBufferView tbuf_view(const tex_t *t, int write, int cs) {   // cs: a di
     if (C->nbv == C->cbv) { C->cbv = C->cbv ? 2 * C->cbv : 64; C->bv = realloc(C->bv, C->cbv * sizeof *C->bv); }
     C->bv[C->nbv++] = v;
     g_tbuf_miss++;
-    if (can_ch_cache && C->ntbv < TBV_CH_MAX) C->tbv[C->ntbv++] = (tbv_ent){t->mem, bytes, f, g_ep, v};
+    if (can_ch_cache && C->ntbv < TBV_CH_MAX) C->tbv[C->ntbv++] = (tbv_ent){t->mem, bytes, f, g_cpu_wr_ep, v};
     return v;
 }
 // a storage image view of a texture: its own image (created with storage usage for NVN_TEXTURE_FLAGS_IMAGE, or given it when first bound to an image slot: vt_storage_up), at the view's level and layers
@@ -3528,11 +3546,15 @@ static void c0m_note(c0m_t *m, int nst, uint32_t base_inst, size_t n, VkBuffer b
     m->seq = C ? C->seq : 0; m->base = c_bases[nst]; m->binst = base_inst; m->n = n; m->b = b; m->off = off;
     for (int r = 0; r < 16; r++) { m->sb[r][0] = D.ssbo[nst][r].addr; m->sb[r][1] = D.ssbo[nst][r].size; }
 }
+static uint8_t *g_push_buf; static size_t g_push_cap, g_push_sz; static uint32_t g_push_nw;   // packed VkWriteDescriptorSet for the single push-descriptor stage of the current draw/dispatch
+static void push_desc_emit(VkCommandBuffer c, VkPipelineBindPoint bp, VkPipelineLayout pl, uint32_t set) {
+    if (g_push_nw) rec_push_desc_packed(c, bp, pl, set, g_push_nw, g_push_buf, g_push_sz);
+}
 static int stage_set(vshader *s, int tf, VkDescriptorSet *pset, uint32_t *dyn, const prog_t *pr, int prog_stage, uint32_t base_inst, uint64_t dseq) {
     g_alias_key = s->key;
     int bcs = s->stage == SH_CS && bc_on(); if (bcs) { g_bc_dn = 0; g_bc_desc[0] = 0; }   // the bindings text of a dispatch's breadcrumb (gfx_vk_bc.inc)
     int nst = nvn_stage_of(s->stage);
-    VkDescriptorSet set = VK_NULL_HANDLE; *pset = VK_NULL_HANDLE;   // the writes name their set once it is known (below)
+    VkDescriptorSet set = VK_NULL_HANDLE; if (pset) *pset = VK_NULL_HANDLE;   // pset == NULL: pack directly for VK_KHR_push_descriptor (no ds_get / vkUpdateDescriptorSets)
     // one write per binding; every element of an array is written (an unwritten descriptor is undefined)
     VkWriteDescriptorSet wr[1 + CB_MAX + 16 + 64 + 16 + 1]; VkDescriptorBufferInfo bi[1 + CB_MAX + 16 + 1]; VkDescriptorImageInfo *ii; VkBufferView *bvs; uint32_t nw = 0, nbi = 0, nii = 0, nbv = 0;
     uint8_t c2buf[C2_SIZE]; const uint8_t *c2 = c2_bank(nst, c2buf);   // NULL: handle words read with c2_word, the whole bank made only for a c2 constant buffer (below)
@@ -3671,6 +3693,7 @@ static int stage_set(vshader *s, int tf, VkDescriptorSet *pset, uint32_t *dyn, c
            ii = g_ii; bvs = g_bvs; }   // (no early return past here but ds_moved's below, which frees them)
     const tc_stage *tc = NULL; int ci = 0;   // the elements stage_textures resolved (tex_once), taken once
     if (tex_once()) { tc_stage *c = &g_tc[tc_slot(s->stage)]; if (c->s == s) tc = c; c->s = NULL; }
+    if (s->ntx || s->nim) {
     pthread_mutex_lock(&g_reg_mu);
     for (int i = 0; i < s->ntx; i++) {
         const rb_tex *t = &s->tx[i]; int cnt = t->array > 1 ? (t->array > TEX_ARR_MAX ? TEX_ARR_MAX : t->array) : 1;
@@ -3750,6 +3773,7 @@ static int stage_set(vshader *s, int tf, VkDescriptorSet *pset, uint32_t *dyn, c
         else { wr[nw++] = (VkWriteDescriptorSet){VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, set, (uint32_t)t->binding, 0, (uint32_t)cnt, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &ii[nii], NULL, NULL}; nii += cnt; }
     }
     pthread_mutex_unlock(&g_reg_mu);
+    }
     // a vt_get above synced and closed the draw's chunk (ds_moved): the sets of its earlier stages came from that chunk, whose completion may have handed them out again or
     // reset its pools (past g_ds_cap: the sets freed), so nothing is taken or written; the caller takes every stage's again from the chunk recorded now. Nothing past here
     // closes a chunk (ds_get only takes cur(), the chunk dseq names)
@@ -3757,6 +3781,16 @@ static int stage_set(vshader *s, int tf, VkDescriptorSet *pset, uint32_t *dyn, c
     if (g_ds_stats) {   // every descriptor of the layout written (binding 0 only where it is used): a set handed out again (ds_get) must keep none of an earlier draw's
         uint32_t nd = 0; for (uint32_t i = 0; i < nw; i++) nd += wr[i].descriptorCount;
         g_ds_checked++; if (nd + (s->b0 || !support_skip() ? 0u : 1u) != s->ndesc && g_ds_short++ < 16) LOG("[RED] [vk] shader %s: its descriptor set written with %u of its layout's %u descriptors", s->key, nd, s->ndesc); }
+    if (!pset) {   // VK_KHR_push_descriptor path (E2 P2.1): pack writes for vkCmdPushDescriptorSetKHR, skip ds_get & vkUpdateDescriptorSets
+        if (!nw) { g_push_nw = 0; g_push_sz = 0; if (own) { free(ii); free(bvs); } return 1; }
+        for (uint32_t i = 0; i < nw; i++) wr[i].dstSet = VK_NULL_HANDLE;
+        size_t sz = rd_size(nw, wr);
+        if (!sz) { if (own) { free(ii); free(bvs); } return 0; }
+        if (sz > g_push_cap) { size_t nc = sz > 4096 ? sz : 4096; uint8_t *nb = realloc(g_push_buf, nc); if (!nb) { if (own) { free(ii); free(bvs); } return 0; } g_push_buf = nb; g_push_cap = nc; }
+        rd_pack(g_push_buf, nw, wr); g_push_nw = nw; g_push_sz = sz;
+        if (own) { free(ii); free(bvs); }
+        return 1;
+    }
     // the chunk dseq names, still recorded: with DM_VK_SET_RECYCLE=0 ds_moved is always 0, and a sync inside stage_set may have closed it (C NULL, or another chunk)
     int hit = 0; sr_ent *e = !tf && set_reuse() && C && C->seq == dseq ? sr_find(s->dsl, wr, nw, &hit) : NULL;
     if (hit) { *pset = e->set; g_sr_hit++; if (own) { free(ii); free(bvs); } return 1; }
@@ -4407,7 +4441,7 @@ static int vk_draw_(const p_draw *dw, const p_draw_idx *di) {
         int i = 0; g_bind_bad = 0;
         if (!cur()) { g_drop[3]++; return 0; }
         uint64_t dseq = C->seq;   // the chunk the sets come from (one: only a sync inside stage_set closes a chunk, and that stage_set then fails)
-        for (; i < 4; i++) if (k.sh[i] && !stage_set(k.sh[i], 0, &sets[i], dyn[i], pprog[i], pst[i], base_inst, dseq)) break;
+        for (; i < 4; i++) if (k.sh[i] && !stage_set(k.sh[i], 0, i == pp->push_i ? NULL : &sets[i], dyn[i], pprog[i], pst[i], base_inst, dseq)) break;
         if (i == 4) break;
         if (!ds_moved(dseq) || ds_again(t, 0)) { g_drop[3]++; return 0; }
     }
@@ -4421,7 +4455,10 @@ static int vk_draw_(const p_draw *dw, const p_draw_idx *di) {
     bf_pipeline(c, pp->p);   // binds the command buffer already holds are left out (bf_*)
     if (pp->alpha) vkCmdPushConstants(c, pp->pl, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof D.alpha_ref, &D.alpha_ref);   // the alpha test's reference, data rather than a key (spv_alpha.h)
     if (pp->lbpc) { int32_t b0 = 0; vkCmdPushConstants(c, pp->pl, pp->lbpc, SPV_LBASE_PC, 4, &b0); }   // the layer base: none (spv_fit_lbase)
-    for (int i = 0; i < 4; i++) if (k.sh[i]) vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_GRAPHICS, pp->pl, (uint32_t)(k.sh[i]->set & 3), 1, &sets[i], k.sh[i]->ndyn, dyn[i]);
+    for (int i = 0; i < 4; i++) if (k.sh[i]) {
+        if (i == pp->push_i) push_desc_emit(c, VK_PIPELINE_BIND_POINT_GRAPHICS, pp->pl, (uint32_t)(k.sh[i]->set & 3));
+        else vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_GRAPHICS, pp->pl, (uint32_t)(k.sh[i]->set & 3), 1, &sets[i], k.sh[i]->ndyn, dyn[i]);
+    }
     if (pool && !pool_bind(c, VK_PIPELINE_BIND_POINT_GRAPHICS, pp->pl)) { g_drop[3]++; return 0; }
     if (g_gm_np) { int gm = 0; for (int i = 0; i < 4; i++) gm |= k.sh[i] && k.sh[i]->gm; if (gm) gm_np_bind(c, VK_PIPELINE_BIND_POINT_GRAPHICS, pp->pl); }   // (gfx_vk_gmem_noptr.inc)
     VkViewport v; VkRect2D sc; draw_dyn_state(c, &v, &sc, rd);
@@ -4518,7 +4555,7 @@ static int vk_draw_(const p_draw *dw, const p_draw_idx *di) {
 }
 
 // ---------------- Compute ----------------
-typedef struct { VkPipeline p; VkPipelineLayout pl; uint64_t heavy, last, seq; int ev; } cpipe_t;   // heavy, last, seq, ev: as pipe_t's (gfx_vk_pheavy.inc)
+typedef struct { VkPipeline p; VkPipelineLayout pl; uint64_t heavy, last, seq; int ev; uint8_t push; } cpipe_t;   // heavy, last, seq, ev: as pipe_t's (gfx_vk_pheavy.inc)
 static nvn_hmap g_cpipes = {.klen = 8};
 static uint64_t g_dispatches;
 static cpipe_t *cpipe_make(vshader *s, cpipe_t *cp, lmod **mod);
@@ -4546,11 +4583,13 @@ static cpipe_t *cpipe_make(vshader *s, cpipe_t *cp, lmod **mod) {
     const char *pbk[4] = {s->key, NULL, NULL, NULL};
     pk_guard(); if (pgd_skipped('c', pbk)) return NULL;   // its build crashed an earlier start (kept with no pipeline: not tried again)
     if (!g_empty_dsl) { VkDescriptorSetLayoutCreateInfo ec = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO}; vkCreateDescriptorSetLayout(g_vk.dev, &ec, NULL, &g_empty_dsl); }
-    VkDescriptorSetLayout sl[SPV_NOPTR_SET + 1] = {s->dsl, g_empty_dsl, g_empty_dsl, g_empty_dsl, s->pool ? g_pool_dsl : g_empty_dsl, g_empty_dsl};   // the pool set after empty ones (gfx_vk_pool.inc)
+    int use_pd = g_push_desc && s->can_push && s->dsl_push != VK_NULL_HANDLE;
+    VkDescriptorSetLayout sl[SPV_NOPTR_SET + 1] = {use_pd ? s->dsl_push : s->dsl, g_empty_dsl, g_empty_dsl, g_empty_dsl, s->pool ? g_pool_dsl : g_empty_dsl, g_empty_dsl};   // the pool set after empty ones (gfx_vk_pool.inc)
     uint32_t nsl = s->pool ? POOL_SET + 1 : 1;
     if (s->gm && g_gm_np && !gm_np_layout(sl, &nsl, g_empty_dsl)) return NULL;   // raw memory through the pools' descriptor array (gfx_vk_gmem_noptr.inc)
     VkPipelineLayoutCreateInfo lc = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = nsl, .pSetLayouts = sl};
     if (vkCreatePipelineLayout(g_vk.dev, &lc, NULL, &cp->pl) != VK_SUCCESS) return NULL;
+    cp->push = (uint8_t)use_pd;
     VkComputePipelineCreateInfo pc = {.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, .layout = cp->pl,
         .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_COMPUTE_BIT, .pName = "main"}};   // its module: lm_pipeline
     int pb = pb_begin('c', pbk, 0, 0, 0, 0); pgd_test_crash('c', pbk);
@@ -4616,7 +4655,7 @@ static int vk_dispatch(const p_dispatch *dp) {
             if (r == 2) { gpu_args = 2; g_ind_inpl++; }
             else if (!r) { gpu_args = 0; g_ind_gpu--; g_ind_cpu++; if (!g[0] || !g[1] || !g[2]) return 1; memcpy(g_cdim, g, sizeof g_cdim); }
             if (!cur()) return 0; }
-        uint64_t dseq = C->seq; int got = stage_set(s, 0, &set, dyn, pr, pst, 0, dseq); ok = got && !g_bind_bad;
+        uint64_t dseq = C->seq; int got = stage_set(s, 0, cp->push ? NULL : &set, dyn, pr, pst, 0, dseq); ok = got && !g_bind_bad;
         if (got && gpu_args == 1 && C && C->seq != aseq && ind_again_on() && t < 4) continue;   // stage_set's sync moved the chunk and it bound anyway (no set recycling): the arguments again, then the set
         if (got || !ds_moved(dseq)) break;
         if (ds_again(t, 2)) return 0;
@@ -4635,7 +4674,8 @@ static int vk_dispatch(const p_dispatch *dp) {
         vkCmdCopyBuffer(c, ib, g_c0_b, dm_sdk_ounce() ? 2u : 1u, cpy); cb_barrier(); }
     cp->last = atomic_load(&g_presents); cp->seq = C->seq;   // (gfx_vk_pheavy.inc)
     vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, cp->p);
-    vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, cp->pl, 0, 1, &set, s->ndyn, dyn);
+    if (cp->push) push_desc_emit(c, VK_PIPELINE_BIND_POINT_COMPUTE, cp->pl, 0);
+    else vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, cp->pl, 0, 1, &set, s->ndyn, dyn);
     if (s->pool && !pool_bind(c, VK_PIPELINE_BIND_POINT_COMPUTE, cp->pl)) return 0;
     if (s->gm && g_gm_np) gm_np_bind(c, VK_PIPELINE_BIND_POINT_COMPUTE, cp->pl);
     int pr_i = -1;
