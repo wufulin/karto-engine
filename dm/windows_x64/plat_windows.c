@@ -750,6 +750,26 @@ void dispatch_async_f(dispatch_queue_t q, void *ctx, void (*work)(void *)) {
     if (pthread_create(&th, NULL, dm_async_main, it)) { free(it); work(ctx); return; }
     pthread_detach(th);
 }
+typedef struct { dispatch_time_t when; void *ctx; void (*work)(void *); long qos; } dm_after_item;
+static void *dm_after_main(void *p) {
+    dm_after_item it = *(dm_after_item *)p; free(p);
+    if (it.qos) dm_win_qos_set((qos_class_t)it.qos);
+    if (it.when != DISPATCH_TIME_NOW && it.when != DISPATCH_TIME_FOREVER) {
+        uint64_t now = mach_absolute_time();
+        if (it.when > now) {
+            uint64_t rem_ms = (it.when - now + 999999ull) / 1000000ull;
+            Sleep((DWORD)(rem_ms > 0xffffffffull ? 0xffffffffu : rem_ms));
+        }
+    }
+    it.work(it.ctx); return NULL;
+}
+void dispatch_after_f(dispatch_time_t when, dispatch_queue_t q, void *ctx, void (*work)(void *)) {
+    dm_after_item *it = (dm_after_item *)malloc(sizeof *it); pthread_t th;
+    if (!it) { work(ctx); return; }
+    *it = (dm_after_item){when, ctx, work, q ? q->qos : 0};
+    if (pthread_create(&th, NULL, dm_after_main, it)) { free(it); work(ctx); return; }
+    pthread_detach(th);
+}
 
 // ---- Stable mergesort (from plat_android.c) ----
 int mergesort(void *base, size_t n, size_t size, int (*cmp)(const void *, const void *)) {

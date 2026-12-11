@@ -121,7 +121,7 @@ void dm_guest_write_prepare(void *addr, size_t size) {
     }
 }
 
-static int fail_protect, fail_mmap;
+static int fail_protect, fail_mmap, fail_mmap_after;
 static size_t mmap_size_limit;
 static uint64_t *failure_regs, failure_input[3];
 static int64_t failure_mapped;
@@ -137,6 +137,7 @@ static int memory_mprotect(void *addr, size_t size, int prot) {
 }
 static void *memory_mmap(void *addr, size_t size, int prot, int flags, int fd, off_t offset) {
     if (fail_mmap || (mmap_size_limit && size > mmap_size_limit)) { errno = ENOMEM; return MAP_FAILED; }
+    if (fail_mmap_after > 0 && --fail_mmap_after == 0) { errno = ENOMEM; return MAP_FAILED; }
     return mmap(addr, size, prot, flags, fd, offset);
 }
 static _Noreturn void memory_abort(void) {
@@ -697,6 +698,89 @@ static void file_sweep(void) {
     assert(!pages(0, a, 8 * pg));
     guest_file_sweep(); guest_file_sweep();
 }
+static int region_external_pager(const void *addr) {
+    vm_address_t a = (vm_address_t)addr; vm_size_t sz = 0; natural_t depth = 0;
+    vm_region_submap_info_data_64_t in; mach_msg_type_number_t cnt = VM_REGION_SUBMAP_INFO_COUNT_64;
+    for (;;) {
+        assert(vm_region_recurse_64(mach_task_self(), &a, &sz, &depth, (vm_region_recurse_info_t)&in, &cnt) == KERN_SUCCESS);
+        if (in.is_submap) { depth++; continue; }
+        assert(a <= (vm_address_t)addr && (vm_address_t)addr < a + sz);
+        return in.external_pager != 0;
+    }
+}
+static void file_bss(void) {
+    size_t pg = memory_getpagesize();
+    size_t bss_len = (g_gf_n && g_gf_chunk_pref <= (64ull << 20)) ? g_gf_chunk_pref + 2 * pg : 8 * pg;
+    size_t total = pg + bss_len + pg;   // [w_page | bss | key_page]
+    uint8_t *img = mmap(NULL, total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    assert(img != MAP_FAILED);
+    uint8_t *w_page = img, *bss = img + pg, *key_page = bss + bss_len;
+    memset(w_page, 0x11, pg);
+    memset(key_page, 0x22, pg);
+
+    // Unaligned base or length is always rejected and left anonymous.
+    assert(!dm_guest_file_map_bss("bad", bss + 0x100, pg));
+    assert(!dm_guest_file_map_bss("bad", bss, pg + 0x100));
+    assert(!dm_guest_file_map_bss("empty", bss, 0));
+
+    if (!g_gf_n) {
+        // DM_GUEST_FILE inactive: module .bss stays anonymous.
+        assert(!dm_guest_file_map_bss("main", bss, bss_len));
+        assert(!dm_guest_file_active() && !region_external_pager(bss));
+        assert(!munmap(img, total));
+        return;
+    }
+
+    // mmap failure leaves .bss anonymous and writable without disturbing neighbors.
+    fail_mmap = 1;
+    assert(!dm_guest_file_map_bss("main", bss, bss_len));
+    fail_mmap = 0;
+    assert(atomic_load(&g_gf_nbss) == 0 && !region_external_pager(bss));
+    bss[0] = 0x33;
+    assert(bss[0] == 0x33 && w_page[0] == 0x11 && key_page[0] == 0x22);
+
+    // Partial-chunk mmap failure (chunk 0 maps, chunk 1 fails) rolls chunk 0 back to anonymous RW.
+    if (bss_len > g_gf_chunk_pref) {
+        fail_mmap_after = 2;
+        assert(!dm_guest_file_map_bss("main", bss, bss_len));
+        fail_mmap_after = 0;
+        assert(atomic_load(&g_gf_nbss) == 0 && !region_external_pager(bss) && !region_external_pager(bss + bss_len - pg));
+        bss[0] = 0x44;
+        assert(bss[0] == 0x44 && w_page[0] == 0x11 && key_page[0] == 0x22);
+    }
+
+    // Active DM_GUEST_FILE backs .bss with sparse shared files (multi-chunk when bss_len > chunk).
+    assert(dm_guest_file_map_bss("main", bss, bss_len) == 1);
+    assert(atomic_load(&g_gf_nbss) == 1 && dm_guest_file_active());
+    int want_chunks = bss_len > g_gf_chunk_pref ? 2 : 1;
+    assert(g_gf_bss[0].nfds == want_chunks && g_gf_bss[0].base == bss && g_gf_bss[0].size == bss_len);
+    assert(!region_external_pager(w_page) && !region_external_pager(key_page));
+    assert(region_external_pager(bss) && region_external_pager(bss + bss_len - pg));
+    assert(w_page[0] == 0x11 && w_page[pg - 1] == 0x11 && key_page[0] == 0x22 && key_page[pg - 1] == 0x22);
+    // Fresh sparse file reads all zero (previous anonymous byte 0x33 is replaced).
+    assert(bss[0] == 0 && bss[bss_len - 1] == 0);
+
+    // Touch pages in the first and last chunks: guest_file_dirty counts them and msync allocates file blocks.
+    double d0 = guest_file_dirty(NULL, pg);
+    assert(d0 >= 0);
+    memset(bss, 0x5a, pg);
+    memset(bss + bss_len - pg, 0xa5, pg);
+    double d1 = guest_file_dirty(NULL, pg);
+    assert(d1 >= d0 + 2.0 * pg);
+    guest_file_scan(NULL, pg);
+    assert(!msync(bss, pg, MS_SYNC) && !msync(bss + bss_len - pg, pg, MS_SYNC));
+    double bss_blocks = 0;
+    for (int k = 0; k < g_gf_bss[0].nfds; k++) {
+        struct stat st;
+        assert(!fstat(g_gf_bss[0].fds[k], &st));
+        bss_blocks += st.st_blocks * 512.0;
+    }
+    assert(bss_blocks >= 2.0 * pg);
+
+    guest_file_bss_untrack(bss);
+    assert(atomic_load(&g_gf_nbss) == 0);
+    assert(!munmap(img, total));
+}
 static void heap_regrow(void) {
     assert(!resize(4 * 1024 * 1024));
     memset((void *)(heap + 3 * 1024 * 1024), 0x5a, P);
@@ -1016,6 +1100,75 @@ static void snowdrop_pools_gate(void) {
     g_alias_cap = saved_cap;
     if (had_keep) setenv("DM_KEEP_ALIAS_CUTS", saved_keep, 1);
 }
+static void monolith_region_gate(void) {
+    // Exercise OBS_MONOLITH_REGION across Mac (128 GB Switch 2 alias), entitled iOS (16 GB single-container
+    // and 34 GB dual-container with and without SDK region tracking), unentitled iOS (4.375 GB), and zero-room fallback.
+    size_t saved_cap = g_alias_cap;
+    int saved_calls = atomic_load(&g_monolith_calls);
+    uint64_t saved_res = atomic_load(&g_monolith_reserved);
+    int saved_nrgn = g_nrgn;
+    uint64_t regs[31];
+
+    // 1. Mac 128 GB alias: single and dual containers both keep native 60 GB.
+    g_alias_cap = SWITCH2_ALIAS;
+    atomic_store(&g_monolith_calls, 0); atomic_store(&g_monolith_reserved, 0); g_nrgn = 0;
+    memset(regs, 0, sizeof regs);
+    monolith_region(regs, 1);
+    assert(regs[0] == MONOLITH_REGION_ORIG);
+
+    atomic_store(&g_monolith_calls, 0); atomic_store(&g_monolith_reserved, 0); g_nrgn = 0;
+    monolith_region(regs, 2);
+    assert(regs[0] == MONOLITH_REGION_ORIG);
+    region_t r1 = {.off = 0x3e00000, .size = MONOLITH_REGION_ORIG};
+    region_t *saved_rgn = g_rgn; int saved_rgn_cap = g_rgn_cap;
+    g_rgn = &r1; g_nrgn = 1; g_rgn_cap = 1;
+    monolith_region(regs, 2);
+    assert(regs[0] == MONOLITH_REGION_ORIG);
+    g_rgn = saved_rgn; g_nrgn = 0; g_rgn_cap = saved_rgn_cap;
+
+    // 2. Entitled iOS 16 GB probed alias (XC3 / XCX SW2, 1 container): gets 15.6875 GB (0x3ec000000),
+    // leaving 256+ MB for the 64 MB extra region and keeping the 4 GB first arena + 9 GB physical probe viable.
+    g_alias_cap = IOS_PROBE_ALIAS;
+    atomic_store(&g_monolith_calls, 0); atomic_store(&g_monolith_reserved, 0); g_nrgn = 0;
+    monolith_region(regs, 1);
+    assert(regs[0] == UINT64_C(0x3ec000000));
+
+    // 3. Entitled iOS 34 GB alias (XC2 SW2, 2 containers): splits evenly (~16.84 GB each) with g_rgn tracking.
+    g_alias_cap = UINT64_C(0x880000000);
+    atomic_store(&g_monolith_calls, 0); atomic_store(&g_monolith_reserved, 0); g_nrgn = 0;
+    monolith_region(regs, 2);
+    uint64_t c1 = regs[0];
+    assert(c1 == UINT64_C(0x436000000));
+    r1.off = 0x3e00000; r1.size = c1;
+    g_rgn = &r1; g_nrgn = 1; g_rgn_cap = 1;
+    monolith_region(regs, 2);
+    uint64_t c2 = regs[0];
+    assert(c2 == UINT64_C(0x436000000));
+    assert(0x3e00000 + c1 + c2 + 0x10000000 <= g_alias_cap);
+    g_rgn = saved_rgn; g_nrgn = 0; g_rgn_cap = saved_rgn_cap;
+
+    // 4. Fallback when SDK region gates did not populate g_rgn: call 2 still accounts for call 1's reservation.
+    atomic_store(&g_monolith_calls, 0); atomic_store(&g_monolith_reserved, 0); g_nrgn = 0;
+    monolith_region(regs, 2);
+    assert(regs[0] == UINT64_C(0x436000000));
+    monolith_region(regs, 2);
+    assert(regs[0] == UINT64_C(0x436000000));
+
+    // 5. Unentitled iOS 4.375 GB alias and zero-room edge case (never returns 0).
+    g_alias_cap = UINT64_C(0x118000000);
+    atomic_store(&g_monolith_calls, 0); atomic_store(&g_monolith_reserved, 0); g_nrgn = 0;
+    monolith_region(regs, 1);
+    assert(regs[0] == UINT64_C(0x104000000));
+    g_alias_cap = 0x10000000;
+    atomic_store(&g_monolith_calls, 0); atomic_store(&g_monolith_reserved, 0); g_nrgn = 0;
+    monolith_region(regs, 1);
+    assert(regs[0] == MONOLITH_REGION_ORIG);
+
+    g_alias_cap = saved_cap;
+    atomic_store(&g_monolith_calls, saved_calls);
+    atomic_store(&g_monolith_reserved, saved_res);
+    g_nrgn = saved_nrgn;
+}
 int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "--heap-probe")) {
         mem_init();
@@ -1053,6 +1206,12 @@ int main(int argc, char **argv) {
         stack_placement();
         return 0;
     }
+    // SVC 0x07 ExitProcess: the SDK's exit/_exit path ends with it, and it must end the process rather than return into nn::diag::Abort
+    // (Portal 2's LAN crash: Plat_ExitProcess → _exit → svcExitProcess fell through to an empty diag abort). A child process checks the exit status.
+    { pid_t p = fork(); assert(p >= 0);
+      if (!p) { uint64_t regs[31] = {0}; svc_dispatch(0x07, regs, 0); _exit(99); }
+      int st = 0; assert(waitpid(p, &st, 0) == p && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    }
     pthread_t threads[8]; uint64_t addresses[8];
     for (unsigned i = 0; i < 8; ++i) assert(!pthread_create(&threads[i], NULL, init_worker, &addresses[i]));
     for (unsigned i = 0; i < 8; ++i) { assert(!pthread_join(threads[i], NULL)); assert(addresses[i] == addresses[0]); }
@@ -1070,7 +1229,7 @@ int main(int argc, char **argv) {
     }
 #endif
     layout_order(); readonly_shared_memory(); transfer_memory_setup();
-    lazy_commit(); alias_lifecycle(); device_shared_refused(); ownership(); stack_pages_released(); module_sources(); module_back_patch(); process_memory_walk(); failures(); release_fallback(); file_rule(); file_sweep(); heap_regrow(); stack_placement(); concurrency(); fragmented_queries();
+    lazy_commit(); alias_lifecycle(); device_shared_refused(); ownership(); stack_pages_released(); module_sources(); module_back_patch(); process_memory_walk(); failures(); release_fallback(); file_rule(); file_sweep(); file_bss(); heap_regrow(); stack_placement(); concurrency(); fragmented_queries();
     guest_helper();
     if (!mem_map_limit_on()) metadata_limit();
 #ifdef TEST_REAL_DIRTY
@@ -1098,6 +1257,7 @@ int main(int argc, char **argv) {
     assert(resize(DM_GAME_APP_POOL - DM_GAME_MEM_USED + P) == 0x10801 && !g_heap_cur);
     g_nmod = 0;
     snowdrop_pools_gate();
+    monolith_region_gate();
     free(g_alias_bits); free(g_alias_exposed); assert(!munmap(g_as, g_reserve));
     ios_va_expansion();
     printf("memory SVCs passed (ounce=%d, map limit=%d, host page=%d, guest files %d)\n", dm_sdk_ounce(), mem_map_limit_on(), memory_getpagesize(), g_gf_n);

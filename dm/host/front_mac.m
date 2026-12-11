@@ -146,11 +146,12 @@ int front_screen_settling(void) {
 // the frame interval jumping between them. In fullscreen, a screen whose rate is not a multiple of the game's switches to the mode of the same size with the highest rate that is (144 → 120 Hz
 // for 60 and 30 fps), for this app only: macOS switches it back when the host quits, crashes included, and leaving fullscreen or that screen switches it back at once. A window keeps the
 // screen's rate, because the switch changes the whole screen for every app and most external screens go black for a second or more. A screen with no such mode keeps the virtual ticks.
-// A variable-refresh screen (ProMotion) in fullscreen: the 60 Hz display link misses its targets there (every present a 120 Hz refresh late and every other tick skipped,
-// 40 fps on an M5 Pro at frame latency 2; 1 → 2 → 3 vsync steps at latency 1, issue #347). A screen the 120 Hz link paces automatically (nvn_mtl.m link_vrr_120) whose best
-// fixed-rate candidate is below 120 Hz (e.g. 120 Hz ProMotion → fixed 60 Hz) keeps its variable mode at 60 and 30 fps (front_mac_keep_vrr), avoiding both the fixed-60 Hz
-// link's extra refresh of latency and mid-gameplay mode switches; DM_SCREEN_MATCH=1 switches to fixed 60 Hz for comparison runs. A variable-refresh screen with a fixed-rate
-// mode at 120 Hz or higher (e.g. 240 → 120 Hz), one at another rate (e.g. 144 Hz), or one with DM_PRESENT_LINK=1 still switches to a fixed-rate mode (docs/reference/frame-rate.md)
+// A variable-refresh screen (ProMotion) in fullscreen: the 60 Hz display link misses its targets there (40 fps on an M5 Pro at frame latency 2; 1 → 2 → 3 vsync steps at latency 1,
+// issue #347), and the 120 Hz link shifts cadence after ~96-110 s on macOS 27.2.1 (issue #3816). A multiple-of-120 Hz VRR screen (nvn_mtl.m mtl_link_vrr_120_hz) whose best
+// fixed-rate candidate is below 120 Hz (e.g. 120 Hz ProMotion → fixed 60 Hz) keeps its variable mode at 60 and 30 fps (front_mac_keep_vrr) while the host paces presents without
+// CAMetalDisplayLink (mode 0, or the 120 Hz link for framegen/VRR), avoiding both the fixed-60 Hz link's extra refresh of latency and mid-gameplay mode switches; DM_SCREEN_MATCH=1
+// switches to fixed 60 Hz for comparison runs. A variable-refresh screen with a fixed-rate mode at 120 Hz or higher (e.g. 240 → 120 Hz), one at another rate (e.g. 144 Hz), or one
+// with DM_PRESENT_LINK=1 still switches to a fixed-rate mode (docs/reference/frame-rate.md)
 static NSWindow *g_win; static _Atomic int g_match_want;   // the game's window; the frame rate to match (0 = not known yet), written by the present thread only
 // A switch reconfigures every screen, and with several screens (a DisplayLink one among them) that moved the fullscreen window off the switched screen and back: each move
 // switched the screen back and then again, 18 times in a minute, until two of three screens lost their signal and the Dock and Finder stopped answering (LNPANDY/NX2Apple#1085).
@@ -340,7 +341,7 @@ static void screen_match_once(void) {   // screen_match_apply's work, never ente
     if (front_mac_keep_vrr(match, vrr, want, (int)round(pick_hz), mtl_link_vrr_120_hz(g_screen_fps))) {
         if (kept_id != id || kept_hz != g_screen_fps) {
             kept_id = id; kept_hz = g_screen_fps;
-            LOG("front end: variable-refresh screen at %d Hz keeps its mode in fullscreen: the 120 Hz display link paces it (DM_SCREEN_MATCH=1 switches it to a fixed-rate mode)", (int)g_screen_fps);
+            LOG("front end: variable-refresh screen at %d Hz keeps its mode in fullscreen (DM_SCREEN_MATCH=1 switches it to a fixed-rate mode)", (int)g_screen_fps);
         }
     } else if (!pick && vrr && (hz <= 0 || hz_multiple(hz, want))) LOG("front end: variable-refresh screen at %.0f Hz has no fixed-rate mode of this size at a multiple of %d Hz: it keeps its rate", hz, want);
     else if (!pick) LOG("front end: screen at %.0f Hz has no mode of this size at a multiple of %d Hz: frames are paced on the nearest refreshes", hz, want);
@@ -805,12 +806,13 @@ static void s2pad_read(s2_pad *d) {
     g_s2_cap_held = cap;
     int p = s2pad_player(d);
     uint64_t m; int32_t s[4]; if (!s2_pad_input(&d->st, &m, s)) return;
+    uint64_t eff = pad_map_apply(&g_padmap, m);   // unassigned GL / GR stay a no-op for press-to-join and DM_PAD_MERGE rumble
     if (p < 0) {   // DM_PAD_PRESS_TO_JOIN=1: joins at its first button
-        if (!g_press_to_join || !pad_slot_ready(&g_slots, d, m) || (p = pad_join(d, d->name)) < 0) return;
+        if (!g_press_to_join || !pad_slot_ready(&g_slots, d, eff) || (p = pad_join(d, d->name)) < 0) return;
         dm_haptics_apple_set_sink(p, dm_switch2_rumble);   // its rumble goes over Bluetooth, not to a Core Haptics engine
     }
     if (cp_poll()) return;   // the controller applet's prompt has the controllers
-    if (m) merge_rumble_to(dm_switch2_rumble);
+    if (eff) merge_rumble_to(dm_switch2_rumble);
     pad_set(p, m, s[0], s[1], s[2], s[3]);
 }
 static int s2pad_attach(s2_pad *d) {   // 1: kept (a player, or waiting for its first button press); 0: no free player (pad_switch2_apple.h)
@@ -1091,7 +1093,7 @@ static void pads_reassign(void) {
         if (hidpad_full(d) ? d->pro_m : pad_hid_buttons(&d->st)) pad_slot_hold_until_release(&g_slots, d);
     for (gip_pad *d = g_gippads; d; d = d->next)
         if (d->st.buttons) pad_slot_hold_until_release(&g_slots, d);
-    for (s2_pad *d = dm_switch2_pads(); d; d = d->next) { uint64_t m; int32_t s[4]; if (s2_pad_input(&d->st, &m, s) && m) pad_slot_hold_until_release(&g_slots, d); }
+    for (s2_pad *d = dm_switch2_pads(); d; d = d->next) { uint64_t m; int32_t s[4]; if (s2_pad_input(&d->st, &m, s) && pad_map_apply(&g_padmap, m)) pad_slot_hold_until_release(&g_slots, d); }
     for (jc1_pad *d = g_jc1_pads; d; d = d->next) { uint64_t m; int32_t s[4]; if (jc1_pad_state(d, &m, s) && m) pad_slot_hold_until_release(&g_slots, d); }
     if (g_kbd_own) pad_slot_take(&g_slots, &g_kbd_owner, "keyboard");
     g_press_to_join = 1;
@@ -1124,6 +1126,7 @@ static void pads_start(void) {
                                                                            : g_kbd_own ? "the keyboard is player 1, each controller a player of its own from player 2 on (DM_KBD_PLAYER=own)"
                                                                            : "each controller is a player of its own, the keyboard plays with player 1");
     if (g_press_to_join) LOG("front end: a controller becomes a player at its first button press, the lowest player free (DM_PAD_PRESS_TO_JOIN)");
+    if (dm_pad_letters()) LOG("front end: non-Nintendo face buttons mapped by Xbox letters (DM_PAD_LETTERS)");
     if (g_in.pad_bg) LOG("front end: controllers stay active out of focus (DM_PAD_BACKGROUND); minimizing still releases them");
     { int dzl = stick_deadzone_env(0), dzr = stick_deadzone_env(1);
       if (dzl >= 0 || dzr >= 0) LOG("front end: controller stick deadzone override: L=%d%% R=%d%% (-1 keeps backend default)", dzl, dzr); }
@@ -1134,7 +1137,7 @@ static void pads_start(void) {
     dm_jc1_start(g_merge);
     hidpad_start();
     gippad_start();
-    static const dm_switch2_front s2front = {s2pad_attach, s2pad_detach, s2pad_read, s2pad_player, s2pad_blocked};
+    static const dm_switch2_front s2front = {s2pad_attach, s2pad_detach, s2pad_read, s2pad_player, s2pad_blocked, &g_padmap};
     dm_switch2_start(&s2front);
     if (!g_in.pad_on) { dm_motion_pro_active(0); dm_switch2_active(0); dm_jc1_active(0); }
 }
@@ -1290,6 +1293,15 @@ static void cheats_open_folder(void) {
     if (dir && *dir) { mkdir(dir, 0755); [[NSWorkspace sharedWorkspace] openURL:[NSURL fileURLWithPath:@(dir)]]; }
 }
 
+// Copy the running game's 16-hex build ID to the clipboard (for naming <build ID>.txt cheat files); NO when unavailable
+static BOOL cheats_copy_build_id(void) {
+    const char *bid = dm_cheats_build();
+    if (!bid || !*bid) return NO;
+    [NSPasteboard.generalPasteboard clearContents];
+    [NSPasteboard.generalPasteboard setString:engine_str(bid) forType:NSPasteboardTypeString];
+    return YES;
+}
+
 // The Cheats panel (the menu's "Show Cheats Window", ⌘⇧C, or DM_CHEATS_WINDOW=1 at launch): a utility NSPanel that stays
 // open beside the game window, toggles applied live, scrollable. It never takes the key window from the game for a click
 // (becomesKeyOnlyIfNeeded, shown with orderFront), so the game keeps the keyboard and the controllers; it becomes key only
@@ -1353,17 +1365,24 @@ static DmCheatsPanel *g_cheats_panel;   // created on the first Show Cheats Wind
 @end
 
 // The Cheats menu of the game window (hle_cheats.c's rows, only meaningful with a window): rebuilt on every open, so the
-// loaded file's state, the menu's toggles and the cheats the VM disabled at run time are what the player sees. Rows: Show
-// Cheats Window (⌘⇧C), Cheats On (the master switch) and, in safe mode, Restore Saved Cheats; then the panel's rows in
-// short (section headers, labels, one row per cheat, a pair as one row, "set" cheats applied on click), the other builds'
-// files when none of this build is loaded, and Reload cheats (⌘R) / Open cheats folder. A click here also refreshes the
-// panel when one exists, so the two never disagree
+// loaded file's state, the menu's toggles and the cheats the VM disabled at run time are what the player sees. Rows: this
+// game's build ID with Copy Build ID, Show Cheats Window (⌘⇧C), Cheats On (the master switch) and, in safe mode, Restore
+// Saved Cheats; then the panel's rows in short (section headers, labels, one row per cheat, a pair as one row, "set" cheats
+// applied on click), the other builds' files when none of this build is loaded, and Reload cheats (⌘R) / Open cheats folder.
+// A click here also refreshes the panel when one exists, so the two never disagree
 @interface DmCheatsMenuDelegate : NSObject <NSMenuDelegate>
 @end
 @implementation DmCheatsMenuDelegate
 // Rebuild the menu's rows from the engine (every open, and once at launch so its key equivalents exist)
 - (void)menuNeedsUpdate:(NSMenu *)menu {
     [menu removeAllItems];
+    const char *bid = dm_cheats_build();
+    if (bid && *bid) {
+        [menu addItemWithTitle:[NSString stringWithFormat:@"This game: %@", build_label(bid, dm_cheats_version())] action:nil keyEquivalent:@""].enabled = NO;
+        NSMenuItem *cp = [menu addItemWithTitle:@"Copy Build ID" action:@selector(copyBuildID:) keyEquivalent:@""];
+        cp.target = self;
+        [menu addItem:NSMenuItem.separatorItem];
+    }
     NSMenuItem *sh = [menu addItemWithTitle:@"Show Cheats Window" action:@selector(showPanel:) keyEquivalent:@"c"];
     sh.target = self;
     sh.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagShift;   // ⌘⇧C (the plain "c" already maps ZR)
@@ -1412,6 +1431,8 @@ static DmCheatsPanel *g_cheats_panel;   // created on the first Show Cheats Wind
 - (void)restoreSafe:(NSMenuItem *)it { (void)it; dm_cheats_safe_restore(); if (g_cheats_panel) [g_cheats_panel refresh]; }
 // Reload cheats (⌘R): re-read the file in place
 - (void)reloadCheats:(NSMenuItem *)it { (void)it; dm_cheats_reload(); if (g_cheats_panel) [g_cheats_panel refresh]; }
+// Copy Build ID: the running game's 16-hex build ID, for naming <build ID>.txt cheat files
+- (void)copyBuildID:(NSMenuItem *)it { (void)it; cheats_copy_build_id(); }
 // Open cheats folder: create it when missing, reveal it in Finder
 - (void)openCheatsFolder:(NSMenuItem *)it { (void)it; cheats_open_folder(); }
 // Lazily create the panel on the first Show Cheats Window (it is kept for the process's lifetime) and order it front:
@@ -1566,6 +1587,7 @@ static DmShotTarget *g_shot_target;
 @implementation DmCheatsPanel {
     NSPanel *_panel;              // created once in show, kept for the process's lifetime
     NSTextField *_header;         // the one-line status line above the rows
+    NSButton *_copyBuild;         // copies dm_cheats_build() to the clipboard without making _header selectable
     NSStackView *_safeRow;        // safe mode's line and Restore, hidden otherwise
     NSButton *_master;            // Cheats On: the master switch
     NSButton *_selectAll;         // enabled while some plain cheat is off
@@ -1631,6 +1653,11 @@ static NSTextField *panel_note(NSString *text) {
     _header.translatesAutoresizingMaskIntoConstraints = NO;
     _header.lineBreakMode = NSLineBreakByTruncatingTail;
     [_header setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
+    [_header setContentHuggingPriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
+    _copyBuild = panel_button(@"Copy Build ID", self, @selector(copyBuildID:));
+    _copyBuild.controlSize = NSControlSizeSmall;
+    [_copyBuild setContentHuggingPriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationHorizontal];
+    NSStackView *headerRow = panel_hrow(@[_header, _copyBuild]);
     NSTextField *safeText = panel_note(@"Last run ended unexpectedly with cheats on: all are off.");
     safeText.textColor = NSColor.systemOrangeColor;
     _safeRow = panel_hrow(@[safeText, panel_button(@"Restore", self, @selector(restoreSafe:))]);
@@ -1680,7 +1707,7 @@ static NSTextField *panel_note(NSString *text) {
                                        panel_button(@"Find Cheats…", self, @selector(findCheats:)), panel_button(@"Report", self, @selector(showReport:))]);
     // the header, the safe-mode line and the toolbar in one column: a stack view detaches a hidden view, so the safe-mode
     // line takes no room while it is hidden
-    NSStackView *top = [NSStackView stackViewWithViews:@[_header, _safeRow, tools]];
+    NSStackView *top = [NSStackView stackViewWithViews:@[headerRow, _safeRow, tools]];
     top.orientation = NSUserInterfaceLayoutOrientationVertical; top.alignment = NSLayoutAttributeLeading; top.spacing = 6;
     top.translatesAutoresizingMaskIntoConstraints = NO;
     for (NSView *v in @[top, _scroll, _details, bottom]) [content addSubview:v];
@@ -1688,7 +1715,7 @@ static NSTextField *panel_note(NSString *text) {
         [top.topAnchor constraintEqualToAnchor:content.topAnchor constant:10],
         [top.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:8],
         [top.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-8],
-        [_header.trailingAnchor constraintEqualToAnchor:top.trailingAnchor],
+        [headerRow.trailingAnchor constraintEqualToAnchor:top.trailingAnchor],
         [tools.trailingAnchor constraintEqualToAnchor:top.trailingAnchor],
         [_scroll.topAnchor constraintEqualToAnchor:top.bottomAnchor constant:8],
         [_scroll.leadingAnchor constraintEqualToAnchor:content.leadingAnchor],
@@ -1733,6 +1760,13 @@ static NSTextField *panel_note(NSString *text) {
 
 // ---- the actions ----
 
+// Copy Build ID: put the running game's 16-hex build ID on the clipboard and confirm in the details line
+- (void)copyBuildID:(NSButton *)b {
+    (void)b;
+    if (!cheats_copy_build_id()) return;
+    _detailsFor = -2;   // the timer leaves this text alone
+    _details.stringValue = [NSString stringWithFormat:@"Copied build ID: %@", engine_str(dm_cheats_build())];
+}
 // Open Folder: create the cheats folder when missing, reveal it in Finder
 - (void)openFolder:(NSButton *)b { (void)b; cheats_open_folder(); }
 // Reload: re-read the file in place (edits during play need no re-launch)
@@ -2124,12 +2158,17 @@ static NSArray<NSURL *> *found_cheat_files(NSString *build) {
         if (kind == 1) { masters++; continue; }
         n++; on += kind == 0 && dm_cheat_on_at(i);
     }
-    NSString *build = build_label(dm_cheats_build(), dm_cheats_version());
-    if (!dir || !*dir) _header.stringValue = @"Cheats are off: no cheats folder (DM_CHEATS or DM_ROOT is not set)";
+    const char *bid = dm_cheats_build();
+    NSString *build = build_label(bid, dm_cheats_version());
+    if (!dir || !*dir) _header.stringValue = bid && *bid
+        ? [NSString stringWithFormat:@"%@ — cheats off (DM_CHEATS or DM_ROOT is not set)", build]
+        : @"Cheats are off: no cheats folder (DM_CHEATS or DM_ROOT is not set)";
     else if (dm_cheats_found()) _header.stringValue = [NSString stringWithFormat:@"%@: %d cheats, %d on%@", build, n, on,
                                                         masters ? [NSString stringWithFormat:@", %d master", masters] : @""];
     else _header.stringValue = [NSString stringWithFormat:@"No cheats for %@", build];
     _header.toolTip = engine_str(dm_cheats_report());
+    _copyBuild.hidden = !(bid && *bid);
+    if (bid && *bid) _copyBuild.toolTip = [NSString stringWithFormat:@"Copy %@", engine_str(bid)];
     _master.state = dm_cheats_master() ? NSControlStateValueOn : NSControlStateValueOff;
     _safeRow.hidden = !dm_cheats_safe();
 }
@@ -2287,6 +2326,36 @@ void front_run(void (*guest)(void)) {
         if (getenv("DM_METAL_HUD") && atoi(getenv("DM_METAL_HUD"))) LOG("front end: Metal performance HUD on (DM_METAL_HUD)");
         v.layer = g_layer; [(DmGameView *)v fitDrawable];
         [win center];
+        // DM_SCREEN: the screen the window opens on (and goes fullscreen on), by CGDirectDisplayID (NSScreenNumber), #<n> for its 0-based index in
+        // NSScreen.screens, or a case-insensitive part of its localizedName (front_mac_present.h). Unset, macOS places it, which for a process another one
+        // starts (scripts/bench.py, regress.py) is the screen the user is working on, not the one asked for. After the move, fitDrawable syncs the layer's
+        // backing scale and drawable size in pixels so a window moved between Retina and non-Retina screens does not keep the first screen's scale until resize.
+        const char *screen_env = getenv("DM_SCREEN");
+        if (screen_env && *screen_env) {
+            NSArray<NSScreen *> *all = NSScreen.screens;
+            int n = (int)all.count;
+            front_mac_screen_info *info = n > 0 ? calloc((size_t)n, sizeof *info) : NULL;
+            for (int i = 0; info && i < n; i++) {
+                info[i].display_id = [all[i].deviceDescription[@"NSScreenNumber"] unsignedIntValue];
+                info[i].name = all[i].localizedName.UTF8String;
+            }
+            int idx = info ? front_mac_pick_screen(screen_env, info, n) : -1;
+            if (info && idx >= 0) {
+                NSScreen *pick = all[idx];
+                NSRect vf = pick.visibleFrame, wf = win.frame;
+                [win setFrameOrigin:NSMakePoint(floor(NSMidX(vf) - wf.size.width / 2), floor(NSMidY(vf) - wf.size.height / 2))];
+                [(DmGameView *)v fitDrawable];
+                LOG("front end: window on screen '%s' (id %u, #%d) at scale %.2g (DM_SCREEN)",
+                    info[idx].name ?: "", info[idx].display_id, idx, win.backingScaleFactor);
+            } else {
+                NSMutableString *avail = [NSMutableString new];
+                for (int i = 0; info && i < n; i++)
+                    [avail appendFormat:@"%s#%d '%s' (id %u)", i ? ", " : "", i, info[i].name ?: "", info[i].display_id];
+                LOG("front end: DM_SCREEN=%s names no screen (available: %s); macOS places the window",
+                    screen_env, avail.length ? avail.UTF8String : "none");
+            }
+            free(info);
+        }
         [win makeKeyAndOrderFront:nil];
         screen_refresh(win.screen ?: NSScreen.mainScreen);
         layer_opaque_sync(win.screen ?: NSScreen.mainScreen, want_fs);

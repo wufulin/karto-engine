@@ -53,7 +53,7 @@ class ShaderCache(unittest.TestCase):
                        BF_WANT=set(), STORE=shader_cache.Store(root / 'cas.db'), out=str(root / 'out'),
                        CHAIN='test-chain', clone=shutil.copyfile, shader_rule_source=lambda name: b'',
                        STAGE='stage/test', STAGE_DIR={}, want=set(), OUT_KEY=re.compile(r'([0-9a-f]{16})_b'), OLD_IMAGE={}, shader_lib=shader_lib, romfs=romfs, shutil=shutil,
-                       STAMP_BEFORE=None, INPUTS='inputs', dmsh_rt_compile=dmsh_rt_compile, RT_KEYS=set())
+                       STAMP_BEFORE={'mac': None}, INPUTS='inputs', dmsh_rt_compile=dmsh_rt_compile, BUILD_RT=False, RT_KEYS=set())
         (root / 'out').mkdir()
         names = {'tool_fingerprint', 'shader_key', 'cache_path', 'cache_outputs', 'restore_cache', 'publish_cache', 'atomic_json', 'cache_meta_path',
                  'vs_pad', 'partner_inputs', 'label_dir', 'stage_dir', 'output', 'commit', 'publish_library', 'owned_output', 'submit', 'results'}
@@ -283,7 +283,7 @@ class ShaderCache(unittest.TestCase):
         self.assertNotEqual(image.entry(image.find(f'{a}_b.metallib'))[:2], image.entry(image.find(f'{b}_b.metallib'))[:2])
         self.assertEqual((shader_lib.view(out) / f'{a}_b.metallib').read_bytes(), b'disk override')
         out.mkdir()
-        self.ns.update(want={a}, OLD_IMAGE={'mac': romfs.Path(img_path)}, STAMP_BEFORE='inputs', INPUTS='inputs')
+        self.ns.update(want={a}, OLD_IMAGE={'mac': romfs.Path(img_path)}, STAMP_BEFORE={'mac': 'inputs'}, INPUTS='inputs')
         (out / f'{a}_b.metallib').write_bytes(b'rebuilt a'); self.ns['commit'](a)
         self.ns['publish_library']('mac')
         image = romfs.Image(img_path)
@@ -295,7 +295,7 @@ class ShaderCache(unittest.TestCase):
         out, built, kept = Path(self.ns['out']), '1' * 16, '2' * 16
         shader_lib.write({built + '_b.metal': b'old', built + '_bf.metallib': b'old variant', kept + '_b.metal': b'kept', 'inputs.tsv': b'game\tid\ninputs\told\n'},
                          shader_lib.image_of(str(out)))
-        self.ns.update(want={built}, OLD_IMAGE={'mac': romfs.Path(shader_lib.image_of(str(out)))}, STAMP_BEFORE='old', INPUTS='new')
+        self.ns.update(want={built}, OLD_IMAGE={'mac': romfs.Path(shader_lib.image_of(str(out)))}, STAMP_BEFORE={'mac': 'old'}, INPUTS='new')
         self.assertIsNone(self.ns['output']('mac', built + '_b.metal'), 'a key this build makes has no older outputs')
         self.assertEqual(self.ns['output']('mac', kept + '_b.metal'), b'kept')
         (out / (built + '_b.metal')).write_text('new'); self.ns['commit'](built)
@@ -340,7 +340,7 @@ class ShaderCache(unittest.TestCase):
     def test_partial_build_enospc_restores_staged_files_into_folder(self):
         out, built, kept = Path(self.ns['out']), '1' * 16, '2' * 16
         shader_lib.write({kept + '_b.metal': b'kept', 'inputs.tsv': b'game\tid\ninputs\tinputs\n'}, shader_lib.image_of(str(out)))
-        self.ns.update(want={built}, OLD_IMAGE={'mac': romfs.Path(shader_lib.image_of(str(out)))}, STAMP_BEFORE='inputs', INPUTS='inputs')
+        self.ns.update(want={built}, OLD_IMAGE={'mac': romfs.Path(shader_lib.image_of(str(out)))}, STAMP_BEFORE={'mac': 'inputs'}, INPUTS='inputs')
         (out / (built + '_b.metal')).write_text('new'); self.ns['commit'](built)
         self.ns['shader_lib'] = types.SimpleNamespace(image_of=shader_lib.image_of, write=mock.Mock(side_effect=OSError(errno.ENOSPC, 'No space left on device')))
         output = io.StringIO()
@@ -379,6 +379,50 @@ class ShaderCache(unittest.TestCase):
         with contextlib.redirect_stdout(output): self.ns['publish_library']('mac')
         self.assertEqual(output.getvalue().count('[RED]'), 1)
         self.assertEqual(sorted(p.name for p in out.iterdir()), sorted([key + '_b.metal', dmsh_chain.STAMP]))
+
+    def test_mid_build_cache_reset_keeps_commit_files_and_refuses_to_publish(self):
+        # A cache reset during staging wipes earlier staged outputs; commit keeps files on disk and publish_library fails closed instead of writing an incomplete stamped image.
+        out, a, b = Path(self.ns['out']), '1' * 16, '2' * 16
+        store = self.ns['STORE']
+        (out / (a + '_b.metal')).write_text('first')
+        self.ns['commit'](a)
+        self.assertFalse((out / (a + '_b.metal')).exists())
+        # Simulate damage during the second shader's commit(): files must remain on disk, and publish_library must refuse to write out.img or leave a stamp.
+        (out / (b + '_b.metal')).write_text('second')
+        real_put_file = store.put_file
+        def reset_on_put(name, path):
+            store._damage(shader_cache.sqlite3.DatabaseError('database disk image is malformed'))
+            return real_put_file(name, path)
+        with mock.patch.object(store, 'put_file', side_effect=reset_on_put):
+            self.ns['commit'](b)
+        self.assertTrue((out / (b + '_b.metal')).exists())
+        (out / dmsh_chain.STAMP).write_text('game\tid\ninputs\tinputs\n')
+        with self.assertRaises(SystemExit) as raised: self.ns['publish_library']('mac')
+        self.assertIn('[RED]', str(raised.exception.code))
+        self.assertIn('reset during this build', str(raised.exception.code))
+        self.assertFalse(os.path.exists(shader_lib.image_of(str(out))))
+        self.assertFalse((out / dmsh_chain.STAMP).exists())
+        # A reset that happened before staging began (recorded in STAGE_RESETS) does not block publishing.
+        self.ns['STAGE_RESETS'] = store.resets
+        self.ns['commit'](b)
+        self.ns['publish_library']('mac')
+        self.assertTrue(os.path.exists(shader_lib.image_of(str(out))))
+
+    def test_cache_reset_during_image_write_fails_closed(self):
+        out, key = Path(self.ns['out']), '1' * 16
+        store = self.ns['STORE']
+        (out / (key + '_b.metal')).write_text('source')
+        self.ns['commit'](key)
+        (out / dmsh_chain.STAMP).write_text('game\tid\ninputs\tinputs\n')
+        def reset_on_get(name):
+            store._damage(shader_cache.sqlite3.DatabaseError('database disk image is malformed'))
+            return None
+        with mock.patch.object(store, 'get', side_effect=reset_on_get):
+            with self.assertRaises(SystemExit) as raised: self.ns['publish_library']('mac')
+        self.assertIn('[RED]', str(raised.exception.code))
+        self.assertIn('reset during this build', str(raised.exception.code))
+        self.assertFalse(os.path.exists(shader_lib.image_of(str(out))))
+        self.assertFalse((out / dmsh_chain.STAMP).exists())
 
     def test_stage_dir_keeps_inflight_files_out_of_output_folder(self):
         # When STAGE_DIR points into WORK, per-shader scratch and restores never touch out/; publish_library writes out.img directly and falls back to out/ only on image write error.
@@ -875,7 +919,8 @@ class BuildProgress(unittest.TestCase):
             STORE=store, STAGE='stage/test', STAGE_DIR={}, OLD_IMAGE={}, OUT_KEY=re.compile(r'([0-9a-f]{16})_b'),
             out=str(mac_dir), IOSOUT=str(ios_dir) if ios else None, want=set(want),
             GAME=types.SimpleNamespace(id='0100000000000000', table=lambda n: self.root / n),
-            INPUTS='aaaaaaaaaaaa', STAMP_BEFORE='aaaaaaaaaaaa', __file__=str(TOOLS / 'dmsh_build.py'),
+            INPUTS='aaaaaaaaaaaa', STAMP_BEFORE=dict.fromkeys(('mac', 'ios') if ios else ('mac',), 'aaaaaaaaaaaa'),
+            __file__=str(TOOLS / 'dmsh_build.py'),
             subprocess=types.SimpleNamespace(run=lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, 'ok\n', '')),
         )
         exec(compile(ast.Module(body=funcs, type_ignores=[]), str(TOOLS / 'dmsh_build.py'), 'exec'), ns)

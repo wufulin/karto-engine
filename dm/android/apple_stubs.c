@@ -63,6 +63,7 @@ uint32_t dm_ssl_context_create(void *object, unsigned version) { (void)object; (
 uint32_t dm_ssl_context_destroy(void *object) { (void)object; return DM_SSL_OK; }
 uint32_t dm_ssl_context_id(void *object, uint64_t *out) { (void)object; if (out) *out = 0; return DM_SSL_FAIL; }
 uint32_t dm_ssl_import_server(void *object, uint64_t *id, const void *bytes, unsigned size, int format) { (void)object; if (id) *id = 0; (void)bytes; (void)size; (void)format; return DM_SSL_FAIL; }
+uint32_t dm_ssl_import_client(void *object, uint64_t *id, const void *bytes, unsigned size, const char *password, unsigned password_size) { (void)object; if (id) *id = 0; (void)bytes; (void)size; (void)password; (void)password_size; return DM_SSL_FAIL; }
 uint32_t dm_ssl_remove_pki(void *object, uint64_t id) { (void)object; (void)id; return DM_SSL_FAIL; }
 uint32_t dm_ssl_connection_create(void *object, void *context) { (void)object; (void)context; return DM_SSL_FAIL; }
 uint32_t dm_ssl_connection_destroy(void *object) { (void)object; return DM_SSL_OK; }

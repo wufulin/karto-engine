@@ -47,6 +47,7 @@ import json, os, re, struct, sys
 from typing import cast
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '../../tools'))
 from romfs import os, open
+from decomp import lz4_block, zstd_block, zstd_mod
 
 PAK_MAGIC, ARCHIVE_VERSION = 0x5A6F12E1, 2
 JOB_MAGIC, OUT_MAGIC = 0x4a4f4d44, 0x524f4d44   # "DMOJ", "DMOR" (hle_oodle.c)
@@ -462,7 +463,7 @@ class Pak:
         elif e['method'] == 'Zstd':
             zstd = zstd_mod()
             decode = zstd_block; bad = (zstd.ZstdError,)
-        elif e['method'] == 'LZ4': import lz4.block; decode = lambda b, k: lz4.block.decompress(b, uncompressed_size=lz4_raw(b, k, path)); bad = (lz4.block.LZ4BlockError,)
+        elif e['method'] == 'LZ4': decode = lz4_block; bad = (ValueError,)
         elif not decode: raise ValueError(f'{path} is {e["method"]}-compressed in the pak')
         out, left = [], raw
         bsz = left if len(e['blocks']) == 1 else cast(int, e['block_size'])
@@ -475,26 +476,6 @@ class Pak:
             out.append(b); left -= k
         if left: raise ValueError(f'{self.path}: {path} decoded {raw - left:#x} bytes, not {raw:#x}')
         return b''.join(out)
-
-_ZSTD = None
-def zstd_mod():
-    global _ZSTD
-    if _ZSTD is None:
-        try: from compression import zstd
-        except ImportError:
-            import importlib
-            zstd = importlib.import_module('backports.zstd')
-        _ZSTD = zstd
-    return _ZSTD
-
-def zstd_block(b, k):
-    """One Zstandard frame bounded by the pak block's raw size, including frames without a content size."""
-    zstd = zstd_mod()
-    if k < 0: raise zstd.ZstdError(f'negative raw size {k:#x}')
-    z = zstd.ZstdDecompressor(); out = z.decompress(b, max_length=k + 1)
-    if not z.eof or z.unused_data or len(out) != k:
-        raise zstd.ZstdError(f'the frame does not end at its {k:#x} raw bytes')
-    return out
 
 def zlib_block(b, k):
     """A Zlib block of k raw bytes: inflated no further than k (a damaged stream could inflate about 1,000 times its size), short when the stream ends early"""
@@ -555,24 +536,16 @@ def decoded_archive(b, raws):
         ents += struct.pack('<QIIB', off, raw, raw, fr); off += raw
     return head + bytes(ents) + b[tail_at:a['code']] + b''.join(raws)
 
-LZ4_RATIO = 255   # the most an LZ4 block expands: a match-length byte of 255 adds 255 output bytes for one input byte, every other part of a sequence less
-def lz4_raw(b, k, where):
-    """The raw size of an LZ4 block, checked before lz4.block.decompress allocates it: a size from a damaged file can be up to 2^64"""
-    if k > LZ4_RATIO * len(b): raise ValueError(f'{where}: an LZ4 block of {len(b):#x} bytes cannot hold {k:#x}')
-    return k
-
 def lz4_shaders(b, a):
-    """Every shader of an archive decoded as an LZ4 block (Unreal Engine 4.26 and later compress shaders with LZ4 unless the project picks another format: DRAGON QUEST VII Reimagined's
-    64,949), or None when one of the compressed ones is no LZ4 block that decodes to its raw size as an LSLG record (Octopath Traveler 0's Oodle: the game's own decoder is needed)"""
-    import lz4.block
+    """Decode an LZ4 shader archive after checking that each compressed record expands to its declared size as LSLG or as a Switch 2 Sage record.
+    Return None for archives that need the game's Oodle decoder, such as OCTOPATH TRAVELER 0's."""
     out = []
     for off, size, raw, _ in a['shaders']:
         c = b[a['code'] + off:a['code'] + off + size]
         if size == raw: out.append(c); continue
-        if raw > LZ4_RATIO * len(c): return None   # more than an LZ4 block of this size can hold
-        try: d = lz4.block.decompress(c, uncompressed_size=raw)
-        except Exception: return None
-        if len(d) != raw or d[:4] != b'LSLG': return None
+        try: d = lz4_block(c, raw)
+        except ValueError: return None
+        if not d.startswith(b'LSLG') and sage_record(d) is None: return None
         out.append(d)
     return out
 
@@ -669,7 +642,7 @@ class Toc:
                 if not decode: raise ValueError(f'{self.path}: chunk {i} is Oodle-compressed and no decoder was given')
                 out.append(decode(d, raw))
             elif meth == 'Zlib': import zlib; out.append(zlib.decompress(d))
-            elif meth == 'LZ4': import lz4.block; out.append(lz4.block.decompress(d, uncompressed_size=raw))
+            elif meth == 'LZ4': out.append(lz4_block(d, raw, where=self.path))
             else: raise ValueError(f'{self.path}: compression method {meth} is not read')
         s = off - first * self.block_size
         return b''.join(out)[s:s + ln]
@@ -956,16 +929,44 @@ def lslg(s):
     if sections is None: return None
     return s[4:6].decode('latin1'), *sections
 
+def lslg_rt_records(s):
+    """Read the sequential code areas and control sections in an Unreal LSLG ray shader.
+
+    A hit group can contain two modules. Each RT control section ends with 16 bytes after its metadata.
+    """
+    first = s.find(CTL_NVN2)
+    if first < 8: return None
+    end = first + struct.unpack_from('<I', s, first - 4)[0]
+    if end > len(s): return None
+    controls, pos = [], first
+    while pos < end:
+        if end - pos < 0x68 or s[pos:pos + 8] != CTL_NVN2 or s[pos + 0x56] != 8: return None
+        nmeta, pmeta, ncode = struct.unpack_from('<III', s, pos + 0x5c)
+        limit = pos + pmeta + nmeta + 16
+        if pmeta < 0x68 or not nmeta or not ncode or limit > end: return None
+        controls.append((s[pos:limit], ncode))
+        pos = limit
+    total = sum(n for _, n in controls)
+    pos = first - 4 - total
+    if not controls or pos < 4 or struct.unpack_from('<I', s, pos - 4)[0] != total: return None
+    records = []
+    for ctl, ncode in controls:
+        records.append((ctl, s[pos:pos + ncode]))
+        pos += ncode
+    return records
+
 def raw_record(s):
-    """A decoded Switch shader in the untagged layout (Godzilla's Unreal 4.27 IoStore libraries). Code and control use the same length fields as LSLG, with 0x880 control bytes before the tail.
-    The stage comes from the archive's frequency. → (control section, code area), or None without a unique valid layout."""
+    """A decoded Switch shader in the untagged layout (Godzilla's Unreal 4.27 and UE 5.5/5.6 IoStore libraries). Code and control use the same length fields as LSLG, with the control section's own +0x20 length
+    (0x880, or larger when NV assembly text follows +0x878) matching its record length before the tail. The stage comes from the archive's frequency. → (control section, code area), or None without a unique valid layout."""
     if s[:4] == b'LSLG': return None
     found = None
     for marker in re.finditer(CTL_MAGIC, s):
         k = marker.start()
         if s[k:k + 8] == CTL_NVN2: continue
-        sections = _maxwell_sections(s, k, control_size=0x880)
+        sections = _maxwell_sections(s, k)
         if sections is None: continue
+        ctl = sections[0]
+        if len(ctl) < 0x880 or struct.unpack_from('<I', ctl, 0x20)[0] != len(ctl): continue
         if found is not None: return None
         found = sections
     return found

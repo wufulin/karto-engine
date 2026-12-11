@@ -312,10 +312,10 @@ int main(void) { @autoreleasepool {
     pad_ok.k.cfmt[0] = MTLPixelFormatBGRA8Unorm; pad_ok.k.samples = 1; pad_ok.k.blend_en = 1; pad_ok.k.chmask = 0xf;
     pad_ok.k.blend[0] = bs; pad_ok.k.blend[0].pad = 0;
     pad_dirty = pad_ok; pad_dirty.k.blend[0].pad = 0x91a5;
-    pad_bad = pad_ok; pad_bad.k.pso_pad[0] = 1;
+    pad_bad = pad_ok; pad_bad.k.pso_pad = 1;
     char h_ok[sizeof(pso_skey) * 2 + 1], h_dirty[sizeof(pso_skey) * 2 + 1], h_bad[sizeof(pso_skey) * 2 + 1], h_mbad[sizeof(pso_skey) * 2 + 1];
     pso_skey_hex(&pad_ok, h_ok); pso_skey_hex(&pad_dirty, h_dirty); pso_skey_hex(&pad_bad, h_bad);
-    pso_skey msk_bad = msk; msk_bad.k.pso_pad[0] = 1; pso_skey_hex(&msk_bad, h_mbad);
+    pso_skey msk_bad = msk; msk_bad.k.pso_pad = 1; pso_skey_hex(&msk_bad, h_mbad);
     NSString *pad_tsv = [dir stringByAppendingPathComponent:@"pso_pad.tsv"];
     put(dir, @"pso_pad.tsv",
         [NSString stringWithFormat:@"R\t%s\nR\t%s\nR\t%s\nM\t-\t%s\n", h_ok, h_dirty, h_bad, h_mbad]);
@@ -344,6 +344,17 @@ int main(void) { @autoreleasepool {
     g_test_avail_bytes = 800ull << 20;
     warm_budget_begin(1);
     EXPECT_EQ("warm_budget_begin keeps 75% floor when avail0 <= 1 GiB", (long long)(600ull << 20), (long long)atomic_load(&g_warm_avail_floor));
+
+    // Pure warm_budget_floor() contract across macOS (25% spend) and iOS (12.5% spend up to a 7 GiB reserve, 25% above 9.33 GiB).
+    EXPECT_EQ("warm_budget_floor returns 0 for 0 headroom", 0, (long long)warm_budget_floor(0, 1));
+    EXPECT_EQ("macOS warm_budget_floor uses 75% at 8 GiB", (long long)(6ull << 30), (long long)warm_budget_floor(8ull << 30, 0));
+    EXPECT_EQ("iOS warm_budget_floor uses 87.5% at 800 MiB", (long long)(700ull << 20), (long long)warm_budget_floor(800ull << 20, 1));
+    EXPECT_EQ("iOS warm_budget_floor uses 87.5% at 1.2 GiB (1050 MiB > 1 GiB)", (long long)(1050ull << 20), (long long)warm_budget_floor(1200ull << 20, 1));
+    EXPECT_EQ("iOS warm_budget_floor clamps 1.05 GiB to 1 GiB floor", (long long)(1ull << 30), (long long)warm_budget_floor(1075ull << 20, 1));
+    EXPECT_EQ("iOS warm_budget_floor keeps 87.5% at 6 GiB (768 MiB spend)", (long long)((6ull << 30) - (768ull << 20)), (long long)warm_budget_floor(6ull << 30, 1));
+    EXPECT_EQ("iOS warm_budget_floor keeps 7 GiB at 8 GiB (1 GiB spend)", (long long)(7ull << 30), (long long)warm_budget_floor(8ull << 30, 1));
+    EXPECT_EQ("iOS warm_budget_floor holds 7 GiB reserve at 9 GiB", (long long)(7ull << 30), (long long)warm_budget_floor(9ull << 30, 1));
+    EXPECT_EQ("iOS warm_budget_floor restores 75% (3 GiB spend) at 12 GiB", (long long)(9ull << 30), (long long)warm_budget_floor(12ull << 30, 1));
 
     // macOS default pressure level (2 = critical only) ignores warn and trips on critical.
     g_test_avail_bytes = 4ull << 30;
@@ -449,12 +460,14 @@ int main(void) { @autoreleasepool {
         uint64_t trimmed = pbase_trim_archived();
         os_unfair_lock_lock(&g_pbase_lock);
         int arch_gone = hm_get_id(&g_pbase, &bk_arch) == nil;
+        int arch_trimmed = nvn_hm_get(&g_pbase_trimmed, &bk_arch) != NULL;
         int comp_kept = hm_get_id(&g_pbase, &bk_comp) == o_comp;
         uint32_t arch_left = g_pbase_arch.n;
         hm_rel(nvn_hm_del(&g_pbase, &bk_comp));
+        nvn_hm_del(&g_pbase_trimmed, &bk_arch);
         os_unfair_lock_unlock(&g_pbase_lock);
-        EXPECT_EQ("pbase_trim_archived drops archived base and keeps freshly compiled base", 1,
-                  trimmed == 1 && arch_gone && comp_kept && arch_left == 0);
+        EXPECT_EQ("pbase_trim_archived drops archived base, records it as trimmed, and keeps freshly compiled base", 1,
+                  trimmed == 1 && arch_gone && arch_trimmed && comp_kept && arch_left == 0);
     }
 
     // Prefetch defaults to off when shader libraries are copied into malloc (!lib_borrow()), overridable by DM_NVN_PREFETCH.

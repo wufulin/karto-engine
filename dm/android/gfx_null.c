@@ -280,6 +280,10 @@ void mtl_b2tq_seal(mtl_b2tq *t) { (void)t; }
 void mtl_b2tq_set(mtl_b2tq *t, const uint8_t *cmd_base) { (void)t; (void)cmd_base; }
 void mtl_b2tq_release(mtl_b2tq *t, uint64_t fence) { (void)t; (void)fence; }
 int mtl_b2t_snap_on(void) { return 0; }
+void mtl_tex_storage_cpu_written(const tex_t *t) { (void)t; }
+int mtl_tex_write_subregion(const tex_t *t, unsigned level, unsigned layer0, const NVNcopyRegion *r, const uint8_t *src, size_t row, size_t img, int bw, int bh, int bpb) { (void)t; (void)level; (void)layer0; (void)r; (void)src; (void)row; (void)img; (void)bw; (void)bh; (void)bpb; return 0; }
+void mtl_wt_stats(uint64_t *blits, uint64_t *bytes) { if (blits) *blits = 0; if (bytes) *bytes = 0; }
+void mtl_set_present_cap_fps(int fps) { (void)fps; }
 uint64_t mtl_present_screen_wait(double period) { (void)period; return 0; }
 uint64_t mtl_link_drain_take_ns(void) { return 0; }
 void mtl_sub_ready(uint64_t guest_ns) { (void)guest_ns; }

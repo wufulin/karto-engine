@@ -14,3 +14,4 @@ void dispatch_release(void *o);
 typedef struct dm_dispatch_queue *dispatch_queue_t;   // only the global queues, which run each work item on a thread of its own
 dispatch_queue_t dispatch_get_global_queue(long qos, unsigned long flags);
 void dispatch_async_f(dispatch_queue_t q, void *ctx, void (*work)(void *));
+void dispatch_after_f(dispatch_time_t when, dispatch_queue_t q, void *ctx, void (*work)(void *));

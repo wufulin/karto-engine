@@ -58,6 +58,11 @@ void dm_log(const char *fmt, ...) {
 // dm_bigstack_enter_n takes their size in x17 (16-64 bytes, a multiple of 16; the take-over's stub sets it). Frame (on the original stack, 0xb0 bytes): +0x00 x0-x8, x16,
 // +0x50 d0-d7, +0x90 x17 / x19, +0xa0 x29 / x30. After the switch the original sp and the game's return address are stored at the new stack top, the stack arguments copied below
 // them, and x19 (callee-saved, so the implementation keeps it) holds where the pair is; the sp and x19 are restored when the implementation returns
+#ifdef __APPLE__
+#define DM_ALT_ENTRY(s) ".alt_entry " DM_SYM(s) "\n"
+#else
+#define DM_ALT_ENTRY(s) ""
+#endif
 __asm__(
     ".text\n"
     ".p2align 2\n"
@@ -65,8 +70,10 @@ __asm__(
     DM_HIDDEN DM_SYM("dm_bigstack_enter") "\n"
     DM_SYM("dm_bigstack_enter") ":\n"
     "    mov x17, #0\n"
+    // dm_bigstack_enter falls through into dm_bigstack_enter_n, and "blr x16" falls through into dm_bigstack_ret. On Mach-O (.subsections_via_symbols), .alt_entry keeps each label in the atom of the code before it (ThinLTO).
     ".globl " DM_SYM("dm_bigstack_enter_n") "\n"
     DM_HIDDEN DM_SYM("dm_bigstack_enter_n") "\n"
+    DM_ALT_ENTRY("dm_bigstack_enter_n")
     DM_SYM("dm_bigstack_enter_n") ":\n"
     "    sub sp, sp, #0xb0\n"
     "    stp x29, x30, [sp, #0xa0]\n"
@@ -112,6 +119,7 @@ __asm__(
     "3:  blr x16\n"
     ".globl " DM_SYM("dm_bigstack_ret") "\n"
     DM_HIDDEN DM_SYM("dm_bigstack_ret") "\n"
+    DM_ALT_ENTRY("dm_bigstack_ret")
     DM_SYM("dm_bigstack_ret") ":\n"
     "    ldr x9, [x19]\n"
 
@@ -140,9 +148,19 @@ static void log_emit(const char *fmt, va_list *ap) {
 }
 void log_emit_bs(const char *fmt, va_list *ap);
 #ifdef __APPLE__
+#ifdef __APPLE__
+#define DM_ALT_ENTRY(s) ".alt_entry " DM_SYM(s) "\n"
+#else
+#define DM_ALT_ENTRY(s) ""
+#endif
 __asm__(".text\n.p2align 2\n.globl _log_emit_bs\n.private_extern _log_emit_bs\n_log_emit_bs:\n"
         "    adrp x16, _log_emit@PAGE\n    add x16, x16, _log_emit@PAGEOFF\n    b _dm_bigstack_enter\n");
 #else
+#ifdef __APPLE__
+#define DM_ALT_ENTRY(s) ".alt_entry " DM_SYM(s) "\n"
+#else
+#define DM_ALT_ENTRY(s) ""
+#endif
 __asm__(".text\n.p2align 2\n.globl log_emit_bs\n.hidden log_emit_bs\nlog_emit_bs:\n"
         "    adrp x16, log_emit\n    add x16, x16, :lo12:log_emit\n    b dm_bigstack_enter\n");
 #endif

@@ -517,6 +517,27 @@ void dispatch_async_f(dispatch_queue_t q, void *ctx, void (*work)(void *)) {
     if (pthread_create(&th, NULL, dm_async_main, it)) { free(it); work(ctx); return; }
     pthread_detach(th);
 }
+typedef struct { dispatch_time_t when; void *ctx; void (*work)(void *); long qos; } dm_after_item;
+static void *dm_after_main(void *p) {
+    dm_after_item it = *(dm_after_item *)p; free(p);
+    if (it.qos) dm_android_qos_set((qos_class_t)it.qos);
+    if (it.when != DISPATCH_TIME_NOW && it.when != DISPATCH_TIME_FOREVER) {
+        uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+        if (it.when > now) {
+            uint64_t rem = it.when - now;
+            struct timespec ts = {(time_t)(rem / 1000000000ull), (long)(rem % 1000000000ull)};
+            while (nanosleep(&ts, &ts) == -1 && errno == EINTR) {}
+        }
+    }
+    it.work(it.ctx); return NULL;
+}
+void dispatch_after_f(dispatch_time_t when, dispatch_queue_t q, void *ctx, void (*work)(void *)) {
+    dm_after_item *it = malloc(sizeof *it); pthread_t th;
+    if (!it) { work(ctx); return; }
+    *it = (dm_after_item){when, ctx, work, q ? q->qos : 0};
+    if (pthread_create(&th, NULL, dm_after_main, it)) { free(it); work(ctx); return; }
+    pthread_detach(th);
+}
 
 // ---- mergesort (BSD libc): a stable sort; bionic has none (hle_hid.c sorts DM_KEYS steps with it) ----
 int mergesort(void *base, size_t n, size_t size, int (*cmp)(const void *, const void *)) {
