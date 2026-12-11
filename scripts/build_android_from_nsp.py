@@ -202,10 +202,20 @@ def newest(d, what):
     return vs[-1]
 
 
+def configure_dotnet(env):
+    """Discover a .NET 10 runtime/SDK on PATH or Homebrew for non-macOS hosts that build nx_extract / dmsh_xlate from source."""
+    if shutil.which('dotnet', path=env.get('PATH')): return
+    for cand in ('/opt/homebrew/opt/dotnet@10/libexec', '/opt/homebrew/opt/dotnet/libexec', '/usr/local/share/dotnet'):
+        if (Path(cand) / 'dotnet').is_file():
+            env['DOTNET_ROOT'] = cand
+            env['PATH'] = cand + os.pathsep + env.get('PATH', '')
+            return
+
+
 def build_nx_extract(work, logs, env):
-    """build_ipa_from_nsp.py's, with Windows' .exe, and built once per version of its source into <data>/tools/nx_extract-<digest>, which every run then takes:
-    the desktop app reads each game with --info, so a build per folder per read was a dotnet build each time, several at once writing the project's obj/.
-    work is unused (that script's builder put it there)"""
+    """Return the native macOS nx_extract binary when available, or build nx_extract once per source digest via dotnet on Linux/Windows."""
+    if sys.platform == 'darwin' and (REPO / bi.NX_EXTRACT).is_file():
+        return bi.find_nx_extract(REPO, env)
     src = REPO / 'dm/tools/nx_extract'; name = 'nx_extract.exe' if os.name == 'nt' else 'nx_extract'
     h = hashlib.sha256()
     for p in sorted(src.rglob('*')):
@@ -213,6 +223,7 @@ def build_nx_extract(work, logs, env):
         if p.is_file() and not {'bin', 'obj'} & set(rel.parts): h.update(rel.as_posix().encode() + b'\0' + p.read_bytes() + b'\0')
     out = data_dir() / 'tools' / f'nx_extract-{h.hexdigest()[:16]}'
     if (out / name).is_file(): return out / name
+    logs = Path(logs); logs.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='nx_extract_') as tmp:   # built outside and copied in, as that script does: MSBuild breaks on an apostrophe in the path
         # obj/ (the restore's and the compiler's files) goes there too, not into the project: DroidPlay may run from a tree it can't write, such as an AppImage's
         # mount, where the restore stopped with "Permission denied". The trailing separator is MSBuild's rule for this property
@@ -226,9 +237,36 @@ def build_nx_extract(work, logs, env):
     return out / name
 
 
-# build_ipa_from_nsp.py builds nx_extract itself wherever it reads packages (package_reader, which scan() uses) and in the survey, and looks for an executable named
-# nx_extract, which on Windows is nx_extract.exe: every NSP folder stopped there. This script's builder takes its place for the whole run.
-bi.build_nx_extract = lambda repo, work, logs, env: build_nx_extract(work, logs, env)
+def find_dmsh_xlate(logs, env):
+    """Return the shader translator: native macOS binary on Darwin, prebuilt dll if present, or dotnet-built dll on Linux/Windows."""
+    native = REPO / 'dm/gfx/tools/dmsh_xlate_bin/dmsh_xlate'
+    if sys.platform == 'darwin' and native.is_file():
+        return native
+    dll = REPO / 'dm/gfx/tools/dmsh_xlate_bin/dmsh_xlate.dll'
+    if dll.is_file():
+        return dll
+    src = REPO / 'dm/gfx/tools/dmsh_xlate'
+    h = hashlib.sha256()
+    for p in sorted(src.rglob('*')):
+        rel = p.relative_to(src)
+        if p.is_file() and not {'bin', 'obj'} & set(rel.parts): h.update(rel.as_posix().encode() + b'\0' + p.read_bytes() + b'\0')
+    out = data_dir() / 'tools' / f'dmsh_xlate-{h.hexdigest()[:16]}'
+    if (out / 'dmsh_xlate.dll').is_file(): return out / 'dmsh_xlate.dll'
+    logs = Path(logs); logs.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix='dmsh_xlate_') as tmp:
+        t, obj = Path(tmp) / 'out', Path(tmp) / 'obj'
+        bi.run(['dotnet', 'build', src, '-c', 'Release', '-o', t, f'-p:BaseIntermediateOutputPath={obj}{os.sep}', '-v', 'quiet', '-nologo'],
+               logs / 'dmsh_xlate_build.log', env=env)
+        if not (t / 'dmsh_xlate.dll').exists(): raise BuildError(f'dmsh_xlate built without dmsh_xlate.dll (see {logs / "dmsh_xlate_build.log"})')
+        part = out.with_name(f'{out.name}.{os.getpid()}'); bi.rmtree(part); shutil.copytree(t, part)
+        try: os.replace(part, out)
+        except OSError: bi.rmtree(part)
+    return out / 'dmsh_xlate.dll'
+
+
+# On non-macOS hosts (Windows/Linux), override build_ipa_from_nsp.py's macOS-only native find_nx_extract with our dotnet builder.
+if sys.platform != 'darwin':
+    bi.find_nx_extract = lambda repo, env: build_nx_extract(None, data_dir() / 'logs', env)
 
 
 def build_host(sdk, game_id, work, logs, env):   # → (the game's host, the loader, the NDK); VK_DRIVER_LIBS beside them
@@ -405,15 +443,22 @@ def build_shaders(sv, dirs, work, logs, env, g, dlc_roms=(), derive=None, derive
     if not sv: return None, g
     sh = work / 'shader'
     own = not g.dir.resolve().is_relative_to((REPO / 'dm/games').resolve())   # a provisional or derived profile (outside dm/games) takes the split's tables, as build_ipa_from_nsp.py does; the repository's are checked
+    write_tables = own
+    if not own and not g.table('shader_map.tsv').is_file() and derive is not None:
+        # Registered profile without committed shader tables (upstream nxnative Phase E0b):
+        # materialize a shader-only working profile in <work>/profile/<id> so split_shaders writes
+        # shader_map.tsv / shader_facts.tsv there while keeping registered build strictness.
+        g = derive('registered profile without committed shader tables')
+        write_tables = True
     got = {}
     def promote(reason):   # the split calls it only after its strict DLC-only or additive-compute comparison passed, and only when derive was given
         assert derive is not None
         got['g'] = derive(reason); return got['g']
-    dd = (lambda: promote('the installed DLC shader content differs from the registered tables')) if derive and not own else None
-    dc = (lambda: promote('the reader decoded additional compute kernels from this registered build')) if derive and not own else None
+    dd = (lambda: promote('the installed DLC shader content differs from the registered tables')) if derive and not write_tables else None
+    dc = (lambda: promote('the reader decoded additional compute kernels from this registered build')) if derive and not write_tables else None
     try: bi.split_shaders(sys.executable, REPO, [bi.rfs.source(dirs[v]) for v in sv], [dirs[v] / 'ExeFS/main' for v in sv], sh / 'pkg', env, logs, g, own,   # its own stage (a DLC's shaders too)
                           oodle=oodle, dlc_roms=dlc_roms, derive_dlc=dd, derive_compute=dc,
-                          targeted=not own and not derived)   # a profile that registers this version: first only the files its shader map names (docs/reference/packing.md)
+                          targeted=not write_tables and not derived, write_tables=write_tables)   # a profile that registers this version: first only the files its shader map names (docs/reference/packing.md)
     except BuildError as e:
         if not own: raise BuildError(f'{e}\nThe game is not packed: without its shaders it would play its sound over a black screen. Check that the folder holds the versions game profile '
                                      f'{g.id} registers (its game.tsv); if it does, report this build with {logs / "shader_split.log"}') from e
@@ -429,7 +474,8 @@ def build_shaders(sv, dirs, work, logs, env, g, dlc_roms=(), derive=None, derive
     def counted(ln):   # spv_build.py's 'progress: <done>/<total>': the shaders left to translate in this run (droidplay-core#307, a translation of hours showed no count)
         if m := re.fullmatch(r'progress: (\d+)/(\d+)', ln): bi.PROG.set(done=int(m[1]), total=int(m[2]), unit='shaders')
         elif ln.startswith('step: '): bi.PROG.set(step=ln[6:].strip())   # the steps after the first pass, each counted again (droidplay-core#437: 100 % for an hour)
-    try: bi.run([sys.executable, REPO / 'dm/android/tools/spv_build.py', sh / 'pkg', out, '--xlate', REPO / 'dm/gfx/tools/dmsh_xlate_bin/dmsh_xlate.dll',
+    xlate = find_dmsh_xlate(logs, env)
+    try: bi.run([sys.executable, REPO / 'dm/android/tools/spv_build.py', sh / 'pkg', out, '--xlate', xlate,
                  '--facts', g.table('shader_facts.tsv')], logs / 'spv_build.log', env=env, on_line=counted)
     except BuildError as e:
         why = translation_stopped(work, logs / 'spv_build.log')
@@ -1768,9 +1814,12 @@ def check(sdk_arg):
     z = bi._importable('compression.zstd') or bi._importable('backports.zstd')
     row('Python zstd', z, sys.executable, f'{sys.executable} -m pip install backports.zstd (or Python 3.14+)')
     env = dict(os.environ)
-    try: bi.configure_dotnet(env); dn = tool_version(['dotnet', '--version'])
-    except BuildError as e: dn = None; row('.NET SDK 10', False, str(e), 'install the .NET 10 SDK: https://dotnet.microsoft.com/download')
-    else: row('.NET SDK 10', dn and dn.split('.')[0] == '10', dn or 'not found', 'install the .NET 10 SDK: https://dotnet.microsoft.com/download')
+    if sys.platform == 'darwin' and (REPO / bi.NX_EXTRACT).is_file() and (REPO / 'dm/gfx/tools/dmsh_xlate_bin/dmsh_xlate').is_file():
+        row('native nx_extract + dmsh_xlate', True, str(REPO / bi.NX_EXTRACT))
+    else:
+        try: configure_dotnet(env); dn = tool_version(['dotnet', '--version'])
+        except BuildError as e: dn = None; row('.NET SDK 10', False, str(e), 'install the .NET 10 SDK: https://dotnet.microsoft.com/download')
+        else: row('.NET SDK 10', dn and dn.split('.')[0] == '10', dn or 'not found', 'install the .NET 10 SDK: https://dotnet.microsoft.com/download')
     try: sdk = sdk_dir(sdk_arg)
     except BuildError: sdk = None; row('Android SDK', False, *sdk_not_found())
     else: row('Android SDK', True, str(sdk))
@@ -1922,7 +1971,7 @@ def game_files(fam, kind):   # what the game was read from, for the desktop app:
 def info(src, keys=None, want=None):
     sys.path.insert(0, str(REPO / 'dm/games')); import game as gamemod
     sys.path.insert(0, str(REPO / 'dm/tools')); import nacp
-    env = dict(os.environ); bi.configure_dotnet(env)
+    env = dict(os.environ); configure_dotnet(env)
     nsp_dir, app, fam, kind = scan(src, keys, env, nsz=False, want=want)
     tid = f'{app:016X}'; g = gamemod.by_title(app); prov = False
     if g is None: g = provisional_profile(gamemod, nsp_dir, app); prov = g is not None   # an experimental build's: its art, versions and host show like a profiled game's
@@ -2053,7 +2102,7 @@ def main(argv):
     import profile_guess; bi.pg = profile_guess
     sys.path.insert(0, str(REPO / 'dm/tools')); import nacp; bi.nacp = nacp
     sdk = sdk_dir(a.sdk)
-    env = dict(os.environ); bi.configure_dotnet(env)
+    env = dict(os.environ); configure_dotnet(env)
     nsp_dir, app, fam, kind = scan(src, keys, env, nsz=False, want=title_id(a.title_id))   # NSZ files are decompressed once the profile is known: a game this computer can't build stops first
     def unpack(fam): return bi.decompress_nsz(nsp_dir, app, fam, keys, env) if kind is None else fam   # nothing left to do for a fam decompressed already
     g = gamemod.by_title(app)
@@ -2136,7 +2185,7 @@ def main(argv):
             if kind == 'nup': return bi.extract_nup(ex, v, u or b, b, app, fam['nup'])
             if kind == 'seed': return bi.extract_seed(ex, v, u or b)
             if kind == 'folder': return bi.extract_dump(ex, v, u or b, app)
-            return bi.extract(nx, keys, ex, v, b, u, None, logs, g, app)
+            return bi.extract(nx, keys, ex, v, b, u, logs, app, REPO)
         game = extract(pkg_ver)
         src, name = bi.pg.build_sources(game / 'ExeFS', bi.rfs.source(game), g.words('modules') or ['main']), nacp.name(game / 'control.nacp') or g.get('name', '') or g.id
         mac_oodle = mac_decoder(nsp_dir, work, g, pkg_ver, game, env) if src['oodle_packs'][0] else None   # not only with sv: a build mismatch below sets it
@@ -2158,7 +2207,7 @@ def main(argv):
             say(note); runtime = bool(prov)
             if runtime: bi.PROG.event('run_time_shaders', title_id=g.id, name=name, game_app=a.game_apk)   # the desktop app's notice and its Update shaders, highlighted
         g = bi.rewrite(sys.executable, REPO, game / 'ExeFS', patched, env, logs, g, bool(prov))
-        if prov or derived: bi.provisional_prep(sys.executable, REPO, env, logs, g); g = bi.refine_after_rewrite(g, game, patched, reg if derived else None)
+        if prov or derived: bi.provisional_prep(sys.executable, REPO, env, logs, g)
         # the DLC in the folder, as for iOS: <id>_build/aoc/<index>.img, which push_game copies to the game's aoc/ and the host mounts and reports as owned (DM_AOC_DIR).
         # It was not extracted for Android: The Binding of Isaac's Repentance (DLC 010021C000B6B001) started as Afterbirth+
         aoc = bi.extract_aoc(nx, keys, REPO, work, app, fam, logs)

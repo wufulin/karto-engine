@@ -852,7 +852,7 @@ def code_probe(nsp_dir, app, fam, keys, repo, env):
     PROG.plan(1); PROG.stage('survey: graphics check', step='reading the code modules' if files else 'build nx_extract')
     if files: code_modules(fam, upd or fam['base'], tmp / 'ExeFS')
     else:
-        nx = build_nx_extract(repo, work, logs, env); PROG.set(step='reading the code modules')
+        nx = find_nx_extract(repo, env); PROG.set(step='reading the code modules')
         run([nx, keys, fam['base'], upd or '-', tmp, '--code-only'] + extract_flags(app), logs / 'code_only.log', ok=(4,))   # 4: a sparse base game alone
     PROG.end(); return tmp
 
