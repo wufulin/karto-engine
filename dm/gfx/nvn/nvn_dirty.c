@@ -43,7 +43,7 @@ enum { BLK_SHIFT = 10, BLK = 1 << BLK_SHIFT, NBLK = 256, MAX_RANGE = BLK * NBLK 
 // without a fault. A stamp older than born therefore counts as written (nvn_dirty_since_cached, nvn_dirty_since_except).
 // pins: the lock-free readers (the fault hook, the host pre-write hook, the dirty checks, describe) pin a slot before they read its fields past base and end, and add_range rewrites a
 // retired slot for the next pool only once none holds it (pin). base and end are read before the pin, to pass over slots that cannot hold the address, so they are atomic
-typedef struct { _Atomic uintptr_t base, end; uintptr_t mem; _Atomic uint8_t *state; _Atomic uint64_t *gen; _Atomic(_Atomic uint8_t *) sparse; size_t cap; _Atomic int live, pins; _Atomic uint64_t born; int shared_n; } range_t;   // sparse: per page, protected for a placement sparse tile (nvn_dirty_protect_sparse); shared_n: live ranges overlapping [base, end), under g_slot_mu
+typedef struct { _Atomic uintptr_t base, end; uintptr_t mem; _Atomic uint8_t *state; _Atomic uint64_t *gen; _Atomic(_Atomic uint8_t *) sparse; size_t cap; _Atomic int live, pins; _Atomic uint64_t born; _Atomic int shared_n; } range_t;   // sparse: per page, protected for a placement sparse tile (nvn_dirty_protect_sparse); shared_n: live ranges overlapping [base, end), mutated under g_slot_mu while g_range_epoch is odd
 static inline uintptr_t rb(range_t *r) { return atomic_load_explicit(&r->base, memory_order_relaxed); }
 static inline uintptr_t re(range_t *r) { return atomic_load_explicit(&r->end, memory_order_relaxed); }
 static inline uintptr_t rbu(range_t *r) { return dirty_untag(rb(r)); }
@@ -272,7 +272,29 @@ static int release_pages(range_t *r, uintptr_t p, uintptr_t q, _Atomic uint64_t 
 }
 static void prep_write(void *addr, size_t len) {
     uintptr_t a = dirty_untag((uintptr_t)addr), e = a + len; int in = 0;
-    if (!len) return;
+    if (!len || e < a) return;
+    // Fast path: when the range registry is stable (even g_range_epoch) and a single unshared pool covers [a, e),
+    // use find_span's thread-local cache instead of scanning all g_nr pools on every write-back.
+    uint64_t epoch = atomic_load_explicit(&g_range_epoch, memory_order_acquire);
+    if (!(epoch & 1)) {
+        uint64_t pdone = atomic_load(&g_prot_done);
+        range_t *r = find_span(a, len);
+        if (r && pin(r)) {
+            uintptr_t base = rbu(r), end = reu(r);
+            int shared = atomic_load_explicit(&r->shared_n, memory_order_relaxed);
+            if (!shared && a >= base && e <= end && atomic_load(&g_range_epoch) == epoch) {
+                int released = release_pages(r, (a - base) >> g_shift, (e - 1 - base) >> g_shift, &g_preps);
+                unpin(r);
+                if (atomic_load(&g_range_epoch) == epoch && (!released || atomic_load(&g_prot_begun) == pdone)) {
+                    own_note();
+                    return;
+                }
+                in = 1;
+            } else {
+                unpin(r);
+            }
+        }
+    }
     for (int tries = 0; tries < 1000; tries++) {
         uint64_t pdone = atomic_load(&g_prot_done);
         int n = atomic_load(&g_nr), released = 0;
@@ -339,12 +361,13 @@ void nvn_dirty_add_range(const void *mem, size_t size) {
     atomic_store_explicit(&r->base, base, memory_order_relaxed); atomic_store_explicit(&r->end, end, memory_order_relaxed); r->mem = (uintptr_t)mem; r->state = state; r->gen = gen;
     atomic_store_explicit(&r->born, atomic_fetch_add(&g_now, 1) + 1, memory_order_relaxed); atomic_fetch_add(&g_now, 1);   // published by the release store of live below; stamps taken from now on are past it
     int shared = 0;
+    uintptr_t ubase = dirty_untag(base), uend = dirty_untag(end);
     for (int i = 0; i < n; i++) {
         if (i == slot || !live_at(i)) continue;
         range_t *c = rg(i);
-        if (rb(c) < end && re(c) > base) { c->shared_n++; shared++; }
+        if (rbu(c) < uend && reu(c) > ubase) { atomic_fetch_add_explicit(&c->shared_n, 1, memory_order_relaxed); shared++; }
     }
-    r->shared_n = shared;
+    atomic_store_explicit(&r->shared_n, shared, memory_order_relaxed);
     if (slot == n) atomic_store(&g_nr, n + 1);
     atomic_store_explicit(&r->live, 1, memory_order_release);
     atomic_fetch_add(&g_range_epoch, 1);
@@ -359,14 +382,14 @@ void nvn_dirty_remove_range(const void *mem) {
     if (r) {
         atomic_fetch_add(&g_range_epoch, 1);
         prep_write((void *)rb(r), re(r) - rb(r));
-        if (r->shared_n) {
-            uintptr_t base = rb(r), end = re(r);
+        if (atomic_load_explicit(&r->shared_n, memory_order_relaxed)) {
+            uintptr_t ubase = rbu(r), uend = reu(r);
             for (int i = 0; i < n; i++) {
                 range_t *c = rg(i);
                 if (c == r || !live_at(i)) continue;
-                if (rb(c) < end && re(c) > base) c->shared_n--;
+                if (rbu(c) < uend && reu(c) > ubase) atomic_fetch_sub_explicit(&c->shared_n, 1, memory_order_relaxed);
             }
-            r->shared_n = 0;
+            atomic_store_explicit(&r->shared_n, 0, memory_order_relaxed);
         }
         atomic_store(&r->live, 0);   // seq_cst: against pin (the reuse in add_range reads the pin count)
         atomic_fetch_sub(&g_live, 1);
@@ -542,7 +565,7 @@ static void protect_span_in(const void *span, const void *addr, size_t len, int 
     pthread_mutex_lock(&g_slot_mu);
     range_t *r = (range_t *)span;
     if (!r || !atomic_load_explicit(&r->live, memory_order_acquire) || a < rbu(r) || end > reu(r)) r = find_span(a, len);
-    if (r && !r->shared_n) {
+    if (r && !atomic_load_explicit(&r->shared_n, memory_order_relaxed)) {
         protect_range_locked(r, a, end, sparse);
         pthread_mutex_unlock(&g_slot_mu);
         return;

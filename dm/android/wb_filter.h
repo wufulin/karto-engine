@@ -11,10 +11,10 @@
 #include <stdint.h>
 #include <string.h>
 
-enum { WBF_SH = 16, WBF_BITS = 512, WBF_SPAN = 16, WBF_WIDE = 4, WBF_UWIDE = 16 };   // WBF_WIDE: a chunk's wide ranges at most; WBF_UWIDE: the chunks in flight together
+enum { WBF_SH = 16, WBF_BITS = 2048, WBF_SPAN = 16, WBF_WIDE = 4, WBF_UWIDE = 16 };   // WBF_WIDE: a chunk's wide ranges at most; WBF_UWIDE: the chunks in flight together
 typedef struct { uint64_t bit[WBF_BITS / 64]; uintptr_t wlo[WBF_UWIDE], whi[WBF_UWIDE]; int nwide, maxwide, ok; } wb_filter;
 
-static inline unsigned wbf_hash(uintptr_t g) { return (unsigned)(((uint64_t)g * 0x9e3779b97f4a7c15ull) >> (64 - 9)); }   // 0..511
+static inline unsigned wbf_hash(uintptr_t g) { return (unsigned)(((uint64_t)g * 0x9e3779b97f4a7c15ull) >> (64 - 11)); }   // 0..2047
 static inline void wbf_reset(wb_filter *f, int maxwide) { memset(f, 0, sizeof *f); f->maxwide = maxwide < WBF_UWIDE ? maxwide : WBF_UWIDE; f->ok = 1; }
 static inline void wbf_add(wb_filter *f, uintptr_t lo, uintptr_t hi) {   // [lo, hi): a range the chunk writes (or a queued copy reads)
     if (!f->ok || hi <= lo) return;

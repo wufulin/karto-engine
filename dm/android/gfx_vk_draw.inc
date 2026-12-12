@@ -133,7 +133,7 @@ typedef struct {
     struct lmod *modtff;   // the capture's fragment shader (tf_frag): modtf is then the shader wrapped by spv_tff_vs, not its .tf.spv; NULL on the vertex-stage capture
     struct lmod *modvsf, *modvsp;   // a vertex shader that writes memory, run as a fragment shader over points (vsf_on, spv_vsfrag.h): the shader made a fragment shader, and its pass-through vertex shader
     uint8_t nost;   // its mod and modz have no memory writes (spv_nostore.h): its rasterized draws have the fragment form make them first (vsw_pre)
-    uint32_t tf_stride[4]; VkDescriptorSetLayout dsl_tf;
+    uint32_t tf_stride[4]; uint8_t tf_full[4]; VkDescriptorSetLayout dsl_tf;
     int ncb, nsb, ntx, nim; rb_cbuf cb[CB_MAX]; rb_sbuf sb[16]; rb_tex tx[64], im[16];
     VkDescriptorSetLayout dsl, dsl_push;
     uint8_t can_push;   // VK_KHR_push_descriptor eligible (E2 P2.1: !ndyn, !modvsf, total descriptors <= g_max_push_desc)
@@ -158,6 +158,7 @@ typedef struct {
     uint64_t e5[2]; void *cpe5[2];   // compute: sets of storage image bindings bound to E5B9G9R9 textures, and its pipeline for each with those packed (cpipe_e5, spv_e5.h)
     uint8_t upsq;   // a compute shader DM_VK_UPSCALER_SQUARE_CS lists: its dispatches are replaced (gfx_vk_upsq.inc)
     uint8_t cdim;   // a compute shader that may read its group counts from its c0 bank (spv_cdim.h): an indirect dispatch on the GPU's arguments copies them there first (vk_dispatch)
+    uint8_t cbinst;   // DMSH_C0_BASE_INSTANCE (c0[0x644]): 0 unread, 1 read from c0 directly (GPU indirect draw patches it), 2 vertex shader rewritten to add BuiltIn BaseInstance (spv_binst.h)
     const spv_bmap *bmap;   // its set's binding numbers compacted (spv_bind.h): NULL when none is at SPV_BIND_FROM or past it; its modules and its layout take it
     struct memu_t *memu;   // a task or mesh shader's compute form, on a GPU without VK_EXT_mesh_shader (gfx_vk_meshemu.inc: its facts, pipeline and pass-through vertex shader)
     uint8_t tbrows;   // a texture slot of it read a buffer texture as rows (tex_rows_slot, stage_textures): draw_view lands pending writes to those first
@@ -181,6 +182,18 @@ static uint8_t sh_cdim(const vshader *s, const uint32_t *w, size_t nw) {
     uint32_t *sc = malloc((size_t)w[3] * sizeof *sc); if (!sc) return 1;
     int r = spv_cdim_read(w, nw, (uint32_t)s->cb[k].binding, sc); free(sc);
     g_cdim_no += !r; return (uint8_t)r;
+}
+static int spv_binst_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_VK_SPV_BINST"); v = !(e && *e == '0'); if (!v) LOG("[vk] DM_VK_SPV_BINST=0: vertex shaders read base_instance from c0[0x644] as translated"); } return v; }
+static uint64_t g_binst_shaders;
+static uint8_t sh_cbinst(const vshader *s, const uint32_t *w, size_t nw) {
+    if (nw < 5 || !w[3]) return 1;
+    int k = 0; while (k < s->ncb && s->cb[k].slot != 0) k++;
+    if (k == s->ncb) return 0;
+    uint32_t *sc = malloc(2u * (size_t)w[3] * sizeof *sc); if (!sc) return 1;
+    int r = spv_binst_check(w, nw, (uint32_t)s->cb[k].binding, sc, NULL, NULL, NULL);
+    free(sc);
+    if (r == 2 && !(s->stage == SH_VS && !s->memu && !s->nost && !s->modvsf && spv_binst_on())) r = 1;
+    return (uint8_t)r;
 }
 // Which storage buffers a draw's shader writes in an order-free way (ofw.h), from its module as packed (the file's binding numbers, as res.json's). A dispatch's are left as
 // they are: a dispatch writes on its chunk's copy already, behind a barrier (buf_fwd); so is a task or mesh shader in compute form (its kernels are dispatches)
@@ -762,6 +775,24 @@ static size_t spv_fit_shx(const uint32_t *code, size_t nw, const char *what, uin
     if (vk_debug()) LOG("[vk] %s: %d shuffles made ShuffleXor", what, ns);
     *out = o; return k;
 }
+static __thread int t_binst_info;   // what spv_fit_binst did since sh_get cleared it: bit 1 rewritten, bit 2 requested module could not be rewritten
+static size_t spv_fit_binst(const uint32_t *code, size_t nw, uint32_t binding, const char *what, uint32_t **out) {
+    *out = NULL;
+    if (nw < 5 || !code[3]) { t_binst_info |= 2; return 0; }
+    uint32_t *sc = malloc(2u * (size_t)code[3] * sizeof *sc);
+    if (!sc) { t_binst_info |= 2; return 0; }
+    size_t need = 0, k = 0; int rc = 1; uint32_t *o = NULL;
+    spv_binst_rewrite(code, nw, binding, sc, NULL, 0, &need, &rc);
+    if (rc == 2 && need && (o = malloc(need * 4))) k = spv_binst_rewrite(code, nw, binding, sc, o, need, &need, &rc);
+    free(sc);
+    if (rc == 0) { free(o); return 0; }   // variant does not read c0[0x644] at all
+    if (!k) { free(o); t_binst_info |= 2; return 0; }
+    t_binst_info |= 1;
+    static _Atomic int logged;
+    if (!atomic_exchange(&logged, 1))
+        LOG("[vk] vertex shaders reading base_instance from c0[0x644] add hardware BuiltIn BaseInstance instead (spv_binst.h; DM_VK_SPV_BINST=0: off). First: %s", what);
+    *out = o; return k;
+}
 static size_t spv_pool_fit(const uint32_t *code, size_t nw, const char *what, uint32_t **out);   // gfx_vk_pool.inc
 static size_t spv_fit_harr(const uint32_t *code, size_t nw, const char *what, uint32_t **out);   // after gfx_vk_pool.inc (POOL_SET)
 static int pool_on(void); static void pool_note_shader(vshader *s, int info); static void pool_drop_view(VkImageView iv);
@@ -973,24 +1004,38 @@ static vshader *sh_get(const char *key) {
         s->tf_stride[b] = tfl.stride[b] = (uint32_t)a->kid[b].kid[1].num;
         const jv *ou = &a->kid[b].kid[0];
         for (int q = 0; ou->t == 3 && q < ou->n && tfl.nout[b] < SPV_TFF_MAX_OUT; q++) if (ou->kid[q].t == 3 && ou->kid[q].n == 2) {
-            tfl.loc[b][tfl.nout[b]] = (uint8_t)ou->kid[q].kid[0].num; tfl.ncomp[b][tfl.nout[b]++] = (uint8_t)ou->kid[q].kid[1].num; } }
+            tfl.loc[b][tfl.nout[b]] = (uint8_t)ou->kid[q].kid[0].num; tfl.ncomp[b][tfl.nout[b]++] = (uint8_t)ou->kid[q].kid[1].num; }
+        uint32_t fw = 0; for (uint32_t q = 0; q < tfl.nout[b]; q++) fw += tfl.ncomp[b][q];
+        s->tf_full[b] = (uint8_t)(s->tf_stride[b] && fw * 4u == s->tf_stride[b]); }
     int has_tf = (s->tf_stride[0] | s->tf_stride[1] | s->tf_stride[2] | s->tf_stride[3]) != 0; uint32_t tf_outs = 0, tf_ver = 0;
     js_free(&r);
     sh_bind_map(s);   // before its modules: they and the layout below take the same numbers
-    t_pool_info = 0; t_harr_info = 0; t_lbase_info = 0;
+    t_pool_info = 0; t_harr_info = 0; t_lbase_info = 0; t_binst_info = 0;
     if (s->stage == SH_VS && rd_writes(s) && vsf_on()) { vsf_modules(s, p, sizeof p); s->nost = vsw_ok(s); }   // its writes run in the fragment stage, and its own modules (the capture's too) go without them
-    snprintf(p, sizeof p, s->memu ? "%s/%s.cs.spv" : "%s/%s.spv", g_spv_dir, s->key); s->mod = s->nost ? lm_new_nost(p, s->bmap, &s->b0) : sh_module(s, p, &s->b0);   // (a task / mesh shader in compute form: its kernel, through the same rewrites and binding map)
+    snprintf(p, sizeof p, s->memu ? "%s/%s.cs.spv" : "%s/%s.spv", g_spv_dir, s->key);
     { size_t nw = 0; uint32_t *w = spv_read(p, &nw);
-      if (w) { if (s->stage == SH_CS || s->memu) s->tgs = tgs_bytes(w, nw, s->key); if (has_tf && nw > 1) { tf_outs = spv_tff_outs(w, nw); tf_ver = w[1]; } spv_io(w, nw, &s->io_in, &s->io_out); ofw_note(s, w, nw); if (s->stage == SH_CS && !s->memu) s->cdim = sh_cdim(s, w, nw); s->vid = s->stage == SH_VS && spv_vid(w, nw); s->wlayer = s->stage != SH_PS && s->stage != SH_CS && spv_layer_out(w, nw); uint32_t ext[CB_MAX]; (cb_ext2_on() ? spv_cb_ext2 : spv_cb_ext)(w, nw, s->cb, s->ncb, ext); cb_ext_pick(s, ext, rext); free(w); } }
+      if (w) { if (s->stage == SH_CS || s->memu) s->tgs = tgs_bytes(w, nw, s->key); if (has_tf && nw > 1) { tf_outs = spv_tff_outs(w, nw); tf_ver = w[1]; } spv_io(w, nw, &s->io_in, &s->io_out); ofw_note(s, w, nw); if (s->stage == SH_CS && !s->memu) s->cdim = sh_cdim(s, w, nw); else if (!s->memu) s->cbinst = sh_cbinst(s, w, nw); s->vid = s->stage == SH_VS && spv_vid(w, nw); s->wlayer = s->stage != SH_PS && s->stage != SH_CS && spv_layer_out(w, nw); uint32_t ext[CB_MAX]; (cb_ext2_on() ? spv_cb_ext2 : spv_cb_ext)(w, nw, s->cb, s->ncb, ext); cb_ext_pick(s, ext, rext); free(w); } }
+    uint32_t c0b_arg = 0;
+    if (s->cbinst == 2) { for (int k = 0; k < s->ncb; k++) if (s->cb[k].slot == 0) { c0b_arg = (uint32_t)s->cb[k].binding + 1u; break; } }
+    s->mod = lm_new_x(p, 0, 0, s->nost ? 3 : 0, 0, NULL, s->bmap, c0b_arg, &s->b0);   // (a task / mesh shader in compute form: its kernel, through the same rewrites and binding map)
     sh_bind_apply(s);   // the layout and stage_set's writes from here on: the numbers the modules have (the matching above read the file's)
-    if (s->stage == SH_VS || (s->stage == SH_MS && !s->memu)) { snprintf(p, sizeof p, "%s/%s.z.spv", g_spv_dir, s->key); s->modz = s->nost ? lm_new_nost(p, s->bmap, &s->b0) : sh_module(s, p, &s->b0); }
+    if (s->stage == SH_VS || (s->stage == SH_MS && !s->memu)) { snprintf(p, sizeof p, "%s/%s.z.spv", g_spv_dir, s->key); s->modz = lm_new_x(p, 0, 0, s->nost ? 3 : 0, 0, NULL, s->bmap, c0b_arg, &s->b0); }
     if (t_lbase_info & 1) { s->lbpc = 1; s->lbase = s->stage == SH_VS && s->wlayer && !(t_lbase_info & 2); }   // its modules read the layer base (spv_fit_lbase)
     if (has_tf && s->stage == SH_VS && tf_frag()) {   // the fragment-stage capture; if it cannot be made, the .tf.spv below (which tf_capture refuses on such a GPU, RED 115)
-        snprintf(p, sizeof p, "%s/%s.spv", g_spv_dir, s->key); s->modtf = s->nost ? lm_new_tn(p, s->bmap, &s->b0) : lm_new_t(p, s->bmap, &s->b0);
+        snprintf(p, sizeof p, "%s/%s.spv", g_spv_dir, s->key); s->modtf = lm_new_x(p, 0, 0, s->nost ? 4 : 1, 0, NULL, s->bmap, c0b_arg, &s->b0);
         if (s->modtf) s->modtff = tff_fs_mod(s, &tfl, tf_outs, tf_ver);
         if (!s->modtff) s->modtf = NULL;   // (an lmod is never freed: its module may be in a pipeline being made)
     }
-    if (has_tf && !s->modtf) { snprintf(p, sizeof p, "%s/%s.tf.spv", g_spv_dir, s->key); s->modtf = s->nost ? lm_new_nost(p, s->bmap, &s->b0) : sh_module(s, p, &s->b0); }
+    if (has_tf && !s->modtf) { snprintf(p, sizeof p, "%s/%s.tf.spv", g_spv_dir, s->key); s->modtf = lm_new_x(p, 0, 0, s->nost ? 3 : 0, 0, NULL, s->bmap, c0b_arg, &s->b0); }
+    if (c0b_arg) {
+        if ((t_binst_info & 2) || !(t_binst_info & 1)) {   // defensive: any variant failed to rewrite -> revert all variants to unrewritten c0[0x644]
+            s->cbinst = 1;
+            snprintf(p, sizeof p, "%s/%s.spv", g_spv_dir, s->key); s->mod = s->nost ? lm_new_nost(p, s->bmap, &s->b0) : sh_module(s, p, &s->b0);
+            if (s->modz) { snprintf(p, sizeof p, "%s/%s.z.spv", g_spv_dir, s->key); s->modz = s->nost ? lm_new_nost(p, s->bmap, &s->b0) : sh_module(s, p, &s->b0); }
+            if (s->modtf) { if (s->modtff) { snprintf(p, sizeof p, "%s/%s.spv", g_spv_dir, s->key); s->modtf = s->nost ? lm_new_tn(p, s->bmap, &s->b0) : lm_new_t(p, s->bmap, &s->b0); }
+                            else { snprintf(p, sizeof p, "%s/%s.tf.spv", g_spv_dir, s->key); s->modtf = s->nost ? lm_new_nost(p, s->bmap, &s->b0) : sh_module(s, p, &s->b0); } }
+        } else g_binst_shaders++;
+    }
     if (!s->mod) return NULL;
     // a pool read spv_pool left, or pool arrays res.json names that it found no variable for: their arrays would be in no layout
     if (s->pool && !(t_pool_info & (SPV_POOL_IMG | SPV_POOL_SMP)) && !(t_pool_info & SPV_POOL_FAIL)) { t_pool_info |= SPV_POOL_FAIL; static int nl; if (nl++ < 8) LOG("[RED] [vk] shader %s: res.json names texture pool arrays its module does not have as spv_pool knows them: its draws are dropped", s->key); }
@@ -2764,6 +2809,13 @@ static uint32_t g_cdim[3];   // the current dispatch's group counts (c0 + 0x200 
 // android_defaults.txt: Ocarina of Time's) turns it on; off by default until more games have run it
 static int ind_fwd_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_VK_IND_FWD"); v = e && *e == '1'; if (v) LOG("[vk] DM_VK_IND_FWD=1: an indirect dispatch whose arguments a dispatch wrote runs on the GPU's copy of them"); } return v; }
 static VkBuffer g_c0_b; static VkDeviceSize g_c0_off;   // where stage_set put the compute c0 bank (the arena): the GPU writes the counts into it
+// GPU indirect draw forwarding (DM_VK_DRAW_IND_FWD=0: always read indirect args on the CPU, as before)
+static int draw_ind_fwd_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_VK_DRAW_IND_FWD"); v = !(e && *e == '0'); if (!v) LOG("[vk] DM_VK_DRAW_IND_FWD=0: indirect draw arguments are always read on the CPU"); } return v; }
+static uint64_t g_dind_gpu, g_dind_c0, g_dind_cpu, g_dind_fb;
+static int g_dind_gpu_on, g_dind_ib_fwd;
+static VkBuffer g_dind_b, g_dind_ib_b; static VkDeviceSize g_dind_o, g_dind_ib_o;
+static uint64_t g_dind_aseq;
+static VkBuffer g_gc0_b[5]; static VkDeviceSize g_gc0_off[5]; static uint8_t g_gc0_has[5];
 static uint64_t g_ind_nocpy, g_ind_nocpy_free;   // of g_ind_gpu, its shader reads no group count (no copy into its bank: spv_cdim.h); of them, after no barrier
 static uint64_t g_ind_gpu, g_ind_cpu, g_ind_cpu_wait, g_ind_seq, g_ind_inpl;   // g_ind_inpl: of g_ind_gpu, read in place in a placed pool   // indirect dispatches run on the GPU's copy of their arguments / with the arguments read on the CPU / of them, after a wait
 // The GPU's copy of the arguments is good only in the chunk they were looked up from: fwd_find keeps the writer's chunk (its arena holds the copy) from being recorded again
@@ -2919,13 +2971,15 @@ static int ub_fwd(uint64_t addr, uint64_t n, VkBuffer *b, VkDeviceSize *o) { ret
 static int wb_promote_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_VK_WB_PROMOTE"); v = !(e && *e == '0'); if (!v) LOG("[vk] DM_VK_WB_PROMOTE=0: a read of a draw's pending storage buffer write waits for the GPU"); } return v; }
 static uint64_t g_wb_promote;   // draws' writes made forwardable for a later read
 static void wb_promote(uintptr_t lo, uintptr_t hi) {
-    if (!C || hi <= lo || vk_safe() || !buf_fwd_on() || !wb_promote_on()) return;
-    int copy = 0; for (int k = 0; k < C->ncop; k++) if (C->cop[k].dst < hi && lo < C->cop[k].dst + C->cop[k].n) copy = 1;
+    if (!C || hi <= lo || C->nfwd >= C->nwb || vk_safe() || !buf_fwd_on() || !wb_promote_on()) return;
+    if (wbf_skip(C, lo, hi)) return;
     int n = g_fwd_nwb >= 0 && g_fwd_nwb <= C->nwb ? g_fwd_nwb : C->nwb;
-    for (int i = n - 1; i >= 0; i--) { wb_t *w = &C->wb[i]; if (!wb_hits(w, lo, hi)) continue;   // the newest that writes into the range decides
-        if (w->ofw && !w->og) return;   // an order-free write's copy from the identity is not the range's bytes (ofw_bind): the read waits for it to land (one from the bytes is forwardable already)
-        if (wb_promote_ok(lo, hi, (uintptr_t)w->dst, w->row_bytes, w->rows, w->st, w->fwd, w->inpl, w->lin, w->ds_n != 0, copy)) { rp_end(); cb_barrier(); w->fwd = 1; C->nfwd++; g_wb_promote++; }
-        return; }
+    int i = wbi_find_newest(C, n, lo, hi);
+    if (i < 0) return;
+    int copy = 0; for (int k = 0; k < C->ncop; k++) if (C->cop[k].dst < hi && lo < C->cop[k].dst + C->cop[k].n) copy = 1;
+    wb_t *w = &C->wb[i];   // the newest that writes into the range decides
+    if (w->ofw && !w->og) return;   // an order-free write's copy from the identity is not the range's bytes (ofw_bind): the read waits for it to land (one from the bytes is forwardable already)
+    if (wb_promote_ok(lo, hi, (uintptr_t)w->dst, w->row_bytes, w->rows, w->st, w->fwd, w->inpl, w->lin, w->ds_n != 0, copy)) { rp_end(); cb_barrier(); w->fwd = 1; C->nfwd++; g_wb_promote++; }
 }
 // A storage buffer a discarded draw writes (run as a dispatch: g_vdisp), bound on a copy of its whole home range (rd_home.h) that is a forwardable write-back of the chunk,
 // so the draws after it find every byte they bind in that one write-back (fwd_find) and read it on the GPU. The chunk's first such write makes the copy (rd_home_copy):
@@ -3038,10 +3092,11 @@ static int wl_gpu_copy(uint64_t addr, size_t n, VkBuffer fb, VkDeviceSize fo, ui
     size_t rn = (n + 15) & ~(size_t)15; VkBuffer sb_; VkDeviceSize so;
     if (!ar_alloc(rn, b, ao)) return 0;
     int blk = C->ar_last; uint8_t *snap = ar_alloc(rn, &sb_, &so); if (!snap) return 0;
+    int sblk = C->ar_last;
     VkCommandBuffer c = cb(); if (!c) return 0;
     VkBufferCopy r[2] = {{fo, *ao, n}, {fo, so, n}}; vkCmdCopyBuffer(c, fb, *b, 1, &r[0]); vkCmdCopyBuffer(c, fb, sb_, 1, &r[1]); cb_barrier();
     wb_t *w = wb_add(); if (!w) return 0;
-    *w = (wb_t){-1 - blk, (size_t)*ao, n, 1, n, n, (uint8_t *)(uintptr_t)addr, snap}; w->gsnap = 1; w->ofw = ofw; w->ofk = ofk; w->og = ofw != 0; w->fwd = 1; C->nfwd++;
+    *w = (wb_t){-1 - blk, (size_t)*ao, n, 1, n, n, (uint8_t *)(uintptr_t)addr, snap}; w->gsnap = 1; w->gsnap_blk = sblk; w->gsnap_off = (size_t)so; w->ofw = ofw; w->ofk = ofk; w->og = ofw != 0; w->fwd = 1; C->nfwd++;
     w->wlok = note ? wl_later(C->nwb - 1, kind) : 1;   // (room is kept for it: wl_wplan, ofw_bind)
     g_wl_n[ofw ? 3 : note ? 4 : 9]++; return 1;
 }
@@ -3423,7 +3478,7 @@ static int ext_check(void) { static int v = -1; if (v < 0) { const char *e = get
 static uint64_t g_sup_written, g_sup_skipped;   // stages that wrote the support buffer / left it unwritten (stage_set)
 // g_ucopy_bytes / g_ucopy_shadow: what the misses copied to the arena and again to the shadows, two memcpy of the same n bytes, both saved by a smaller extent (cb_ext_pick);
 // DM_VK_EXT_CHECK's whole copies are in neither, so with it on they do not compare with a run without
-static ucopy_t g_ucopy[1024]; static uint64_t g_ucopy_hit, g_ucopy_miss, g_ucopy_bytes, g_ucopy_shadow;
+static ucopy_t g_ucopy[2048]; static uint64_t g_ucopy_hit, g_ucopy_miss, g_ucopy_bytes, g_ucopy_shadow;
 // A guest uniform buffer (or a shader's own constants, c1) bound again in the chunk is taken without the compare while the dirty-page tracker shows none of its pages written
 // since it was last found equal to the copy. At its first rebind in the chunk it is compared as before, after its pages are stamped and write-protected (nvn_dirty, as
 // gfx_vk_sbcopy.inc does for storage buffers): any later write, the game's on another thread, the replay's own (uniform buffer updates, small copies, fills) or a write-back
@@ -3442,7 +3497,7 @@ static uint64_t g_ub_trusted, g_ub_checked, g_ub_differ, g_ub_prot, g_ub_written
 static int ucopy(const void *src, size_t n, size_t al, VkBuffer *b, VkDeviceSize *off) {   // src NULL: al zero bytes (not cached)
     int guest = g_uc_guest; g_uc_guest = 0;
     if (!src) { uint8_t *d = ar_alloc(al, b, off); if (!d) return 0; memset(d, 0, al); return 1; }
-    uintptr_t h = ((uintptr_t)src >> 4) ^ ((uintptr_t)src >> 14) ^ n * 0x9e37u; ucopy_t *e = &g_ucopy[h & 1023];
+    uintptr_t h = ((uintptr_t)src >> 4) ^ ((uintptr_t)src >> 14) ^ n * 0x9e37u; ucopy_t *e = &g_ucopy[h & 2047];
     if (C && e->src == src && e->n == n && e->seq == C->seq) {
         int same = -1, fresh = 0;
         if (guest && e->prot && ub_trust()) {
@@ -3574,7 +3629,8 @@ static int stage_set(vshader *s, int tf, VkDescriptorSet *pset, uint32_t *dyn, c
     } else g_sup_skipped++;
     for (int i = 0; i < s->ncb; i++) {
         int slot = s->cb[i].slot, uf = 0; size_t n = 16; const void *src = NULL; uint8_t bank[0xA00];
-        int c0m = slot == 0 && nst < 5 && c0_memo_on() && !bcs && !ext_check();   // (c0m_t: the graphics stages')
+        int dind_c0 = g_dind_gpu_on && slot == 0 && nst < 5 && s->cbinst == 1;
+        int c0m = slot == 0 && nst < 5 && c0_memo_on() && !bcs && !ext_check() && !dind_c0;   // (c0m_t: the graphics stages')
         if (c0m) { size_t n0 = s->cb[i].ext && 0x800 > s->cb[i].ext ? s->cb[i].ext : 0x800;
             int same = c0m_same(&g_c0m[nst], nst, base_inst, n0);
             if (same && c0_check()) { bank_c0(nst, bank, base_inst); g_c0m_checked++;
@@ -3603,6 +3659,7 @@ static int stage_set(vshader *s, int tf, VkDescriptorSet *pset, uint32_t *dyn, c
         size_t nall = n;   // (ext_check)
         if (bcs) { bc_addf(" | c%d b%d %s%zu bytes", slot, s->cb[i].binding, src ? "" : "none, ", n); if (src) bc_words("", src, n, 16); }
         if (s->cb[i].ext && n > s->cb[i].ext) n = s->cb[i].ext;   // only what the shader reads (cb_ext_pick)
+        if (dind_c0 && n < DMSH_C0_BASE_INSTANCE + 4) n = DMSH_C0_BASE_INSTANCE + 4;
         if (dump_on() && slot != 0 && slot != 2) {   // the draw's constant buffers in the dump's log: c1 (the shader's own segment) and the game's uniform buffers, the first 8 vec4
             char vb[700]; int q = 0; const float *fv = src; size_t nf = src ? n / 4 : 0; if (nf > 32) nf = 32;
             for (size_t j = 0; j < nf && q < (int)sizeof vb - 20; j++) q += snprintf(vb + q, sizeof vb - q, "%s%g", j % 4 ? " " : j ? ") (" : "(", fv[j]);
@@ -3616,6 +3673,8 @@ static int stage_set(vshader *s, int tf, VkDescriptorSet *pset, uint32_t *dyn, c
             al = aa; g_ext_checked++;
         } else if (slot >= 3 && slot - 3 < 16 && src && src == (const void *)(uintptr_t)D.ubo[nst][slot - 3].addr && (ubf_get(s, i, n, &b, &off, &uf) ? uf : ub_fwd(D.ubo[nst][slot - 3].addr, n, &b, &off))) g_buf_fwd[0]++;   // a pending write read on the GPU (wb_promote, buf_fwd; draw_view's answer: ubf_get)
         else if (slot >= 3 && slot - 3 < 16 && src && src == (const void *)(uintptr_t)D.ubo[nst][slot - 3].addr && ub_inplace(D.ubo[nst][slot - 3].addr, n, &b, &off, &al)) {}   // in its placed pool (gfx_vk_gmem_inplace.inc)
+        else if (dind_c0) { uint8_t *d = ar_alloc(al, &b, &off); if (!d) return 0; memcpy(d, src, n); if (al > n) memset(d + n, 0, al - n); g_gc0_b[nst] = b; g_gc0_off[nst] = off; g_gc0_has[nst] = 1; }
+        else if ((slot == 1 || (slot >= 3 && slot - 3 < 16)) && src && ubo_host_get((uint64_t)(uintptr_t)src, n, al, slot == 1, &b, &off)) {}
         else if ((g_uc_guest = slot == 1 || (slot >= 3 && slot - 3 < 16)), !ucopy(src, n, al, &b, &off)) return 0;
         if (slot == 0 && nst == 5) { g_c0_b = b; g_c0_off = off; }   // (vk_dispatch: an indirect dispatch's counts copied here on the GPU)
         if (c0m) { c0m_note(&g_c0m[nst], nst, base_inst, n, b, off, bank); g_c0m_miss++; }
@@ -3809,19 +3868,20 @@ static int stage_set(vshader *s, int tf, VkDescriptorSet *pset, uint32_t *dyn, c
 // stream's bytes, no queued copy writes them, and every attribute of the stream is read as it is (a converted one needs the bytes on the CPU)
 // chunk c's newest write to [lo, hi): 1 when one decides (*res: whether it can be read on the GPU, *b / *o where), 0 when the chunk does not write the range
 static int fwd_hit(chunk *c, int nwb, uintptr_t lo, uintptr_t hi, VkBuffer *b, VkDeviceSize *o, int *res) {
-    if (wbf_skip(c, lo, hi)) return 0;   // a chunk in flight whose write summary rules the range out (gfx_vk.c, wb_filter.h)
+    if (wbf_skip(c, lo, hi)) return 0;   // write summary rules the range out (gfx_vk.c, wb_filter.h)
     for (int k = 0; k < c->ncop; k++) if (c->cop[k].dst < hi && lo < c->cop[k].dst + c->cop[k].n) { *res = 0; return 1; }
-    for (int i = nwb - 1; i >= 0; i--) { const wb_t *w = &c->wb[i]; if (!wb_hits(w, lo, hi)) continue;
-        int ipr = !w->fwd && w->inpl && g_rd_cs && ip_read_on();   // a draw's in-place write, read by a dispatch
-        *res = (w->fwd || ipr) && (w->st < 0 || w->inpl) && w->rows == 1 && lo >= (uintptr_t)w->dst && hi <= (uintptr_t)w->dst + w->row_bytes;   // (in place: read where it was written)
-        if (*res && c == C && !g_rd_cs && wl_on() && !wl_read(i)) *res = 0;   // a draw's read of the chunk's copy: behind a barrier when draws wrote it in place (wl_read), or it waits
-        if (*res) { *b = w->inpl ? w->ipb : c->ar[-1 - w->st].b; *o = (VkDeviceSize)w->off + (VkDeviceSize)(lo - (uintptr_t)w->dst); if (ipr) g_ip_read++; g_fwd_inpl = w->inpl; }
-        else if (w->vd && w->rows == 1) {   // a discarded draw's write that the read is not inside: the two as one home range (rd_home.h)
-            uintptr_t wl = (uintptr_t)w->dst, wh = wl + w->row_bytes, hl = lo < wl ? lo : wl, hh = hi > wh ? hi : wh;
-            if (rd_home_learn(&g_rd_homes, hl, hh, RD_HOME_MAX) && g_rd_learned++ < 8)
-                LOG("[vk] rasterizer discard: home range %#lx+%#lx learned (a read of %#lx+%#lx met a write of %#lx+%#lx)", (unsigned long)hl, (unsigned long)(hh - hl), (unsigned long)lo, (unsigned long)(hi - lo), (unsigned long)wl, (unsigned long)(wh - wl)); }
-        return 1; }
-    return 0;
+    int i = wbi_find_newest(c, nwb, lo, hi);
+    if (i < 0) return 0;
+    const wb_t *w = &c->wb[i];
+    int ipr = !w->fwd && w->inpl && g_rd_cs && ip_read_on();   // a draw's in-place write, read by a dispatch
+    *res = (w->fwd || ipr) && (w->st < 0 || w->inpl) && w->rows == 1 && lo >= (uintptr_t)w->dst && hi <= (uintptr_t)w->dst + w->row_bytes;   // (in place: read where it was written)
+    if (*res && c == C && !g_rd_cs && wl_on() && !wl_read(i)) *res = 0;   // a draw's read of the chunk's copy: behind a barrier when draws wrote it in place (wl_read), or it waits
+    if (*res) { *b = w->inpl ? w->ipb : c->ar[-1 - w->st].b; *o = (VkDeviceSize)w->off + (VkDeviceSize)(lo - (uintptr_t)w->dst); if (ipr) g_ip_read++; g_fwd_inpl = w->inpl; }
+    else if (w->vd && w->rows == 1) {   // a discarded draw's write that the read is not inside: the two as one home range (rd_home.h)
+        uintptr_t wl = (uintptr_t)w->dst, wh = wl + w->row_bytes, hl = lo < wl ? lo : wl, hh = hi > wh ? hi : wh;
+        if (rd_home_learn(&g_rd_homes, hl, hh, RD_HOME_MAX) && g_rd_learned++ < 8)
+            LOG("[vk] rasterizer discard: home range %#lx+%#lx learned (a read of %#lx+%#lx met a write of %#lx+%#lx)", (unsigned long)hl, (unsigned long)(hh - hl), (unsigned long)lo, (unsigned long)(hi - lo), (unsigned long)wl, (unsigned long)(wh - wl)); }
+    return 1;
 }
 // the current chunk first (its write-backs from before this draw), then the chunks in flight, newest first. A chunk in flight whose arena is read is held: it is
 // not recorded again until the reading chunk completes (chunk_thread), so its memory stays as the dispatch left it
@@ -3867,18 +3927,21 @@ static void stream_rng(int s, uintptr_t *lo, uintptr_t *hi) {
 // such streams are looked up as bound, as before
 static int stream_clip_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_VK_STREAM_CLIP"); v = !(e && *e == '0'); if (!v) LOG("[vk] DM_VK_STREAM_CLIP=0: an indexed draw's stream is looked up as bound, past a write-back's end"); } return v; }
 static uint64_t g_stream_clip;   // streams looked up as far as the end of the write-back they start in
-static uintptr_t wb_clip(const chunk *c, int nwb, uintptr_t lo, uintptr_t hi, int *found) {   // (stream_clip_end) in c's write-backs; *found: one of them holds lo
-    for (int i = nwb - 1; i >= 0; i--) { const wb_t *w = &c->wb[i]; if (!wb_hits(w, lo, lo + 1)) continue;
-        *found = 1; return stream_clip_end(lo, hi, (uintptr_t)w->dst, w->row_bytes, w->fwd && w->rows == 1); }
-    return 0;
+static uintptr_t wb_clip(chunk *c, int nwb, uintptr_t lo, uintptr_t hi, int *found) {   // (stream_clip_end) in c's write-backs; *found: one of them holds lo
+    if (wbf_skip(c, lo, lo + 1)) return 0;
+    int i = wbi_find_newest(c, nwb, lo, lo + 1);
+    if (i < 0) return 0;
+    const wb_t *w = &c->wb[i];
+    *found = 1; return stream_clip_end(lo, hi, (uintptr_t)w->dst, w->row_bytes, w->fwd && w->rows == 1);
 }
-static void stream_clip(uintptr_t lo, uintptr_t *hi) {   // the current chunk's write-backs from before the draw, then the chunks in flight, newest first (as fwd_find)
-    if (!C || !stream_clip_on()) return;
+static int stream_clip(uintptr_t lo, uintptr_t *hi) {   // returns 1 if a write-back holds lo, 0 if none, -1 if clipping disabled
+    if (!C || !stream_clip_on()) return -1;
     int n = g_fwd_nwb >= 0 && g_fwd_nwb <= C->nwb ? g_fwd_nwb : C->nwb, found = 0; uintptr_t e = wb_clip(C, n, lo, *hi, &found);
-    if (!found && atomic_load(&g_inflight_wb)) { pthread_mutex_lock(&g_cmu);
+    if (!found && atomic_load(&g_inflight_wb) && !wbf_fly_clear(lo, lo + 1)) { pthread_mutex_lock(&g_cmu);
         for (int f = g_fifo_n - 1; f >= 0 && !found; f--) e = wb_clip(g_fifo[f], g_fifo[f]->nwb, lo, *hi, &found);
         pthread_mutex_unlock(&g_cmu); }
     if (e) { *hi = e; g_stream_clip++; }
+    return found;
 }
 static int stream_fwd(const vshader *vs, int s, VkBuffer *b, VkDeviceSize *o) {   // *o: where the stream's address is in the copy (bind_vbufs adds its first vertex's offset)
     if (vk_safe()) return 0;
@@ -3886,7 +3949,7 @@ static int stream_fwd(const vshader *vs, int s, VkBuffer *b, VkDeviceSize *o) { 
     if (fwd_early() && (!C || (!C->nfwd && !atomic_load(&g_inflight_fwd)))) { g_fwd_early++; return 0; }
     if (!stream_direct(vs, s)) return 0;
     g_fwd_look++; uintptr_t lo, hi; stream_rng(s, &lo, &hi);
-    if (g_vr1 <= g_vr0 || g_vr0 < 0) stream_clip(lo, &hi);   // indexed: the bound range (before fwd_find, which would learn its overrun as a home range)
+    if (g_vr1 <= g_vr0 || g_vr0 < 0) { if (stream_clip(lo, &hi) == 0) return 0; }   // indexed: if no pending write covers lo, fwd_find cannot hit either
     if (!fwd_find(lo, hi, b, o)) return 0;
     VkDeviceSize back = (VkDeviceSize)(lo - (uintptr_t)r->address); if (*o < back) return 0;   // (a copy that starts past the stream's address: its binding cannot start there)
     *o -= back; return 1;
@@ -3972,8 +4035,8 @@ static int bind_vbufs(VkCommandBuffer c, const vshader *vs, int64_t lo, int64_t 
             vs ? vs->vin[i] : '?', vfmt_direct(a.fmt, vs ? vs->vin[i] : 'f'), (unsigned long long)r->size, hx); }
     for (int s = 0; s < 16; s++) if (used >> s & 1) {
         const NVNbufferRange *r = &D.vbuf[s]; uint32_t stride = D.stream[s].stride; uint64_t need = r->size;
-        if (stride) { uint32_t dv = D.stream[s].divisor; int64_t last = dv ? (int64_t)base_inst + (dv > 1 && g_divisor ? (inst + dv - 1) / dv : inst) : vhi; uint64_t want = (uint64_t)(last > 0 ? last : 0) * stride + 64; if (want < need) need = want; }
-        uint64_t from = (uint64_t)(D.stream[s].divisor ? ish : lo) * stride; if (from > need) from = need;   // instanced streams count from base_inst (from ish when the draw starts there: inst_shift), not lo
+        if (stride && !g_dind_gpu_on) { uint32_t dv = D.stream[s].divisor; int64_t last = dv ? (int64_t)base_inst + (dv > 1 && g_divisor ? (inst + dv - 1) / dv : inst) : vhi; uint64_t want = (uint64_t)(last > 0 ? last : 0) * stride + 64; if (want < need) need = want; }
+        uint64_t from = g_dind_gpu_on ? 0 : (uint64_t)(D.stream[s].divisor ? ish : lo) * stride; if (from > need) from = need;   // instanced streams count from base_inst (from ish when the draw starts there: inst_shift), not lo
         VkBuffer vb; VkDeviceSize vo;
         if (stream_fwd(vs, s, &vb, &vo)) { g_fwd++; vo += from; bf_vbuf(c, (uint32_t)s, vb, vo); continue; }   // on the GPU: fwd_find
         uint8_t *fill = NULL; gc_ent *ge = r->address ? gc_get((uintptr_t)r->address, r->size, 0, r->size, &fill) : NULL;   // the whole buffer kept, bound at the draw's first vertex
@@ -3981,8 +4044,12 @@ static int bind_vbufs(VkCommandBuffer c, const vshader *vs, int64_t lo, int64_t 
             if (fill) memcpy(fill, (const void *)(uintptr_t)r->address, r->size);
             vb = gc_buf(ge); vo = ge->off + from; bf_vbuf(c, (uint32_t)s, vb, vo); continue;
         }
+        uint64_t n = need - from;
+        if (r->address && n >= 4096 && vbuf_host_get(r->address + from, (size_t)n, &vb, &vo)) {
+            bf_vbuf(c, (uint32_t)s, vb, vo); continue;
+        }
         g_gc_copy++;
-        uint64_t n = need - from; uint8_t *d = ar_alloc(n ? n : 16, &vb, &vo); if (!d) return 0;
+        uint8_t *d = ar_alloc(n ? n : 16, &vb, &vo); if (!d) return 0;
         if (r->address && n) memcpy(d, (const void *)(uintptr_t)(r->address + from), n); else memset(d, 0, 16);
         bf_vbuf(c, (uint32_t)s, vb, vo);
     }
@@ -4014,7 +4081,29 @@ static int bind_vbufs(VkCommandBuffer c, const vshader *vs, int64_t lo, int64_t 
     }
     return 1;
 }
-static uint64_t g_captures;
+static uint64_t g_captures, g_tf_passes, g_tf_fwd_wb;
+static int g_tf_open, g_tf_frag, g_tf_wb0; static uint64_t g_tf_seq; static VkPipeline g_tf_pipe;
+// Consecutive transform feedback captures share one attachmentless render pass and one closing barrier,
+// and once the batch ends its write-backs become forwardable (w->fwd = 1) so skinned vertex draws read
+// them directly on the GPU via stream_fwd without draining the queue or re-copying guest memory.
+// DM_VK_TF_BATCH=0: each capture uses its own render pass and barrier; DM_VK_TF_FWD=0: TF outputs wait to land.
+static int tf_batch_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_VK_TF_BATCH"); v = !(e && *e == '0'); if (!v) LOG("[vk] DM_VK_TF_BATCH=0: each transform feedback capture runs in its own render pass and barrier"); } return v; }
+static int tf_fwd_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_VK_TF_FWD"); v = !(e && *e == '0'); if (!v) LOG("[vk] DM_VK_TF_FWD=0: transform feedback outputs wait to land before a later draw reads them"); } return v; }
+static void tf_end(void) {
+    if (!g_tf_open) return;
+    g_tf_open = 0; g_tf_pipe = VK_NULL_HANDLE;
+    if (C && C->open && C->seq == g_tf_seq) {
+        vkCmdEndRenderPass(C->cb);
+        cb_barrier();
+        bf_reset();
+        if (tf_fwd_on() && !vk_safe()) {
+            for (int i = g_tf_wb0; i < C->nwb; i++) {
+                wb_t *w = &C->wb[i];
+                if (w->tf && !w->fwd && w->st < 0 && w->rows == 1) { w->fwd = 1; C->nfwd++; g_tf_fwd_wb++; }
+            }
+        }
+    }
+}
 static VkRenderPass g_null_rp; static VkFramebuffer g_null_fb, g_grid_fb;   // g_grid_fb: the fragment-stage capture's (spv_tffrag.h), 1024 × 1024 without attachments
 // The pass without attachments (made once) and its 1 × 1 framebuffer: a vertex-stage capture, or a discarded draw that writes (rd_open), rasterizes nothing; the
 // fragment-stage capture runs its fragment shader in it for its side effects alone, on g_grid_fb
@@ -4061,32 +4150,53 @@ static int tf_capture(vshader *vs, const prog_t *pr, int pst, const p_draw *dw, 
     VkDescriptorSet set; uint32_t dyn[18];
     for (int t = 0;; t++) {   // t 1: the set taken again from the chunk recorded now when a sync inside stage_set closed the one it came from (ds_moved), before any feedback buffer is queued
         g_bind_bad = 0; if (!cur()) return 0; uint64_t dseq = C->seq;
-        if (stage_set(vs, 1, &set, dyn, pr, pst, (uint32_t)dw->base_instance, dseq)) break;
+        if (stage_set(vs, 1, &set, dyn, pr, pst, vs->cbinst == 2 ? inst_shift((uint32_t)dw->base_instance) : (uint32_t)dw->base_instance, dseq)) break;
         if (!ds_moved(dseq) || ds_again(t, 1)) return 0;
     }
     if (g_bind_bad) return 0;
+    int batch = tf_batch_on();
+    if (g_tf_open) {
+        if (!batch || !C->open || C->seq != g_tf_seq || frag != g_tf_frag) tf_end();
+        else {
+            int ov = 0;
+            for (int b = 0; b < 4 && !ov; b++) if (vs->tf_stride[b]) {
+                uintptr_t lo = (uintptr_t)(D.tf[b].addr + D.tf_off[b]), hi = lo + (uintptr_t)((uint64_t)dw->count * vs->tf_stride[b]);
+                for (int i = g_tf_wb0; i < C->nwb && !ov; i++) if (C->wb[i].tf && wb_hits(&C->wb[i], lo, hi)) ov = 1;
+            }
+            if (ov) tf_end();
+        }
+    }
+    int wb0 = C->nwb;
     VkDescriptorBufferInfo bi[4]; VkWriteDescriptorSet wr[4]; uint32_t nw = 0;   // from here to the bind nothing closes a chunk (ar_alloc, wb_add and cb take cur())
     for (int b = 0; b < 4; b++) if (vs->tf_stride[b]) {   // vertex i of the draw writes at i × stride from the write offset; copied back whole
         uint64_t n = (uint64_t)dw->count * vs->tf_stride[b]; VkBuffer buf; VkDeviceSize off; uint8_t *d = ar_alloc(n, &buf, &off); if (!d) return 0;
-        uint8_t *dst = (uint8_t *)(uintptr_t)(D.tf[b].addr + D.tf_off[b]); memcpy(d, dst, n);
-        wb_t *w = wb_add(); if (w) *w = (wb_t){-1 - C->ar_last, (size_t)off, (size_t)n, 1, (size_t)n, (size_t)n, dst, NULL};
+        uint8_t *dst = (uint8_t *)(uintptr_t)(D.tf[b].addr + D.tf_off[b]);
+        if (!(frag && vs->tf_full[b] && batch)) memcpy(d, dst, n);   // fragment capture overwrites every word of every vertex when layout covers full stride
+        wb_t *w = wb_add(); if (w) { *w = (wb_t){-1 - C->ar_last, (size_t)off, (size_t)n, 1, (size_t)n, (size_t)n, dst, NULL}; w->tf = 1; }
         bi[nw] = (VkDescriptorBufferInfo){buf, off, n}; wr[nw] = (VkWriteDescriptorSet){VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, set, 100u + (uint32_t)b, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, NULL, &bi[nw], NULL}; nw++;
         D.tf_off[b] += n;
     }
     vkUpdateDescriptorSets(g_vk.dev, nw, wr, 0, NULL);
-    VkCommandBuffer c = cb(); if (!c) return 0;   // ends the targets' pass
-    VkRenderPassBeginInfo rb = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = g_null_rp, .framebuffer = *fbp, .renderArea = area};
-    vkCmdBeginRenderPass(c, &rb, VK_SUBPASS_CONTENTS_INLINE); bf_reset();   // its pipeline, viewport and scissor are set behind the bind filter (bf_*): unknown to it
+    g_tf_in_cap = 1; VkCommandBuffer c = cb(); g_tf_in_cap = 0; if (!c) return 0;   // ends the targets' pass, keeps an open TF batch
+    if (g_tf_open && C->seq != g_tf_seq) tf_end();
+    if (!g_tf_open) {
+        VkRect2D ra = batch ? (VkRect2D){{0, 0}, {side, side}} : area;
+        VkRenderPassBeginInfo rb = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = g_null_rp, .framebuffer = *fbp, .renderArea = ra};
+        vkCmdBeginRenderPass(c, &rb, VK_SUBPASS_CONTENTS_INLINE); bf_reset();   // its pipeline, viewport and scissor are set behind the bind filter (bf_*): unknown to it
+        VkViewport v = {0, 0, (float)side, (float)side, 0, 1}; vkCmdSetViewport(c, 0, 1, &v); vkCmdSetScissor(c, 0, 1, &ra);
+        g_tf_open = 1; g_tf_frag = frag; g_tf_seq = C->seq; g_tf_wb0 = wb0; g_tf_pipe = VK_NULL_HANDLE; g_tf_passes++;
+    }
     pp->last = atomic_load(&g_presents); pp->seq = C->seq;   // (gfx_vk_pheavy.inc)
-    vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_GRAPHICS, pp->p);
-    if (pp->lbpc) { int32_t b0 = 0; vkCmdPushConstants(c, pp->pl, pp->lbpc, SPV_LBASE_PC, 4, &b0); }   // the layer base: none (spv_fit_lbase)
+    if (g_tf_pipe != pp->p) {
+        vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_GRAPHICS, pp->p); g_tf_pipe = pp->p;
+        if (pp->lbpc) { int32_t b0 = 0; vkCmdPushConstants(c, pp->pl, pp->lbpc, SPV_LBASE_PC, 4, &b0); }   // the layer base: none (spv_fit_lbase)
+    }
     vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_GRAPHICS, pp->pl, 0, 1, &set, vs->ndyn, dyn);
-    if (vs->pool && !pool_bind(c, VK_PIPELINE_BIND_POINT_GRAPHICS, pp->pl)) { vkCmdEndRenderPass(c); cb_barrier(); bf_reset(); g_drawing = 0; return 0; }
+    if (vs->pool && !pool_bind(c, VK_PIPELINE_BIND_POINT_GRAPHICS, pp->pl)) { tf_end(); g_drawing = 0; return 0; }
     if (vs->gm && g_gm_np) gm_np_bind(c, VK_PIPELINE_BIND_POINT_GRAPHICS, pp->pl);
-    VkViewport v = {0, 0, (float)side, (float)side, 0, 1}; vkCmdSetViewport(c, 0, 1, &v); vkCmdSetScissor(c, 0, 1, &area);
     int ok = bind_vbufs(c, vs, dw->first, (int64_t)dw->first + dw->count, (uint32_t)dw->base_instance, 1);
     if (ok) vkCmdDraw(c, (uint32_t)dw->count, 1, 0, (uint32_t)dw->base_instance - inst_shift((uint32_t)dw->base_instance));   // gl_VertexIndex counts from 0: the vertex buffers start at the first vertex
-    vkCmdEndRenderPass(c); cb_barrier(); bf_reset();
+    if (!batch) tf_end();
     g_drawing = 0;
     { static int once; if (!once) { once = 1; LOG("[vk] transform feedback: first capture (vertex %s, %d vertices, in the %s stage)", vs->key, dw->count, frag ? "fragment" : "vertex"); } }
     g_captures++;
@@ -4117,19 +4227,23 @@ static int ind_again(const vshader *s, uint64_t ind, VkBuffer *ib, VkDeviceSize 
     if (C) *aseq = C->seq;
     return r;
 }
-static int vk_draw__(const p_draw *dw, const p_draw_idx *di) { int r = vk_draw_(dw, di); rd_close(); g_vdisp = 0; g_vr0 = g_vr1 = 0; g_drawing = 0; g_fwd_nwb = -1; g_c1d_on = 0; g_sb_ro = NULL; tc_clear(); g_wl_draw = g_wl_late = g_wl_npend = 0; return r; }
+static int vk_draw__(const p_draw *dw, const p_draw_idx *di) { int r = vk_draw_(dw, di); rd_close(); g_vdisp = 0; g_vr0 = g_vr1 = 0; g_drawing = 0; g_fwd_nwb = -1; g_c1d_on = 0; g_sb_ro = NULL; tc_clear(); g_wl_draw = g_wl_late = g_wl_npend = 0; g_dind_gpu_on = 0; return r; }
 // DM_VK_TBUF_RANGE=0 (env.txt): a shader with a buffer texture or image syncs its draw on anything pending, as before draw_view looked their memory up (the A/B of that alone)
 static int tbuf_range_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_VK_TBUF_RANGE"); v = !(e && *e == '0'); if (!v) LOG("[vk] DM_VK_TBUF_RANGE=0: a buffer texture or image syncs on anything pending"); } return v; }
 // DM_VK_DEP_LOG=<n> (env.txt; a diagnostic): one in every n reads that met a pending write-back is logged, the whole run long, instead of the first 40
 static int dep_every(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_VK_DEP_LOG"); v = e && atoi(e) > 0 ? atoi(e) : 0; } return v; }
 static void dep_log(vshader *const sh[4], const rd_rng *r, const char *kd, const signed char *ks, int n) {   // reads that met a pending write-back, with what wrote it
-    static int nlog; static uint64_t nhit; int every = dep_every(); if (!C || (!every && nlog >= 40)) return;
-    for (int q = 0; q < n; q++) for (int w = 0; w < C->nwb; w++) if (wb_hits(&C->wb[w], r[q].lo, r[q].hi)) {
-        if (every ? (nhit++ % (uint64_t)every) != 0 : nlog++ >= 40) continue;
-        const wb_t *b = &C->wb[w]; const vshader *rs = ks[q] >= 0 && sh[ks[q]] ? sh[ks[q]] : sh[0];
-        LOG("[vk] draw dependency: shader %s (stage %d) reads %c %#lx+%#lx, pending write-back %d of %d: %s%s dst %p rows %zu x %zu", rs ? rs->key : "-", rs ? rs->stage : -1, kd[q], (unsigned long)r[q].lo,
-            (unsigned long)(r[q].hi - r[q].lo), w, C->nwb, b->ofw ? "order-free copy (storage buffer)" : b->inpl ? "in place in a placed pool (storage buffer)" : b->st >= 0 ? "staging (texture copy)" : b->snap ? "arena with snapshot (storage buffer)" : "arena (feedback / buffer image)", b->fwd ? " of a dispatch" : "",
-            (void *)b->dst, b->rows, b->row_bytes); }
+    static int nlog; static uint64_t nhit; int every = dep_every(); if (!C || C->nwb <= 0 || (!every && nlog >= 40)) return;
+    wbf_sync(C);
+    for (int q = 0; q < n; q++) {
+        if (C->wf.ok && !wbf_may(&C->wf, r[q].lo, r[q].hi)) continue;
+        if (wbi_find_newest(C, C->nwb, r[q].lo, r[q].hi) < 0) continue;
+        for (int w = 0; w < C->nwb; w++) if (wb_hits(&C->wb[w], r[q].lo, r[q].hi)) {
+            if (every ? (nhit++ % (uint64_t)every) != 0 : nlog++ >= 40) continue;
+            const wb_t *b = &C->wb[w]; const vshader *rs = ks[q] >= 0 && sh[ks[q]] ? sh[ks[q]] : sh[0];
+            LOG("[vk] draw dependency: shader %s (stage %d) reads %c %#lx+%#lx, pending write-back %d of %d: %s%s dst %p rows %zu x %zu", rs ? rs->key : "-", rs ? rs->stage : -1, kd[q], (unsigned long)r[q].lo,
+                (unsigned long)(r[q].hi - r[q].lo), w, C->nwb, b->ofw ? "order-free copy (storage buffer)" : b->inpl ? "in place in a placed pool (storage buffer)" : b->st >= 0 ? "staging (texture copy)" : b->snap ? "arena with snapshot (storage buffer)" : "arena (feedback / buffer image)", b->fwd ? " of a dispatch" : "",
+                (void *)b->dst, b->rows, b->row_bytes); } }
 }
 // draw_view's answers for the draw's uniform buffers read on the GPU (ub_fwd), kept for its stage_set: the same lookup was made twice a binding, about 13,600 bindings a
 // frame in Ocarina of Time's Kokiri Forest. An answer holds while the chunk is the one draw_view looked in (a sync since closed it) and the write-backs it looked at are the
@@ -4168,7 +4282,7 @@ static void draw_view(vshader *const sh[4], const p_draw_idx *di, int vtx) {   /
     if (vtx) { uint32_t seen = 0; for (int i = 0; i < 16; i++) { va_st a; memcpy(&a, &D.attr[i], 4); VkBuffer fb; VkDeviceSize fo;
         if (a.fmt && fwd_early()) { if (seen >> a.stream & 1) continue; seen |= 1u << a.stream; }   // each stream once (stream_fwd)
         if (a.fmt && !stream_fwd(sh[0], a.stream, &fb, &fo)) { uintptr_t sl, sh_; stream_rng(a.stream, &sl, &sh_); RNG(sl, sh_ - sl); } } }
-    K = 'i'; if (di && di->ibuf) RNG(di->ibuf, (uint64_t)(di->count > 0 ? di->count : 0) * (di->itype == 0 ? 1 : di->itype == 1 ? 2 : 4) + 4);
+    K = 'i'; if (di && di->ibuf && !(g_dind_gpu_on && g_dind_ib_fwd == 1)) { uint64_t ibn = g_dind_gpu_on ? (di->itype == 1 ? 2u : 4u) : (uint64_t)(di->count > 0 ? di->count : 0) * (di->itype == 0 ? 1 : di->itype == 1 ? 2 : 4) + 4; RNG(di->ibuf, ibn); }
     for (int k = 0; k < 4; k++) { const vshader *s = sh[k]; if (!s) continue; int nst = nvn_stage_of(s->stage); KS = (signed char)k;
         if (!tbuf_range_on()) { for (int i = 0; i < s->ntx; i++) if ((s->tx[i].type & 0xff) == 2) { g_vs = 5; cpu_view(); return; }
                                 for (int i = 0; i < s->nim; i++) if ((s->im[i].type & 0xff) == 2) { g_vs = 6; cpu_view(); return; } }
@@ -4211,15 +4325,47 @@ static void draw_view(vshader *const sh[4], const p_draw_idx *di, int vtx) {   /
     if (n) { g_view_free--; before = (int)(g_view_cur + g_view_fly); ranges_view(r, n); if ((int)(g_view_cur + g_view_fly) != before) g_fwd_nwb = 0; }   // counted once
 }
 static int vk_draw(const p_draw *dw, const p_draw_idx *di) {
-    { uintptr_t ia = dw ? dw->ind : di->ind, ma = dw ? dw->mdi_cnt : di->mdi_cnt; rd_rng r[2]; int n = 0;   // indirect arguments, read on the CPU below
-      if (ia) r[n++] = (rd_rng){ia, ia + 20}; if (ma) r[n++] = (rd_rng){ma, ma + 4};
+    uint64_t ia = dw ? dw->ind : di->ind, ma = dw ? dw->mdi_cnt : di->mdi_cnt;
+    if (ia && !ma && draw_ind_fwd_on() && !vk_safe() && !D.rast_discard && !D.tf_on) {
+        int prim = dw ? dw->prim : di->prim;
+        int itok = !di || ((di->itype == 1 || di->itype == 2) && di->ibuf &&
+                           !(di->itype == 1 && D.restart.on && D.restart.index != 0xffff) &&
+                           !(di->itype == 2 && D.restart.on && D.restart.index != 0xffffffff));
+        if (prim != 6 && prim != 7 && prim != 8 && itok) {
+            tf_end();
+            size_t asz = di ? 20 : 16; VkBuffer ab = VK_NULL_HANDLE; VkDeviceSize ao = 0;
+            g_fwd_nwb = -1;
+            int hit = cur() && fwd_find((uintptr_t)ia, (uintptr_t)(ia + asz), &ab, &ao) && !(ao % 4);
+            if (hit) {
+                int ib_ok = 1; g_dind_ib_fwd = 0; g_dind_ib_b = VK_NULL_HANDLE; g_dind_ib_o = 0;
+                if (di) {
+                    uint32_t isz = di->itype == 1 ? 2u : 4u;
+                    if (fwd_find((uintptr_t)di->ibuf, (uintptr_t)(di->ibuf + isz), &g_dind_ib_b, &g_dind_ib_o) && !(g_dind_ib_o % isz)) g_dind_ib_fwd = 1;
+                    else if (ib_pool_get(di->ibuf, &g_dind_ib_b, &g_dind_ib_o) && !(g_dind_ib_o % isz)) g_dind_ib_fwd = 2;   // 2: pool-backed (imported or mirrored)
+                    else ib_ok = 0;
+                }
+                if (ib_ok) {
+                    g_dind_gpu_on = 1; g_dind_b = ab; g_dind_o = ao; g_dind_aseq = C->seq;
+                    int r = vk_draw__(dw, di);
+                    if (r != -2) return r;
+                    g_dind_fb++;
+                } else {
+                    g_dind_fb++;
+                }
+            }
+        }
+    }
+    { rd_rng r[2]; int n = 0;   // indirect arguments, read on the CPU below
+      if (ia) r[n++] = (rd_rng){(uintptr_t)ia, (uintptr_t)ia + 20}; if (ma) r[n++] = (rd_rng){(uintptr_t)ma, (uintptr_t)ma + 4};
       if (n) ranges_view(r, n); }
     uint64_t mdi = dw ? dw->mdi_cnt : di->mdi_cnt; int mdi_i = dw ? dw->mdi_i : di->mdi_i;
     if (mdi) { uint32_t n = 0; if (!ind_read(mdi, &n, 4)) return 0; if ((uint32_t)mdi_i >= n) return 1; }   // past the count the GPU wrote: not drawn
     p_draw d2; p_draw_idx i2;
     if (dw && dw->ind) { uint32_t a[4]; if (!ind_read(dw->ind, a, 16)) return 0;   // count, instances, first, base instance
+        g_dind_cpu++;
         d2 = *dw; d2.ind = 0; d2.count = (int32_t)a[0]; d2.instances = (int32_t)a[1]; d2.first = (int32_t)a[2]; d2.base_instance = (int32_t)a[3]; dw = &d2; if (!a[0] || !a[1]) return 1; }
     if (di && di->ind) { uint32_t a[5]; if (!ind_read(di->ind, a, 20)) return 0;   // count, instances, first index, base vertex, base instance
+        g_dind_cpu++;
         i2 = *di; i2.ind = 0; i2.count = (int32_t)a[0]; i2.instances = (int32_t)a[1]; i2.ibuf = di->ibuf + (uint64_t)a[2] * (di->itype == 0 ? 1u : di->itype == 1 ? 2u : 4u);
         i2.base_vertex = (int32_t)a[3]; i2.base_instance = (int32_t)a[4]; di = &i2; if (!a[0] || !a[1]) return 1; }
     return vk_draw__(dw, di);
@@ -4366,6 +4512,67 @@ static void rd_close(void) {   // the pass ended, the scratch copies back in the
     g_rd_nback = 0;
 }
 static uint64_t g_drop[8];   // draws not made, by reason: 0 shader missing, 1 targets, 2 pipeline, 3 descriptors, 4 an invalid binding, 5 pass, 6 vertex buffers
+// Vectorized index min/max scans for vertex-range bounds (ARM64 NEON fast path with portable C fallback).
+static inline void idx_minmax_u16(const uint16_t *s, uint32_t count, int rs, uint32_t *mn_out, uint32_t *mx_out) {
+    uint32_t mn = UINT32_MAX, mx = 0, j = 0;
+#ifdef __aarch64__
+    if (count >= 16) {
+        uint16x8_t vmin0 = vdupq_n_u16(0xffff), vmax0 = vdupq_n_u16(0);
+        uint16x8_t vmin1 = vmin0, vmax1 = vmax0;
+        if (rs) {
+            uint16x8_t ffff = vmin0;
+            for (; j + 16 <= count; j += 16) {
+                uint16x8_t v0 = vld1q_u16(s + j), v1 = vld1q_u16(s + j + 8);
+                vmin0 = vminq_u16(vmin0, v0); vmax0 = vmaxq_u16(vmax0, vbicq_u16(v0, vceqq_u16(v0, ffff)));
+                vmin1 = vminq_u16(vmin1, v1); vmax1 = vmaxq_u16(vmax1, vbicq_u16(v1, vceqq_u16(v1, ffff)));
+            }
+            for (; j + 8 <= count; j += 8) {
+                uint16x8_t v0 = vld1q_u16(s + j);
+                vmin0 = vminq_u16(vmin0, v0); vmax0 = vmaxq_u16(vmax0, vbicq_u16(v0, vceqq_u16(v0, ffff)));
+            }
+            uint16_t vmn = vminvq_u16(vminq_u16(vmin0, vmin1)), vmx = vmaxvq_u16(vmaxq_u16(vmax0, vmax1));
+            if (vmn < 0xffff) { mn = vmn; mx = vmx; }
+        } else {
+            for (; j + 16 <= count; j += 16) {
+                uint16x8_t v0 = vld1q_u16(s + j), v1 = vld1q_u16(s + j + 8);
+                vmin0 = vminq_u16(vmin0, v0); vmax0 = vmaxq_u16(vmax0, v0);
+                vmin1 = vminq_u16(vmin1, v1); vmax1 = vmaxq_u16(vmax1, v1);
+            }
+            for (; j + 8 <= count; j += 8) {
+                uint16x8_t v0 = vld1q_u16(s + j);
+                vmin0 = vminq_u16(vmin0, v0); vmax0 = vmaxq_u16(vmax0, v0);
+            }
+            mn = vminvq_u16(vminq_u16(vmin0, vmin1)); mx = vmaxvq_u16(vmaxq_u16(vmax0, vmax1));
+        }
+    }
+#endif
+    for (; j < count; j++) { uint32_t x = s[j]; if (rs && x == 0xffff) continue; if (x > mx) mx = x; if (x < mn) mn = x; }
+    if (mn == UINT32_MAX) mn = mx = 0;
+    *mn_out = mn; *mx_out = mx;
+}
+static inline void idx_minmax_u32(const uint32_t *s, uint32_t count, uint32_t *mn_out, uint32_t *mx_out) {
+    uint32_t mn = UINT32_MAX, mx = 0, j = 0;
+#ifdef __aarch64__
+    if (count >= 8) {
+        uint32x4_t ffff = vdupq_n_u32(UINT32_MAX), vmin0 = ffff, vmax0 = vdupq_n_u32(0);
+        uint32x4_t vmin1 = ffff, vmax1 = vmax0;
+        for (; j + 8 <= count; j += 8) {
+            uint32x4_t v0 = vld1q_u32(s + j), v1 = vld1q_u32(s + j + 4);
+            vmin0 = vminq_u32(vmin0, v0); vmax0 = vmaxq_u32(vmax0, vbicq_u32(v0, vceqq_u32(v0, ffff)));
+            vmin1 = vminq_u32(vmin1, v1); vmax1 = vmaxq_u32(vmax1, vbicq_u32(v1, vceqq_u32(v1, ffff)));
+        }
+        for (; j + 4 <= count; j += 4) {
+            uint32x4_t v0 = vld1q_u32(s + j);
+            vmin0 = vminq_u32(vmin0, v0); vmax0 = vmaxq_u32(vmax0, vbicq_u32(v0, vceqq_u32(v0, ffff)));
+        }
+        uint32_t vmn = vminvq_u32(vminq_u32(vmin0, vmin1)), vmx = vmaxvq_u32(vmaxq_u32(vmax0, vmax1));
+        if (vmn < UINT32_MAX) { mn = vmn; mx = vmx; }
+    }
+#endif
+    for (; j < count; j++) { uint32_t x = s[j]; if (x == UINT32_MAX) continue; if (x > mx) mx = x; if (x < mn) mn = x; }
+    if (mn == UINT32_MAX) mn = mx = 0;
+    *mn_out = mn; *mx_out = mx;
+}
 static int vk_draw_(const p_draw *dw, const p_draw_idx *di) {
     if (!g_d_init) draw_state_reset();
     if (!D.bst[0]) { RED_ONCE(95, "draw with no vertex program bound"); return 0; }
@@ -4403,6 +4610,17 @@ static int vk_draw_(const p_draw *dw, const p_draw_idx *di) {
         g_c1d_on = 1; g_pmemo_miss++;
     }
     resolved:;
+    int need_c0_bi = 0;
+    if (g_dind_gpu_on) {
+        int ok = !k.sh[0]->nost && !(k.sh[0]->lbase && !k.sh[2] && !k.sh[3] && g_vs_layers < 32) && g_vk_feat.drawIndirectFirstInstance;
+        for (int q = 0; q < 4; q++) if (k.sh[q] && k.sh[q]->cbinst == 1) need_c0_bi = 1;
+        uint32_t used = 0;
+        for (int i = 0; i < 16 && ok; i++) { va_st a; memcpy(&a, &D.attr[i], 4); if (a.fmt) used |= 1u << a.stream; }
+        for (int s = 0; s < 16 && ok; s++) if (used >> s & 1) {
+            if (!stream_direct(k.sh[0], s) || (D.stream[s].divisor > 1 && g_div_first0) || D.vbuf[s].size > (32u << 20)) ok = 0;
+        }
+        if (!ok) return -2;
+    }
     // under rasterizer discard: a transform feedback capture, nothing, or (a stage writes memory) the draw run as a dispatch, its fragment stage dropped and the
     // targets' pass ended before its bindings are made, as vk_dispatch does (an image it writes may be one of the targets)
     // a draw whose vertex shader writes memory and whose own modules go without the writes (nost), rasterized or captured (transform feedback): the writes first, made
@@ -4419,9 +4637,16 @@ static int vk_draw_(const p_draw *dw, const p_draw_idx *di) {
     if (rd) { k.sh[1] = NULL; g_vdisp = 1; rp_end(); }
     else if (!D.rast_discard && !g_vk_feat.vertexPipelineStoresAndAtomics && ((rd_writes(k.sh[0]) && g_sb_ro != k.sh[0]) || rd_writes(k.sh[2])) && !g_vsw_rast++)
         LOG("[RED] [vk] a rasterized draw writes memory from its vertex%s stage (shader %s), which this GPU has no vertex-stage storage writes for: drawn as it is, its writes may be lost (said once; counted on the draws not made line)", rd_writes(k.sh[2]) ? " or geometry" : "", k.sh[0]->key);
-    if (dw) { g_vr0 = dw->first; g_vr1 = (int64_t)dw->first + dw->count; }   // the vertices it fetches (stream_rng)
+    if (dw && !g_dind_gpu_on) { g_vr0 = dw->first; g_vr1 = (int64_t)dw->first + dw->count; }   // the vertices it fetches (stream_rng)
     g_wl_draw = wl_on() && !D.rast_discard && !D.tf_on; g_wl_npend = 0; g_wl_late = 0; g_wl_nprom = 0;   // a plain draw keeps notes of its accesses to copies others write in place (wb_live.h)
+    if (!(D.rast_discard && !rd && D.tf_on && k.sh[0]->modtf)) tf_end();   // close any open TF batch before draw_view so its write-backs are barriered and forwardable
     draw_view(k.sh, di, 1);   // what this draw reads of guest memory: pending GPU writes to it land first
+    if (g_dind_gpu_on && (!C || C->seq != g_dind_aseq)) {
+        uint64_t ia = dw ? dw->ind : di->ind; size_t asz = di ? 20 : 16; g_fwd_nwb = -1;
+        if (!cur() || !fwd_find((uintptr_t)ia, (uintptr_t)(ia + asz), &g_dind_b, &g_dind_o) || (g_dind_o % 4)) return -2;
+        if (di && g_dind_ib_fwd == 1) { uint32_t isz = di->itype == 1 ? 2u : 4u; if (!fwd_find((uintptr_t)di->ibuf, (uintptr_t)(di->ibuf + isz), &g_dind_ib_b, &g_dind_ib_o) || (g_dind_ib_o % isz)) return -2; }
+        g_dind_aseq = C->seq;
+    }
     if (D.rast_discard && !rd) return tf_capture(k.sh[0], pprog[0], pst[0], dw, di);   // the vertex stage only: a capture, or nothing
     for (int i = 0; i < 4; i++) if (k.sh[i]) stage_textures(k.sh[i]);
     int pool = (k.sh[0] && k.sh[0]->pool) || (k.sh[1] && k.sh[1]->pool) || (k.sh[2] && k.sh[2]->pool) || (k.sh[3] && k.sh[3]->pool);
@@ -4438,14 +4663,33 @@ static int vk_draw_(const p_draw *dw, const p_draw_idx *di) {
     uint32_t base_inst = (uint32_t)(dw ? dw->base_instance : di->base_instance);
     VkDescriptorSet sets[4] = {0}; uint32_t dyn[4][18];   // dyn: each stage's dynamic offsets (stage_set)
     for (int t = 0;; t++) {   // t 1: every stage again from the chunk recorded now when a sync inside stage_set closed the one the sets came from (ds_moved)
-        int i = 0; g_bind_bad = 0;
+        int i = 0; g_bind_bad = 0; memset(g_gc0_has, 0, sizeof g_gc0_has);
         if (!cur()) { g_drop[3]++; return 0; }
         uint64_t dseq = C->seq;   // the chunk the sets come from (one: only a sync inside stage_set closes a chunk, and that stage_set then fails)
-        for (; i < 4; i++) if (k.sh[i] && !stage_set(k.sh[i], 0, i == pp->push_i ? NULL : &sets[i], dyn[i], pprog[i], pst[i], base_inst, dseq)) break;
+        for (; i < 4; i++) if (k.sh[i] && !stage_set(k.sh[i], 0, i == pp->push_i ? NULL : &sets[i], dyn[i], pprog[i], pst[i], k.sh[i]->cbinst == 2 ? (g_dind_gpu_on ? 0u : inst_shift(base_inst)) : base_inst, dseq)) break;
         if (i == 4) break;
         if (!ds_moved(dseq) || ds_again(t, 0)) { g_drop[3]++; return 0; }
     }
     if (g_bind_bad) { g_drop[4]++; static int nb; if (nb < 10) { nb++; LOG("[RED] [vk] draw skipped: a binding has no valid descriptor (shaders %s %s)", k.sh[0]->key, k.sh[1] ? k.sh[1]->key : "-"); } return 0; }
+    if (g_dind_gpu_on && (!C || C->seq != g_dind_aseq)) {
+        uint64_t ia = dw ? dw->ind : di->ind; size_t asz = di ? 20 : 16; g_fwd_nwb = -1;
+        if (!cur() || !fwd_find((uintptr_t)ia, (uintptr_t)(ia + asz), &g_dind_b, &g_dind_o) || (g_dind_o % 4)) return -2;
+        if (di && g_dind_ib_fwd == 1) { uint32_t isz = di->itype == 1 ? 2u : 4u; if (!fwd_find((uintptr_t)di->ibuf, (uintptr_t)(di->ibuf + isz), &g_dind_ib_b, &g_dind_ib_o) || (g_dind_ib_o % isz)) return -2; }
+        g_dind_aseq = C->seq;
+    }
+    if (g_dind_gpu_on && need_c0_bi) {
+        VkCommandBuffer cc = cb(); if (!cc) return 0;
+        int copied = 0;
+        for (int q = 0; q < 4; q++) if (k.sh[q] && k.sh[q]->cbinst == 1) {
+            int nst = nvn_stage_of(k.sh[q]->stage);
+            if (g_gc0_has[nst]) {
+                VkBufferCopy cpy = {g_dind_o + (di ? 16 : 12), g_gc0_off[nst] + DMSH_C0_BASE_INSTANCE, 4};
+                vkCmdCopyBuffer(cc, g_dind_b, g_gc0_b[nst], 1, &cpy);
+                copied = 1;
+            }
+        }
+        if (copied) { cb_barrier(); g_dind_c0++; }
+    }
     if (rd ? !rd_open(rd == 2) : !rp_start()) { g_drop[5]++; return 0; }   // after the textures: their uploads end a pass begun before (it is begun again on the same targets); it only takes cur(), so the sets' chunk is the one they are bound in below
     if (g_wl_draw) wl_apply();   // its accesses noted at the epoch it runs in
     VkCommandBuffer c = C->cb;
@@ -4469,7 +4713,10 @@ static int vk_draw_(const p_draw *dw, const p_draw_idx *di) {
     if (inst > (1u << 24)) { RED_ONCE(177, "a draw of %u instances (%#x) skipped, shaders %s %s, %u %s: more than any Switch game draws; the GPU would run it until its hang "
                                     "recovery (said once; every such draw is skipped)", inst, inst, k.sh[0] ? k.sh[0]->key : "-", k.sh[1] ? k.sh[1]->key : "-", count, di ? "indices" : "vertices"); return 1; }
     int quads = prim == 7, qstrip = prim == 8; VkBuffer ib = VK_NULL_HANDLE; VkDeviceSize ioff = 0; uint32_t icount = count; int i32 = 0;
-    if (di) {
+    if (di && g_dind_gpu_on) {
+        int isz = di->itype == 1 ? 2 : 4; i32 = isz == 4;
+        ib = g_dind_ib_b; ioff = g_dind_ib_o;
+    } else if (di) {
         int isz = di->itype == 0 ? 1 : di->itype == 1 ? 2 : 4; const uint8_t *src = (const uint8_t *)(uintptr_t)di->ibuf; uint32_t mx = 0, mn = UINT32_MAX;
         if (!src) { RED_ONCE(98, "indexed draw with no index buffer"); return 0; }
         uint32_t nq = quads ? count / 4 : qstrip ? (count >= 4 ? (count - 2) / 2 : 0) : 0;
@@ -4481,14 +4728,27 @@ static int vk_draw_(const p_draw *dw, const p_draw_idx *di) {
         uint8_t *fill = NULL; gc_ent *ge = quads || qstrip ? NULL : gc_get((uintptr_t)src, (uint64_t)count * isz, 1u + 2u * isz + ((isz == 2 && rv == 0xffff) || (isz == 1 && rv == 0xff) ? 32u : 0u), (uint64_t)count * (native ? isz : 4), &fill);
         if (ge && fill && native) {   // copied as they are, the vertex range scanned once
             memcpy(fill, src, (size_t)count * isz);
-            if (isz == 2) { const uint16_t *s16 = (const uint16_t *)(const void *)src; int rs = D.restart.on && rv == 0xffff;
-                for (uint32_t j = 0; j < count; j++) { uint32_t x = s16[j]; if (rs && x == 0xffff) continue; if (x > mx) mx = x; if (x < mn) mn = x; } }
-            else { const uint32_t *s32 = (const uint32_t *)(const void *)src; for (uint32_t j = 0; j < count; j++) { uint32_t x = s32[j]; if (x == UINT32_MAX) continue; if (x > mx) mx = x; if (x < mn) mn = x; } }
-            if (mn == UINT32_MAX) mn = mx = 0;
+            if (isz == 2) idx_minmax_u16((const uint16_t *)(const void *)src, count, D.restart.on && rv == 0xffff, &mn, &mx);
+            else idx_minmax_u32((const uint32_t *)(const void *)src, count, &mn, &mx);
             ge->mn = mn; ge->mx = mx; fill = NULL;
         }
         if (ge && !fill) {   // kept on the GPU, with its vertex range
             ib = gc_buf(ge); ioff = ge->off; i32 = !native || isz == 4; mn = ge->mn; mx = ge->mx;
+            vlo = (int64_t)mn + di->base_vertex; vhi = (int64_t)mx + di->base_vertex + 1;
+            goto indexed;
+        }
+        if (!fill && !quads && !qstrip && native) {
+            // Keep 16- and 32-bit indices in their native width (zero-copy from imported host chunk when available,
+            // else half-size memcpy into arena) and scan vertex bounds with NEON instead of scalar widening.
+            size_t ibytes = (size_t)count * isz;
+            if (ib_host_get((uint64_t)(uintptr_t)src, ibytes, &ib, &ioff)) {
+                i32 = isz == 4;
+            } else {
+                uint8_t *dst = ar_alloc((VkDeviceSize)ibytes, &ib, &ioff); if (!dst) return 0;
+                memcpy(dst, src, ibytes); g_gc_copy++; i32 = isz == 4;
+            }
+            if (isz == 2) idx_minmax_u16((const uint16_t *)(const void *)src, count, D.restart.on && rv == 0xffff, &mn, &mx);
+            else idx_minmax_u32((const uint32_t *)(const void *)src, count, &mn, &mx);
             vlo = (int64_t)mn + di->base_vertex; vhi = (int64_t)mx + di->base_vertex + 1;
             goto indexed;
         }
@@ -4528,7 +4788,11 @@ static int vk_draw_(const p_draw *dw, const p_draw_idx *di) {
     uint32_t vsf_pc[5] = {(uint32_t)(vlo - lo), (uint32_t)(vhi - vlo), base_inst - inst_shift(base_inst), 0, 0}; uint64_t vsf_n = (uint64_t)vsf_pc[1] * inst;
     if (rd == 2 && vsf_n > 16ull * SPV_VSF_MAX) { RED_ONCE(199, "a draw under rasterizer discard of %llu vertices (vertex %s): its fragment form takes %u at most, left out", (unsigned long long)vsf_n, k.sh[0]->key, 16u * SPV_VSF_MAX); return 0; }
     vsf_pc[3] = (uint32_t)vsf_n;
-    for (uint64_t vsf_b = 0; rd != 2 || vsf_b < vsf_n; vsf_b += SPV_VSF_MAX) {
+    if (g_dind_gpu_on) {
+        if (ib) vkCmdDrawIndexedIndirect(c, g_dind_b, g_dind_o, 1, 20);
+        else vkCmdDrawIndirect(c, g_dind_b, g_dind_o, 1, 16);
+        g_dind_gpu++;
+    } else for (uint64_t vsf_b = 0; rd != 2 || vsf_b < vsf_n; vsf_b += SPV_VSF_MAX) {
         if (rd == 2) { vsf_pc[4] = (uint32_t)vsf_b; vkCmdPushConstants(c, pp->pl, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof vsf_pc, vsf_pc); if (!g_vsw_pre) g_rd_frag_pts += vsf_n - vsf_b < SPV_VSF_MAX ? vsf_n - vsf_b : SPV_VSF_MAX; }
         if (ib) vkCmdDrawIndexed(c, icount, inst, 0, (int32_t)((di ? di->base_vertex : 0) - lo), base_inst - inst_shift(base_inst));
         else vkCmdDraw(c, count, inst, (uint32_t)(dw->first - lo), base_inst - inst_shift(base_inst));   // inst_shift: the base instance in the streams' offsets instead
@@ -4621,7 +4885,7 @@ static int ndve_left_out(const char *key) {
 static uint64_t g_ndve_skipped;
 static int vk_dispatch(const p_dispatch *dp) {
     if (!g_d_init) draw_state_reset();
-    rp_end(); tc_clear();
+    rp_end(); tf_end(); tc_clear();
     const prog_t *pr = D.cprog; if (!pr) { RED_ONCE(106, "dispatch with no compute program bound"); return 0; }
     vshader *s = NULL; int pst = -1;
     for (unsigned i = 0; i < pr->nstage && i < 6 && !s; i++) { uint8_t key[8]; char hx[17]; if (!prog_key(pr, i, key)) continue; key_hex(key, hx); vshader *x = sh_get(hx); if (x && x->stage == SH_CS) { s = x; pst = (int)i; } }

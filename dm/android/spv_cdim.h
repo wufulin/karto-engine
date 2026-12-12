@@ -9,11 +9,11 @@
 #include <stdint.h>
 #include "spv_lit.h"
 
-enum { SPV_CDIM_EL_NVN2 = 0, SPV_CDIM_EL = 32 };   // the vec4 elements that hold the counts (DMSH_C0_DISPATCH_NVN2 / 16, DMSH_C0_DISPATCH / 16)
+enum { SPV_CDIM_EL_NVN2 = 0, SPV_CDIM_EL = 32, SPV_CBINST_EL = 100 };   // vec4 elements: dispatch counts (0, 32) and DMSH_C0_BASE_INSTANCE (0x644 / 16 = 100)
 
-// w, n: the module; binding: the c0 bank's binding number (set 0); sc: bound words of scratch. 1: the counts may be read; 0: they are not; no variable with that
-// binding: 0 (the shader reads no c0)
-static int spv_cdim_read(const uint32_t *w, size_t n, uint32_t binding, uint32_t *sc) {
+// w, n: the module; binding: the c0 bank's binding number (set 0); el0/el1: target vec4 elements; sc: bound words of scratch.
+// 1: either target element may be read; 0: neither is read (or no variable with that binding)
+static int spv_c0_reads_el(const uint32_t *w, size_t n, uint32_t binding, uint32_t el0, uint32_t el1, uint32_t *sc) {
     if (n < 5 || w[0] != 0x07230203) return 1;
     uint32_t bound = w[3];
     for (uint32_t i = 0; i < bound; i++) sc[i] = 0;   // 1: an id decorated with the binding
@@ -43,9 +43,11 @@ static int spv_cdim_read(const uint32_t *w, size_t n, uint32_t binding, uint32_t
             if ((op == 65 || op == 66) && q == 3 && len >= 6) {   // OpAccessChain type result base member element...
                 if (w[i + 4] >= bound || sc[w[i + 4]] != 0 || w[i + 5] >= bound) return 1;
                 uint32_t el = sc[w[i + 5]];
-                if (el == 0xffffffffu || el == SPV_CDIM_EL_NVN2 || el == SPV_CDIM_EL) return 1;
+                if (el == 0xffffffffu || el == el0 || el == el1) return 1;
                 continue; }
             return 1; }
         i += len; }
     return 0;
 }
+static int spv_cdim_read(const uint32_t *w, size_t n, uint32_t binding, uint32_t *sc) { return spv_c0_reads_el(w, n, binding, SPV_CDIM_EL_NVN2, SPV_CDIM_EL, sc); }
+static int spv_cbinst_read(const uint32_t *w, size_t n, uint32_t binding, uint32_t *sc) { return spv_c0_reads_el(w, n, binding, SPV_CBINST_EL, SPV_CBINST_EL, sc); }

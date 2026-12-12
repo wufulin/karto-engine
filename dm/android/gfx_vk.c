@@ -15,6 +15,9 @@
 #include <sys/resource.h>
 #include <unistd.h>
 #include <fcntl.h>
+#ifdef __aarch64__
+#include <arm_neon.h>
+#endif
 #include "dm.h"
 #include "nvn_obj.h"
 #include "nvn_mtl.h"
@@ -36,6 +39,7 @@
 #include "spv_gmpage.h"   // raw global memory helpers look a missed address up in the table's page map before they search (gfx_vk_draw.inc spv_fit_gmpage)
 #include "spv_fsum.h"   // float atomic adds to one word summed across the subgroup first, one invocation adding (gfx_vk_draw.inc spv_fit_fsum)
 #include "spv_cdim.h"   // whether a compute shader reads its group counts from c0 (gfx_vk_draw.inc vk_dispatch: an indirect dispatch's count copy)
+#include "spv_binst.h"   // vertex shaders' c0[0x644] base_instance rewritten to add BuiltIn BaseInstance (gfx_vk_draw.inc spv_fit_binst)
 #include "spv_nophys.h"   // with raw global memory off, loads and stores through physical pointers taken out (gfx_vk_draw.inc spv_fit_nophys)
 #include "pk_guard.h"   // the start-up list's marker and skip list (gfx_vk_draw.inc pk_guard)
 #include "layer_scratch.h"   // which passes draw into one-layer scratch images (gfx_vk_layerscratch.inc)
@@ -110,6 +114,8 @@ static uint64_t g_dr_passes, g_dr_clr_merged, g_dr_clr_flushed;
 static int g_push_desc; static uint32_t g_max_push_desc;   // VK_KHR_push_descriptor enabled (E2 P2.1; DM_VK_PUSH_DESC=0: off)
 static PFN_vkCmdPushDescriptorSetKHR g_push_desc_fn;
 static uint64_t g_pd_calls;
+static VkDeviceSize g_ext_host_align;   // VK_EXT_external_memory_host (zero-copy imported host pool buffers for GPU indirect draws)
+static PFN_vkGetMemoryHostPointerPropertiesEXT g_get_host_ptr_props;
 static int g_pool_texn;   // the IDs of the game's texture pools in the host table (mtl_set_tex_pool_n, hle_nvn.c): the pool set's image count (gfx_vk_pool.inc)
 static vkb_ctx g_vk; static pthread_mutex_t g_vk_mu = PTHREAD_MUTEX_INITIALIZER; static _Atomic int g_vk_made; static int g_vk_ok;   // vkb; vkb_fallback makes it again
 #include "gfx_vk_floor.inc"   // DM_VK_GPU_FLOOR: a GPU clock floor through KGSL (the launcher's Keep the GPU clock up, off by default)
@@ -267,6 +273,18 @@ static int vk_try(char *why, size_t nwhy) {
           vkGetPhysicalDeviceProperties2(g_vk.pd, &p2);
           if (pdp.maxPushDescriptors >= 8) { pd_want = 1; pd_max = pdp.maxPushDescriptors; dext[nde++] = "VK_KHR_push_descriptor"; }
       } }
+    // VK_EXT_external_memory_host: zero-copy host pointer import for large static pools (e.g. indirect draw index buffers > GC_MAXN). DM_VK_EXT_HOST_MEM=0: off
+    VkDeviceSize eh_align = 0;
+    { const char *e = getenv("DM_VK_EXT_HOST_MEM");
+      if (!(e && *e == '0') && has_ext(de, nd, "VK_EXT_external_memory_host")) {
+          VkPhysicalDeviceExternalMemoryHostPropertiesEXT ehp = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT};
+          VkPhysicalDeviceProperties2 p2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &ehp};
+          vkGetPhysicalDeviceProperties2(g_vk.pd, &p2);
+          if (ehp.minImportedHostPointerAlignment > 0 && ehp.minImportedHostPointerAlignment <= (64u << 10)) {
+              eh_align = ehp.minImportedHostPointerAlignment;
+              dext[nde++] = "VK_EXT_external_memory_host";
+          }
+      } }
     int gm = gm_want(de, nd);   // raw global memory (gfx_vk_gmem.inc): asked for only with DM_VK_RAW_GMEM=1
     int dix = has_ext(de, nd, "VK_EXT_descriptor_indexing"), gmdi = gm && (dix || VK_API_VERSION_MINOR(g_vk.props.apiVersion) >= 2 || VK_API_VERSION_MAJOR(g_vk.props.apiVersion) > 1);   // its descriptor array's features
     free(de);
@@ -278,7 +296,7 @@ static int vk_try(char *why, size_t nwhy) {
                                      .shaderClipDistance = f.shaderClipDistance, .shaderCullDistance = f.shaderCullDistance, .shaderInt16 = f.shaderInt16, .shaderInt64 = f.shaderInt64,
                                      .shaderFloat64 = f.shaderFloat64, .vertexPipelineStoresAndAtomics = f.vertexPipelineStoresAndAtomics, .sampleRateShading = f.sampleRateShading,
                                      .shaderImageGatherExtended = f.shaderImageGatherExtended, .shaderStorageImageExtendedFormats = f.shaderStorageImageExtendedFormats,
-                                     .multiDrawIndirect = f.multiDrawIndirect, .largePoints = f.largePoints, .wideLines = f.wideLines, .occlusionQueryPrecise = f.occlusionQueryPrecise,
+                                     .multiDrawIndirect = f.multiDrawIndirect, .drawIndirectFirstInstance = f.drawIndirectFirstInstance, .largePoints = f.largePoints, .wideLines = f.wideLines, .occlusionQueryPrecise = f.occlusionQueryPrecise,
                                      .shaderSampledImageArrayDynamicIndexing = f.shaderSampledImageArrayDynamicIndexing};
     g_vk_feat = want;
     float pri = 1; VkDeviceQueueCreateInfo qc = {.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = g_vk.qf, .queueCount = 1, .pQueuePriorities = &pri};
@@ -366,6 +384,11 @@ static int vk_try(char *why, size_t nwhy) {
     }
     LOG("[vk] push descriptors: %s", g_push_desc ? "on (VK_KHR_push_descriptor; DM_VK_PUSH_DESC=0: off)" : "off (descriptor sets)");
     if (g_push_desc) LOG("[vk] push descriptors limit: maxPushDescriptors %u", g_max_push_desc);
+    g_ext_host_align = 0; g_get_host_ptr_props = NULL;
+    if (eh_align) {
+        g_get_host_ptr_props = (PFN_vkGetMemoryHostPointerPropertiesEXT)vkGetDeviceProcAddr(g_vk.dev, "vkGetMemoryHostPointerPropertiesEXT");
+        if (g_get_host_ptr_props) { g_ext_host_align = eh_align; LOG("[vk] external memory host: on (VK_EXT_external_memory_host, align %llu; DM_VK_EXT_HOST_MEM=0: off)", (unsigned long long)g_ext_host_align); }
+    }
     LOG("[vk] shader modules: %s", g_smid ? "made only for a pipeline the driver's cache does not have, which takes their identifiers (VK_EXT_shader_module_identifier; DM_VK_MODULE_ID=0: made at once)" : "made as each shader loads");
     if (gm) gm_device_made();
     if (pstats) ps_device_made();
@@ -457,8 +480,8 @@ typedef struct { int st; size_t off, row_bytes, rows, src_pitch, dst_pitch; uint
                  // og: an order-free write's copy that started from the range's bytes instead (gfx_vk_draw.inc ofw_bind): it lands against its snapshot as a plain copy does, and later
                  // shaders read and write it in place; gsnap: snap is a copy the GPU made in the chunk's arena (wl_gpu_copy), not malloc'd; wl: what draws did to it since the last
                  // barrier (wb_live.h); wlok: a copy later draws may write in place (a plain draw's or a dispatch's copy of a storage buffer, an og copy, one wl_gpu_copy made), until
-                 // another kind of draw (a mesh draw, a capture) reads it
-                 int og, gsnap, wlok; wl_st wl; } wb_t;
+                 // another kind of draw (a mesh draw, a capture) reads it; tf: transform feedback capture write-back (tf_capture -> tf_end promotes to fwd)
+                 int og, gsnap, wlok, tf; wl_st wl; int gsnap_blk; size_t gsnap_off, gsnap_rb; } wb_t;
 typedef struct { VkBuffer b; VkDeviceMemory m; uint8_t *p; VkDeviceSize n, used; } arena_blk;
 typedef struct { int kind; volatile uint32_t *val; uint32_t mode, v; uint64_t addr; uint32_t type; uint64_t q0, q1, rseq; } post_op;   // kind 1 event, 2 counter, 3 samples passed (occlusion queries q0..q1), 4 a GPU timestamp; rseq: a report's serial (post)
 typedef struct { int kind; uint64_t h; } dead_t;
@@ -468,7 +491,8 @@ typedef struct { uint64_t src, dst, n; uint32_t value; int fill; } cop_t;   // a
 // One chunk's descriptor sets of one set layout (a shader's dsl or dsl_tf; gfx_vk_draw.inc ds_get): s[0, used) handed out while the chunk records, s[used, n) free again
 typedef struct ds_list { VkDescriptorSet *s; int n, used, cap; } ds_list;
 typedef struct { const void *mem; size_t bytes; VkFormat fmt; uint32_t ep; VkBufferView v; } tbv_ent;
-enum { CR_MAX = 1280, TBV_CH_MAX = 128 };   // a chunk's breadcrumbs (crumb): its passes, draws and dispatches, the last 1280 kept: a chunk of DM_VK_MID_DRAWS=512 (Breath of the Wild) with a pass each, and its
+enum { CR_MAX = 1280, TBV_CH_MAX = 128, WBI_BUCKETS = 1024 };   // a chunk's breadcrumbs (crumb); WBI_BUCKETS: 64 KiB granule index buckets for O(1) write-back lookups
+typedef struct { int32_t wb, next; } wbi_node;
                          // dispatches (160 kept only the last 160 of such a chunk, which could leave out the draw that hung). About 40 KB a chunk
 typedef struct chunk {
     VkCommandPool pool; VkCommandBuffer cb; VkFence fence; int open, busy, ts, ndraw, held; uint64_t seq, nvn_fence, hold;
@@ -491,7 +515,10 @@ typedef struct chunk {
     ds_list **dl; int ndl, cdl; ds_list **dt; int ndt, cdt; int nds;   // recycled descriptor sets (gfx_vk_draw.inc ds_get): the lists holding sets, those handed out from in this recording, the sets held
     gm_logref *gml; int ngml, cgml, gm_st, ip_wr;   // its raw store write logs; gm_st: a shader with raw stores ran in it (gfx_vk_gmem.inc); ip_wr: one wrote a storage buffer in place
     struct { const char *a, *b; uint32_t n, m; char kind; } cr[CR_MAX]; int ncr;   // what it recorded, the last CR_MAX of ncr (crumb): named when the GPU hangs or is lost in it (gpu_slow)
-    wb_filter wf;   // what its write-backs and queued copies cover, made when it is submitted (wbf_build); not read while it is the chunk being recorded (wbf_skip)
+    wb_filter wf;   // what its write-backs and queued copies cover, maintained incrementally during recording and finalized on submit (wbf_sync / wbf_build)
+    int wf_nwb, wf_ncop;   // how many entries of wb[] and cop[] have been absorbed into wf and wbi_head[]
+    int32_t wbi_head[WBI_BUCKETS], wbi_wide;   // newest-first linked list of wb indices per 64 KiB granule hash bucket (and wide ranges >= WBF_SPAN granules)
+    wbi_node *wbi_nodes; int wbi_n, wbi_cap;
     uint8_t *ubk; size_t nubk, cubk;   // DM_VK_UB_INPLACE_CHECK: the uniform buffers it bound in place with their bytes at the bind (gfx_vk_gmem_inplace.inc ubk_note)
 } chunk;
 // Chunks in use (g_nchunk of NCHUNK_MAX): the one being recorded and those submitted, until the completion thread is done with them. With none free, cur() waits for the
@@ -512,7 +539,7 @@ static void crumb(char kind, const char *a, const char *b, uint32_t n, uint32_t 
 static _Atomic uint64_t g_chunk_wait_ns;   // the replay's time in cur() waiting for a free chunk
 static pthread_mutex_t g_cmu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_ccv = PTHREAD_COND_INITIALIZER;
 static uint64_t g_seq, g_seq_done; static _Atomic int g_inflight_wb, g_inflight_cop, g_inflight_fwd, g_inflight_ipw; static int g_drawing;   // g_drawing: a draw is being made (its resources are in C)
-static void rp_end(void); static void rp_flush_clears(void); static void views_drop(VkImage img); static void draw_chunk_reset(chunk *c); static void bf_reset(void); static int ds_recycle(void);   // gfx_vk_draw.inc
+static void rp_end(void); static void rp_flush_clears(void); static void tf_end(void); static int g_tf_in_cap; static void views_drop(VkImage img); static void draw_chunk_reset(chunk *c); static void bf_reset(void); static int ds_recycle(void);   // gfx_vk_draw.inc
 static void *chunk_thread(void *arg); static int stg_pool_on(void);
 // ---------------- Occlusion queries (NVN_COUNTER_TYPE_SAMPLES_PASSED) ----------------
 // NVN's samples passed is a counter on the queue: ResetCounter zeroes it, every draw after adds its samples, ReportCounter writes the sum at that point when the GPU gets
@@ -611,6 +638,8 @@ static chunk *cur(void) {   // the chunk being recorded: a free one is taken (wa
     for (;;) { for (int i = 0; i < g_nchunk && !C; i++) if (!g_ch[i].busy) C = &g_ch[i]; if (C) break; if (!t0) t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC); pthread_cond_wait(&g_ccv, &g_cmu); }
     if (t0) atomic_fetch_add(&g_chunk_wait_ns, clock_gettime_nsec_np(CLOCK_MONOTONIC) - t0);
     C->busy = 1; C->seq = ++g_seq; C->nvn_fence = 0; C->ndraw = 0; C->ncr = 0;
+    wbf_reset(&C->wf, WBF_WIDE); C->wf_nwb = 0; C->wf_ncop = 0; C->wbi_n = 0; C->wbi_wide = -1;
+    memset(C->wbi_head, -1, sizeof C->wbi_head);
     pthread_mutex_unlock(&g_cmu);
     return C;
 }
@@ -668,6 +697,7 @@ static VkCommandBuffer cb(void) {
         if (C->pq && C->pd) { vkCmdResetQueryPool(C->cb, C->pq, 0, (uint32_t)C->pd); g_qr_cmd += (uint64_t)C->pd; }
         C->qd = C->td = C->pd = 0; C->nq = C->ntq = C->npq = 0; bf_reset(); }   // a new recording holds no bound state (gfx_vk_draw.inc bf_*)
     rp_end();   // transfers and clears run outside a draw's render pass (only the draw path records inside one, through C->cb)
+    if (!g_tf_in_cap) tf_end();
     if (!g_cs_in_disp) cs_chain_close();
     return C->cb;
 }
@@ -884,12 +914,14 @@ static void gpu_slow(chunk *c, VkResult fr, uint64_t ns, int cut) {
         k += run; }
 }
 static void rb_record(chunk *c), rb_invalidate(chunk *c);   // gfx_vk_readback.inc
+static void ib_pool_flush_pending(void);
 static void wbf_build(chunk *c), wbf_union(void);   // (below, beside chunk_hits)
 // Submit the current chunk (an empty one too: its fence then follows the earlier ones); nvn_fence: the NVN fence it completes. → its sequence number, 0 if none
 static uint64_t chunk_submit(uint64_t nvn_fence) {
     if (!C) return 0;
     if (g_drawing) RED_ONCE(3, "a chunk was closed while a draw was being made: that draw's resources went with it");
     rp_end();
+    tf_end();
     int rec = C->open;   // a chunk whose command buffer was never begun is submitted with none: the fence alone
     int deferred = rec_on();   // the recorder ends the command buffer and submits it after the calls queued before (rec_submit): the replay goes on recording meanwhile
     if (rec && (C->gm_st || C->ip_wr)) {   // raw stores or storage buffers written in place wrote guest memory itself (gfx_vk_gmem.inc): made visible to the host, which reads it once the fence is signalled
@@ -900,6 +932,7 @@ static uint64_t chunk_submit(uint64_t nvn_fence) {
     C->nvn_fence = nvn_fence;
     chunk *c = C; C = NULL;
     wbf_build(c);   // its lists are complete: before it is in g_fifo, where the lookups find it
+    ib_pool_flush_pending();   // batch non-coherent host-memory geometry flushes once per submission before vkQueueSubmit
     c->sub_r = VK_SUCCESS; c->rq_ticket = 0;
     if (deferred) c->rq_ticket = rec_submit(rec ? c->cb : VK_NULL_HANDLE, c->fence, &c->sub_r);   // the recorder submits it and keeps what the queue said in sub_r (rq_make R_SUBMIT)
     else c->sub_r = submit_or_fence(rec ? c->cb : VK_NULL_HANDLE, c->fence, "");
@@ -981,16 +1014,77 @@ static int wbf_fly_clear(uintptr_t lo, uintptr_t hi) {
     }
     return 1;
 }
+static int wbi_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_VK_WB_INDEX"); v = !(e && *e == '0'); if (!v) LOG("[vk] DM_VK_WB_INDEX=0: write-back lookups scan chunk lists linearly"); } return v; }
+static inline unsigned wbi_bucket(uintptr_t g) { return (unsigned)(((uint64_t)g * 0x9e3779b97f4a7c15ull) >> (64 - 10)); }   // 0..1023
+static inline void wbi_push(chunk *c, int32_t *head, int32_t wb_idx) {
+    if (c->wbi_n == c->wbi_cap) {
+        int nc = c->wbi_cap ? 2 * c->wbi_cap : 128;
+        wbi_node *nn = realloc(c->wbi_nodes, (size_t)nc * sizeof *nn);
+        if (!nn) { c->wf.ok = 0; return; }
+        c->wbi_nodes = nn; c->wbi_cap = nc;
+    }
+    int32_t ni = c->wbi_n++;
+    c->wbi_nodes[ni] = (wbi_node){wb_idx, *head};
+    *head = ni;
+}
+// Absorb any newly-appended write-backs / copies of chunk c into c->wf and c->wbi_head[].
+// Called on the replay thread for C (before queries or at submit); submitted chunks in g_fifo are immutable.
+static void wbf_sync(chunk *c) {
+    if (!wbf_on() || (c->gm_st && gm_store_wait())) { c->wf.ok = 0; return; }
+    if (!c->wf.ok) return;
+    int idx = wbi_on();
+    while (c->wf_nwb < c->nwb) {
+        int i = c->wf_nwb++;
+        uintptr_t lo = (uintptr_t)c->wb[i].dst, hi = wb_end(&c->wb[i]);
+        wbf_add(&c->wf, lo, hi);
+        if (idx && c->wf.ok && hi > lo) {
+            uintptr_t g0 = lo >> WBF_SH, g1 = (hi - 1) >> WBF_SH;
+            if (g1 - g0 >= WBF_SPAN) wbi_push(c, &c->wbi_wide, i);
+            else for (uintptr_t g = g0; g <= g1; g++) wbi_push(c, &c->wbi_head[wbi_bucket(g)], i);
+        }
+    }
+    while (c->wf_ncop < c->ncop) {
+        int i = c->wf_ncop++;
+        const cop_t *o = &c->cop[i];
+        wbf_add(&c->wf, (uintptr_t)o->dst, (uintptr_t)(o->dst + o->n));
+        if (!o->fill) wbf_add(&c->wf, (uintptr_t)o->src, (uintptr_t)(o->src + o->n));
+    }
+}
 static void wbf_build(chunk *c) {
-    wbf_reset(&c->wf, WBF_WIDE);
-    if (!wbf_on() || (c->gm_st && gm_store_wait())) { c->wf.ok = 0; return; }   // raw stores: a write anywhere (chunk_hits)
-    for (int i = 0; i < c->nwb && c->wf.ok; i++) wbf_add(&c->wf, (uintptr_t)c->wb[i].dst, wb_end(&c->wb[i]));
-    for (int i = 0; i < c->ncop && c->wf.ok; i++) { const cop_t *o = &c->cop[i]; wbf_add(&c->wf, (uintptr_t)o->dst, (uintptr_t)(o->dst + o->n)); if (!o->fill) wbf_add(&c->wf, (uintptr_t)o->src, (uintptr_t)(o->src + o->n)); }
+    wbf_sync(c);
     if (c->wf.ok) g_wbf_built++; else g_wbf_none++;
 }
-// 1: chunk c, submitted, writes nothing of [lo, hi) (nor reads it in a queued copy): its lists need no scan. The chunk being recorded is always scanned (its lists grow)
+// Largest write-back index in [0, nwb) overlapping [lo, hi), or -1 if none; O(1) via 64 KiB granule buckets when indexed.
+static int wbi_find_newest(const chunk *c, int nwb, uintptr_t lo, uintptr_t hi) {
+    if (nwb <= 0 || hi <= lo) return -1;
+    if (!wbi_on() || !c->wf.ok || c->wf_nwb < nwb) {
+        for (int i = nwb - 1; i >= 0; i--) if (wb_hits(&c->wb[i], lo, hi)) return i;
+        return -1;
+    }
+    uintptr_t g0 = lo >> WBF_SH, g1 = (hi - 1) >> WBF_SH;
+    if (g1 - g0 >= WBF_SPAN) {
+        for (int i = nwb - 1; i >= 0; i--) if (wb_hits(&c->wb[i], lo, hi)) return i;
+        return -1;
+    }
+    int best = -1;
+    for (int32_t ni = c->wbi_wide; ni >= 0; ni = c->wbi_nodes[ni].next) {
+        int i = c->wbi_nodes[ni].wb;
+        if (i <= best) break;
+        if (i < nwb && wb_hits(&c->wb[i], lo, hi)) { best = i; break; }
+    }
+    for (uintptr_t g = g0; g <= g1; g++) {
+        for (int32_t ni = c->wbi_head[wbi_bucket(g)]; ni >= 0; ni = c->wbi_nodes[ni].next) {
+            int i = c->wbi_nodes[ni].wb;
+            if (i <= best) break;
+            if (i < nwb && wb_hits(&c->wb[i], lo, hi)) { best = i; break; }
+        }
+    }
+    return best;
+}
+// 1: chunk c writes nothing of [lo, hi) (nor reads it in a queued copy): its lists need no scan.
 static int wbf_skip(const chunk *c, uintptr_t lo, uintptr_t hi) {
-    if (c == C || !c->wf.ok) return 0;
+    if (c == C) wbf_sync(C);
+    if (!c->wf.ok) return 0;
     if (wbf_may(&c->wf, lo, hi)) { g_wbf_scan++; return 0; }
     g_wbf_skip++;
     if (wbf_check()) {
@@ -1004,7 +1098,7 @@ static int wbf_skip(const chunk *c, uintptr_t lo, uintptr_t hi) {
 static int chunk_hits(const chunk *c, uintptr_t lo, uintptr_t hi, int write) {   // write: the CPU writes the range (a queued copy's source counts too: it is read when the copy runs)
     if (c->gm_st && gm_store_wait()) { g_gm_store_hits++; return 1; }   // raw stores ran in it: where they landed is known only from its write log, read when it completes
     if (wbf_skip(c, lo, hi)) return 0;
-    for (int i = 0; i < c->nwb; i++) if (wb_hits(&c->wb[i], lo, hi)) return 1;
+    if (wbi_find_newest(c, c->nwb, lo, hi) >= 0) return 1;
     for (int i = 0; i < c->ncop; i++) { const cop_t *o = &c->cop[i]; if ((o->dst < hi && lo < o->dst + o->n) || (write && !o->fill && o->src < hi && lo < o->src + o->n)) return 1; }
     return 0;
 }
@@ -1074,8 +1168,9 @@ static int mvw_hit(uint64_t a, uint64_t n) {
     for (uint64_t p = a >> 12, e = (a + n - 1) >> 12; p <= e; p++) { unsigned s = mvw_slot(p); if (g_mvw[s].pg == p && g_mvw[s].at && now + 1 - g_mvw[s].at < MVW_KEEP) return 1; }
     return 0;
 }
+static void ib_pool_wait_write(uint64_t wr, uint64_t wn);
 static void mem_view(uint64_t rd, uint64_t rn, uint64_t wr, uint64_t wn) {
-    if (wn) { gm_ip_write((uintptr_t)wr, (uintptr_t)(wr + wn)); mvw_note(wr, wn); }
+    if (wn) { gm_ip_write((uintptr_t)wr, (uintptr_t)(wr + wn)); ib_pool_wait_write(wr, wn); mvw_note(wr, wn); }
     if (vk_safe()) { cpu_view(); return; }
     uint64_t c = g_view_cur, f = g_view_fly, e = g_view_free;
     rd_rng r[1] = {{(uintptr_t)rd, (uintptr_t)(rd + rn)}}, w[1] = {{(uintptr_t)wr, (uintptr_t)(wr + wn)}};
@@ -1335,7 +1430,9 @@ static void chunk_done(chunk *c) {
         if (w->rbx) rb16_rows((uint8_t *)(uintptr_t)s, w->row_bytes, w->rows, w->src_pitch, w->rbx);   // the GPU's copy, in Vulkan's order, into the guest's (before the snapshot compare)
         if (w->ofw && !w->og) { ofw_apply(w, s); continue; }   // (no snapshot to give back)
         if (w->lin && wb_revert_on()) rv_check(w, s);   // before it lands: guest memory still holds what the CPU wrote during the pass
-        uint64_t t0 = w->lin ? clock_gettime_nsec_np(CLOCK_MONOTONIC) : 0; int clean = w->lin == 2 && wb_absorb_on() ? ab_clean(w) : 0, wrote = wb_apply(w, s);
+        wb_t wt = *w;
+        if (wt.gsnap && wt.gsnap_rb) wt.snap = c->rb.p + (wt.gsnap_rb - 1);
+        uint64_t t0 = w->lin ? clock_gettime_nsec_np(CLOCK_MONOTONIC) : 0; int clean = w->lin == 2 && wb_absorb_on() ? ab_clean(w) : 0, wrote = wb_apply(&wt, s);
         if (w->lin) atomic_fetch_add(!w->snap || !lsnap_on() ? &g_lwb_whole : wrote ? &g_lwb_diff : &g_lwb_same, 1);
         if (w->lin == 2 && wrote && wb_absorb_on()) ab_note(w, s, clean);   // right after it: before a later write-back or post of the chunk
         if (w->lin) atomic_fetch_add(&g_lwb_ns, clock_gettime_nsec_np(CLOCK_MONOTONIC) - t0);
@@ -1433,6 +1530,7 @@ static __thread const void *t_pf_mem; static __thread int t_pf_flags;
 void mtl_pool_flags(const void *mem, uint64_t size, int flags) { (void)size; t_pf_mem = mem; t_pf_flags = flags; }
 static int gm_code_skip(int flags);   // gfx_vk_gmem.inc
 static void fb_take(const void *mem, uint64_t size, int flags); static void fb_gone(const void *mem); static void fb_stat(void);   // gfx_vk_fileback.inc
+static void ib_pool_drop(const void *mem);
 void mtl_pool_add(const void *mem, uint64_t size) {
     int flags = t_pf_mem == mem ? t_pf_flags : 0;
     if (!gm_code_skip(flags)) gm_place(mem, size, 0);   // a pool made again where one had a buffer address: placed now, before the replay knows the range (gfx_vk_gmem.inc)
@@ -1451,6 +1549,7 @@ void mtl_pool_del(const void *mem) {
     atomic_fetch_add_explicit(&g_pool_gen, 1, memory_order_release);
     pthread_mutex_unlock(&g_pool_mu);
     gm_unplace(mem);
+    ib_pool_drop(mem);
     fb_gone(mem);
 }
 static int pool_find(const uint8_t *a, uint64_t len) {   // under g_pool_mu: the pool holding [a, a + len), or -1
@@ -1478,6 +1577,368 @@ int mtl_addr(uint64_t addr, uint64_t len, void **buf, uint64_t *off) {
         if (!p.hi) return 0;
     }
     if (buf) *buf = (void *)p.lo; if (off) *off = addr - (uint64_t)(uintptr_t)p.lo;
+    return 1;
+}
+// Pool bounds holding addr (1 on success; used by GPU indirect indexed draws to import or mirror a pool once)
+static int mtl_pool_bounds(uint64_t addr, const uint8_t **lo_out, const uint8_t **hi_out) {
+    const uint8_t *a = (const uint8_t *)(uintptr_t)addr;
+    pthread_mutex_lock(&g_pool_mu);
+    int i = pool_find(a, 1);
+    int ok = i >= 0;
+    if (ok) { *lo_out = g_pools[i].lo; *hi_out = g_pools[i].hi; }
+    pthread_mutex_unlock(&g_pool_mu);
+    return ok;
+}
+// Chunked pool-level VkBuffer cache for GPU indirect indexed draws and zero-copy vertex buffers.
+// Uses 16 MB chunks on an 8 MB stride (so any range <= 8 MB fits inside a single chunk without crossing
+// into unrelated dynamic buffers tens of MB higher in the same unified pool).
+// Prefers zero-copy VK_EXT_external_memory_host; ib_pool_get falls back to a dirty-tracked mirror.
+enum { IB_POOL_MAX = 128, IB_CHUNK_STRIDE = 8u << 20, IB_CHUNK_SIZE = 16u << 20, IB_FLUSH_BLKS = IB_CHUNK_SIZE >> 16, IB_FLUSH_PG_WORDS = (IB_CHUNK_SIZE >> 12) >> 6 };
+typedef struct {
+    const uint8_t *pool_lo, *pool_hi, *lo, *hi;
+    VkBuffer b; VkDeviceMemory m; uint8_t *map; const void *span;
+    uint64_t stamp, last_rd_seq;
+    int imported, dirty, failed, has_ubo;
+    uint64_t *flush_seq, *blk_stamp, *blk_checked, *blk_rd_seq;   // per-64KiB block flush & sync state
+    uint8_t *blk_state, *blk_dirty, *blk_no_ubo;                  // blk_state: 0 cold, 1 protected/clean, 2 dynamic (4 KiB deferred flush)
+    uint64_t pend_grp, pend_pg[IB_FLUSH_PG_WORDS];                // deferred per-4KiB-page dirty bitmask flushed once at chunk_submit()
+} ib_pool_t;
+static ib_pool_t g_ib_pools[IB_POOL_MAX]; static int g_nib_pools; static _Atomic int g_has_ib_pools; static int g_ib_pend_any;
+static uint64_t g_vb_host_hits, g_vb_host_bytes, g_ib_host_hits, g_ib_host_bytes, g_ubo_host_hits, g_ubo_host_bytes, g_ib_wait_drains;
+static uint64_t g_vb_host_flushes, g_vb_host_flush_ranges, g_vb_host_flush_bytes, g_vb_host_flush_ns, g_vb_host_dyn_blks;
+static int vbuf_host_on(void) {
+    static int v = -1;
+    if (v < 0) { const char *e = getenv("DM_VK_VBUF_HOST"); v = !(e && *e == '0') && !vk_safe(); if (!v) LOG("[vk] DM_VK_VBUF_HOST=0: dynamic vertex buffers copied to arena as before"); }
+    return v;
+}
+static int ubo_host_on(void) {
+    static int v = -1;
+    if (v < 0) { const char *e = getenv("DM_VK_UBO_HOST"); v = !(e && *e == '0') && vbuf_host_on(); if (!v) LOG("[vk] DM_VK_UBO_HOST=0: guest uniform buffers copied to arena as before"); }
+    return v;
+}
+static void ib_pool_wait_write(uint64_t wr, uint64_t wn) {
+    if (!wn || !atomic_load_explicit(&g_has_ib_pools, memory_order_acquire)) return;
+    const uint8_t *lo = (const uint8_t *)(uintptr_t)wr, *hi = lo + wn;
+    for (int i = 0; i < g_nib_pools; i++) {
+        ib_pool_t *e = &g_ib_pools[i];
+        if (!e->b || hi <= e->lo || lo >= e->hi) continue;
+        const uint8_t *ol = lo > e->lo ? lo : e->lo, *oh = hi < e->hi ? hi : e->hi;
+        size_t b0 = (size_t)(ol - e->lo) >> 16, b1 = (size_t)(oh - 1 - e->lo) >> 16;
+        if (b1 >= IB_FLUSH_BLKS) b1 = IB_FLUSH_BLKS - 1;
+        uint64_t rd_seq = e->last_rd_seq;   // whole-chunk reads (indirect IBs)
+        if (e->blk_rd_seq) for (size_t b = b0; b <= b1; b++) if (e->blk_rd_seq[b] > rd_seq) rd_seq = e->blk_rd_seq[b];
+        if (C && rd_seq == C->seq) { g_ib_wait_drains++; submit_wait(); }
+        else if (rd_seq > __atomic_load_n(&g_seq_done, __ATOMIC_ACQUIRE)) { g_ib_wait_drains++; seq_wait(rd_seq); }
+        for (size_t b = b0; b <= b1; b++) {
+            if (e->blk_no_ubo) e->blk_no_ubo[b] = 1;   // avoid future drains on blocks modified by uupd/copy/fill
+            if (e->flush_seq) e->flush_seq[b] = 0;
+            if (e->blk_checked) e->blk_checked[b] = 0;
+            if (e->blk_stamp) e->blk_stamp[b] = 0;
+        }
+    }
+}
+static void ib_pool_drop(const void *mem) {
+    if (!atomic_load_explicit(&g_has_ib_pools, memory_order_acquire)) return;
+    int lk = !t_bk_sub; if (lk) pthread_mutex_lock(&g_bk);
+    int waited = 0;
+    for (int i = 0; i < g_nib_pools; ) {
+        if (g_ib_pools[i].pool_lo != (const uint8_t *)mem) { i++; continue; }
+        if (!waited && g_ib_pools[i].b) { all_wait(); waited = 1; }
+        if (g_ib_pools[i].map) vkUnmapMemory(g_vk.dev, g_ib_pools[i].m);
+        if (g_ib_pools[i].b) vkDestroyBuffer(g_vk.dev, g_ib_pools[i].b, NULL);
+        if (g_ib_pools[i].m) vkFreeMemory(g_vk.dev, g_ib_pools[i].m, NULL);
+        free(g_ib_pools[i].flush_seq); free(g_ib_pools[i].blk_stamp); free(g_ib_pools[i].blk_checked);
+        free(g_ib_pools[i].blk_rd_seq); free(g_ib_pools[i].blk_state); free(g_ib_pools[i].blk_dirty); free(g_ib_pools[i].blk_no_ubo);
+        memmove(&g_ib_pools[i], &g_ib_pools[i + 1], (size_t)(--g_nib_pools - i) * sizeof *g_ib_pools);
+    }
+    atomic_store_explicit(&g_has_ib_pools, g_nib_pools > 0, memory_order_release);
+    if (lk) pthread_mutex_unlock(&g_bk);
+}
+static inline void ib_pend_mark_blk(ib_pool_t *e, size_t b) {
+    size_t g = b >> 2;
+    e->pend_pg[g] |= 0xffffULL << ((b & 3u) * 16u);
+    e->pend_grp |= 1ULL << g;
+    g_ib_pend_any = 1;
+}
+static inline void ib_pend_mark_pgs(ib_pool_t *e, size_t b, size_t ap0, size_t ap1) {
+    size_t bp0 = b << 4, bp1 = bp0 + 15;
+    size_t p0 = ap0 > bp0 ? ap0 : bp0, p1 = ap1 < bp1 ? ap1 : bp1;
+    unsigned l0 = (unsigned)(p0 & 63u), l1 = (unsigned)(p1 & 63u);
+    size_t g = b >> 2;
+    e->pend_pg[g] |= (~0ULL >> (63u - (l1 - l0))) << l0;
+    e->pend_grp |= 1ULL << g;
+    g_ib_pend_any = 1;
+}
+// Record dirty/dynamic 4 KiB pages for deferred batched flush in chunk_submit() (imported == 2).
+// Static 64 KiB blocks stay write-protected and take the O(1) blk_checked fast path (0 bits set, 0 flushes);
+// genuinely dynamic 64 KiB blocks (>= 3 writes) drop protection (0 faults) and mark only the exact bound 4 KiB pages.
+static void ib_pool_flush_range(ib_pool_t *e, const uint8_t *a, size_t len, uint64_t tok) {
+    if (e->imported != 2 || !e->flush_seq || !len) return;
+    size_t sz = (size_t)(e->hi - e->lo);
+    size_t ap0 = (size_t)(a - e->lo) >> 12, ap1 = (size_t)(a + len - 1 - e->lo) >> 12;
+    size_t b0 = ap0 >> 4, b1 = ap1 >> 4;
+    if (b1 >= IB_FLUSH_BLKS) b1 = IB_FLUSH_BLKS - 1;
+    uint64_t now = e->span ? nvn_dirty_now() : 0;
+    for (size_t b = b0; b <= b1; b++) {
+        if (tok == 1) {   // static IB one-shot flush
+            if (e->flush_seq[b] < 1) { e->flush_seq[b] = 1; ib_pend_mark_blk(e, b); }
+            continue;
+        }
+        if (!e->span || !e->blk_state) {
+            ib_pend_mark_pgs(e, b, ap0, ap1);
+            continue;
+        }
+        uint8_t st = e->blk_state[b];
+        if (st == 1) {
+            if (e->blk_checked[b] == now) continue;   // O(1) clean fast path: 0 page scan, 0 flush
+            size_t boff = b << 16, blen = sz - boff < 65536 ? sz - boff : 65536;
+            if (!nvn_dirty_since_span(e->span, e->lo + boff, blen, e->blk_stamp[b])) { e->blk_checked[b] = now; continue; }
+            ib_pend_mark_blk(e, b);
+            if (++e->blk_dirty[b] >= 3) { e->blk_state[b] = 2; g_vb_host_dyn_blks++; }
+            else { e->blk_stamp[b] = now; e->blk_checked[b] = now; nvn_dirty_protect_span(e->span, e->lo + boff, blen); }
+        } else if (st == 0) {
+            size_t boff = b << 16, blen = sz - boff < 65536 ? sz - boff : 65536;
+            ib_pend_mark_blk(e, b);
+            e->blk_stamp[b] = now; e->blk_checked[b] = now; e->blk_state[b] = 1;
+            nvn_dirty_protect_span(e->span, e->lo + boff, blen);
+        } else {   // st == 2: genuinely dynamic block, 0 faults, flush exact 4 KiB pages once at chunk_submit()
+            ib_pend_mark_pgs(e, b, ap0, ap1);
+        }
+    }
+}
+static void ib_pool_flush_pending(void) {
+    if (!g_ib_pend_any) return;
+    g_ib_pend_any = 0;
+    uint64_t t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+    VkDeviceSize al = g_vk.props.limits.nonCoherentAtomSize; if (al < 64) al = 64;
+    VkMappedMemoryRange rng[256]; uint32_t nrng = 0; uint64_t bytes = 0;
+    for (int i = 0; i < g_nib_pools; i++) {
+        ib_pool_t *e = &g_ib_pools[i];
+        uint64_t grp = e->pend_grp;
+        if (!grp || !e->m) continue;
+        e->pend_grp = 0;
+        size_t sz = (size_t)(e->hi - e->lo);
+        int run_open = 0; size_t r0 = 0, r1 = 0;
+        while (grp) {
+            unsigned g = (unsigned)__builtin_ctzll(grp);
+            grp &= grp - 1;
+            uint64_t w = e->pend_pg[g];
+            e->pend_pg[g] = 0;
+            while (w) {
+                unsigned lo = (unsigned)__builtin_ctzll(w);
+                uint64_t sh = w >> lo;
+                unsigned len = sh == ~0ULL ? 64u : (unsigned)__builtin_ctzll(~sh);
+                size_t p0 = ((size_t)g << 6) + lo, p1 = p0 + len;
+                if (len == 64u) w = 0; else w &= ~(((1ULL << len) - 1ULL) << lo);
+                if (run_open && p0 == r1) { r1 = p1; continue; }
+                if (run_open) {
+                    VkDeviceSize f0 = ((VkDeviceSize)r0 << 12) & ~(al - 1);
+                    VkDeviceSize f1 = (((VkDeviceSize)r1 << 12) + al - 1) & ~(al - 1);
+                    bytes += f1 >= sz ? (VkDeviceSize)sz - f0 : f1 - f0;
+                    rng[nrng++] = (VkMappedMemoryRange){.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, .memory = e->m, .offset = f0, .size = f1 >= sz ? VK_WHOLE_SIZE : f1 - f0};
+                    if (nrng == 256) { vkFlushMappedMemoryRanges(g_vk.dev, nrng, rng); g_vb_host_flushes++; g_vb_host_flush_ranges += nrng; nrng = 0; }
+                }
+                r0 = p0; r1 = p1; run_open = 1;
+            }
+        }
+        if (run_open) {
+            VkDeviceSize f0 = ((VkDeviceSize)r0 << 12) & ~(al - 1);
+            VkDeviceSize f1 = (((VkDeviceSize)r1 << 12) + al - 1) & ~(al - 1);
+            bytes += f1 >= sz ? (VkDeviceSize)sz - f0 : f1 - f0;
+            rng[nrng++] = (VkMappedMemoryRange){.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, .memory = e->m, .offset = f0, .size = f1 >= sz ? VK_WHOLE_SIZE : f1 - f0};
+            if (nrng == 256) { vkFlushMappedMemoryRanges(g_vk.dev, nrng, rng); g_vb_host_flushes++; g_vb_host_flush_ranges += nrng; nrng = 0; }
+        }
+    }
+    if (nrng) { vkFlushMappedMemoryRanges(g_vk.dev, nrng, rng); g_vb_host_flushes++; g_vb_host_flush_ranges += nrng; }
+    g_vb_host_flush_bytes += bytes;
+    g_vb_host_flush_ns += clock_gettime_nsec_np(CLOCK_MONOTONIC) - t0;
+}
+static ib_pool_t *host_chunk_get(uint64_t addr, size_t len, int allow_mirror) {   // under g_bk (replay thread)
+    const uint8_t *a = (const uint8_t *)(uintptr_t)addr;
+    for (int i = 0; i < g_nib_pools; i++) {
+        ib_pool_t *e = &g_ib_pools[i];
+        if (a < e->lo || a >= e->hi) continue;
+        if (len ? (a + len > e->hi) : (e->hi != e->pool_hi && (size_t)(e->hi - a) < IB_CHUNK_STRIDE)) continue;
+        if (e->failed) return NULL;
+        if (!allow_mirror && !e->imported) return NULL;
+        return e;
+    }
+    if (g_nib_pools >= IB_POOL_MAX) return NULL;
+    const uint8_t *pool_lo = NULL, *pool_hi = NULL;
+    if (!mtl_pool_bounds(addr, &pool_lo, &pool_hi) || pool_hi <= pool_lo) return NULL;
+    uintptr_t p_lo = (uintptr_t)pool_lo, p_hi = (uintptr_t)pool_hi;
+    if (len && (uintptr_t)a + len > p_hi) return NULL;
+    uintptr_t c_lo = (uintptr_t)a & ~((uintptr_t)IB_CHUNK_STRIDE - 1);
+    if (c_lo < p_lo) c_lo = p_lo;
+    uintptr_t c_hi = c_lo + IB_CHUNK_SIZE;
+    if (c_hi > p_hi) c_hi = p_hi;
+    if (len && (uintptr_t)a + len > c_hi) return NULL;
+    const uint8_t *lo = (const uint8_t *)c_lo, *hi = (const uint8_t *)c_hi;
+    size_t sz = (size_t)(hi - lo);
+    // Mechanism A: zero-copy VK_EXT_external_memory_host (open protected pages during pin so kernel get_user_pages succeeds)
+    if (g_get_host_ptr_props && g_ext_host_align && ((uintptr_t)lo % g_ext_host_align) == 0 && (sz % g_ext_host_align) == 0) {
+        VkExternalMemoryBufferCreateInfo emb = {.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO, .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT};
+        int try_ubo = ubo_host_on();
+        VkBufferCreateInfo bc = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .pNext = &emb, .size = sz,
+                                 .usage = VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | (try_ubo ? VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT : 0u)};
+        VkBuffer b = VK_NULL_HANDLE;
+        if (vkCreateBuffer(g_vk.dev, &bc, NULL, &b) != VK_SUCCESS && try_ubo) {
+            try_ubo = 0; bc.usage = VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
+            b = VK_NULL_HANDLE;
+            if (vkCreateBuffer(g_vk.dev, &bc, NULL, &b) != VK_SUCCESS) b = VK_NULL_HANDLE;
+        }
+        if (b != VK_NULL_HANDLE) {
+            VkMemoryRequirements mr; vkGetBufferMemoryRequirements(g_vk.dev, b, &mr);
+            VkMemoryHostPointerPropertiesEXT hpp = {.sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT};
+            if (mr.size <= sz && g_get_host_ptr_props(g_vk.dev, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, (void *)lo, &hpp) == VK_SUCCESS) {
+                uint32_t bits = mr.memoryTypeBits & hpp.memoryTypeBits;
+                uint32_t mt = vkb_mem_type(bits, VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+                int coh = mt != UINT32_MAX;
+                if (!coh) mt = vkb_mem_type(bits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+                if (mt != UINT32_MAX) {
+                    VkImportMemoryHostPointerInfoEXT imp = {.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT, .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, .pHostPointer = (void *)lo};
+                    VkMemoryAllocateInfo ma = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = &imp, .allocationSize = mr.size, .memoryTypeIndex = mt};
+                    VkDeviceMemory m = VK_NULL_HANDLE;
+                    nvn_dirty_open(lo, sz);
+                    VkResult ar = vkAllocateMemory(g_vk.dev, &ma, NULL, &m);
+                    nvn_dirty_close();
+                    VkResult br = ar == VK_SUCCESS ? vkBindBufferMemory(g_vk.dev, b, m, 0) : ar;
+                    void *mp_ptr = NULL; VkResult mpr = VK_SUCCESS; int ok_map = coh;
+                    if (br == VK_SUCCESS && !coh) {
+                        mpr = vkMapMemory(g_vk.dev, m, 0, VK_WHOLE_SIZE, 0, &mp_ptr);
+                        if (mpr == VK_SUCCESS) {
+                            VkMappedMemoryRange rng = {.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, .memory = m, .offset = 0, .size = VK_WHOLE_SIZE};
+                            vkFlushMappedMemoryRanges(g_vk.dev, 1, &rng);
+                            ok_map = 1;
+                        }
+                    }
+                    if (br == VK_SUCCESS && ok_map) {
+                        uint64_t *fl = coh ? NULL : calloc(IB_FLUSH_BLKS, sizeof *fl);
+                        uint64_t *bs = coh ? NULL : calloc(IB_FLUSH_BLKS, sizeof *bs);
+                        uint64_t *bc_ = coh ? NULL : calloc(IB_FLUSH_BLKS, sizeof *bc_);
+                        uint64_t *brd = calloc(IB_FLUSH_BLKS, sizeof *brd);
+                        uint8_t *bst = coh ? NULL : calloc(IB_FLUSH_BLKS, sizeof *bst);
+                        uint8_t *bdt = coh ? NULL : calloc(IB_FLUSH_BLKS, sizeof *bdt);
+                        uint8_t *bnou = calloc(IB_FLUSH_BLKS, sizeof *bnou);
+                        if (fl && C) for (size_t q = 0; q < IB_FLUSH_BLKS; q++) fl[q] = C->seq;
+                        const void *sp = nvn_dirty_span(lo, sz);
+                        ib_pool_t *e = &g_ib_pools[g_nib_pools++];
+                        memset(e, 0, sizeof *e);
+                        e->pool_lo = pool_lo; e->pool_hi = pool_hi; e->lo = lo; e->hi = hi;
+                        e->b = b; e->m = m; e->map = (uint8_t *)mp_ptr; e->span = sp;
+                        e->imported = coh ? 1 : 2; e->has_ubo = try_ubo;
+                        e->flush_seq = fl; e->blk_stamp = bs; e->blk_checked = bc_; e->blk_rd_seq = brd;
+                        e->blk_state = bst; e->blk_dirty = bdt; e->blk_no_ubo = bnou;
+                        atomic_store_explicit(&g_has_ib_pools, 1, memory_order_release);
+                        LOG("[vk] pool chunk %p (%.1f MB) imported zero-copy (VK_EXT_external_memory_host, mt=%u, flags=%#x, %s%s)",
+                            (const void *)lo, sz / 1048576.0, mt, g_vk.mp.memoryTypes[mt].propertyFlags, coh ? "coherent" : "flushed", try_ubo ? ", ubo" : "");
+                        return e;
+                    }
+                    LOG("[vk] pool chunk %p (%.1f MB) host import failed (alloc=%d bind=%d map=%d)", (const void *)lo, sz / 1048576.0, (int)ar, (int)br, (int)mpr);
+                    if (m) vkFreeMemory(g_vk.dev, m, NULL);
+                }
+            }
+            vkDestroyBuffer(g_vk.dev, b, NULL);
+        }
+    }
+    if (!allow_mirror) {
+        ib_pool_t *e = &g_ib_pools[g_nib_pools++];
+        memset(e, 0, sizeof *e);
+        e->pool_lo = pool_lo; e->pool_hi = pool_hi; e->lo = lo; e->hi = hi; e->failed = 1;
+        atomic_store_explicit(&g_has_ib_pools, 1, memory_order_release);
+        return NULL;
+    }
+    // Mechanism B: dirty-tracked host-visible coherent mirror of the 16 MB chunk (for GPU indirect IBs on GPUs without host-mem import)
+    const void *span = nvn_dirty_span(lo, sz);
+    VkBuffer b = VK_NULL_HANDLE; VkDeviceMemory m = VK_NULL_HANDLE; uint8_t *map = NULL;
+    if (span) {
+        VkBufferCreateInfo bc = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = sz, .usage = VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT};
+        if (vkCreateBuffer(g_vk.dev, &bc, NULL, &b) == VK_SUCCESS) {
+            VkMemoryRequirements mr; vkGetBufferMemoryRequirements(g_vk.dev, b, &mr);
+            uint32_t mt = vkb_mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+            VkMemoryAllocateInfo ma = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = mr.size, .memoryTypeIndex = mt};
+            if (mt != UINT32_MAX && vkAllocateMemory(g_vk.dev, &ma, NULL, &m) == VK_SUCCESS && vkBindBufferMemory(g_vk.dev, b, m, 0) == VK_SUCCESS && vkMapMemory(g_vk.dev, m, 0, sz, 0, (void **)&map) == VK_SUCCESS) {
+                memcpy(map, lo, sz);
+                uint64_t stamp = nvn_dirty_now(); nvn_dirty_protect(lo, sz);
+                ib_pool_t *e = &g_ib_pools[g_nib_pools++];
+                memset(e, 0, sizeof *e);
+                e->pool_lo = pool_lo; e->pool_hi = pool_hi; e->lo = lo; e->hi = hi;
+                e->b = b; e->m = m; e->map = map; e->span = span; e->stamp = stamp;
+                atomic_store_explicit(&g_has_ib_pools, 1, memory_order_release);
+                LOG("[vk] pool geometry chunk %p (%.1f MB) cached as dirty-tracked mirror (mt=%u)", (const void *)lo, sz / 1048576.0, mt);
+                return e;
+            }
+            if (m) vkFreeMemory(g_vk.dev, m, NULL);
+            vkDestroyBuffer(g_vk.dev, b, NULL);
+        }
+    }
+    ib_pool_t *e = &g_ib_pools[g_nib_pools++];
+    memset(e, 0, sizeof *e);
+    e->pool_lo = pool_lo; e->pool_hi = pool_hi; e->lo = lo; e->hi = hi; e->failed = 1;
+    atomic_store_explicit(&g_has_ib_pools, 1, memory_order_release);
+    return NULL;
+}
+static inline void ib_mark_rd_blks(ib_pool_t *e, const uint8_t *a, size_t len, uint64_t seq) {
+    if (!e->blk_rd_seq) { if (seq > e->last_rd_seq) e->last_rd_seq = seq; return; }
+    size_t b0 = (size_t)(a - e->lo) >> 16, b1 = (size_t)(a + len - 1 - e->lo) >> 16;
+    if (b1 >= IB_FLUSH_BLKS) b1 = IB_FLUSH_BLKS - 1;
+    for (size_t b = b0; b <= b1; b++) if (seq > e->blk_rd_seq[b]) e->blk_rd_seq[b] = seq;
+}
+static int ib_pool_get(uint64_t addr, VkBuffer *out_b, VkDeviceSize *out_off) {   // under g_bk (replay thread)
+    ib_pool_t *e = host_chunk_get(addr, 0, 1);
+    if (!e) return 0;
+    const uint8_t *a = (const uint8_t *)(uintptr_t)addr;
+    if (e->imported == 2 && e->flush_seq) {
+        size_t rem = (size_t)(e->hi - a);
+        ib_pool_flush_range(e, a, rem < (256u << 10) ? rem : (256u << 10), 1);   // flush newly seen 256 KB window once for static IBs
+    } else if (!e->imported) {
+        if (e->dirty >= 2) return 0;
+        if (e->span && nvn_dirty_since_span(e->span, e->lo, (size_t)(e->hi - e->lo), e->stamp)) {
+            if (++e->dirty >= 2) return 0;
+            memcpy(e->map, e->lo, (size_t)(e->hi - e->lo));
+            e->stamp = nvn_dirty_now(); nvn_dirty_protect(e->lo, (size_t)(e->hi - e->lo));
+        }
+    }
+    if (C && C->seq > e->last_rd_seq) e->last_rd_seq = C->seq;
+    *out_b = e->b; *out_off = (VkDeviceSize)(a - e->lo); return 1;
+}
+static int geom_host_get(uint64_t addr, size_t len, size_t min_len, VkBuffer *out_b, VkDeviceSize *out_off) {   // under g_bk (replay thread)
+    if (!C || !vbuf_host_on() || !g_get_host_ptr_props || len < min_len || len > IB_CHUNK_STRIDE || mvw_hit(addr, len)) return 0;
+    ib_pool_t *e = host_chunk_get(addr, len, 0);
+    if (!e || !e->imported) return 0;
+    const uint8_t *a = (const uint8_t *)(uintptr_t)addr;
+    if (e->imported == 2) ib_pool_flush_range(e, a, len, C->seq);
+    ib_mark_rd_blks(e, a, len, C->seq);
+    *out_b = e->b; *out_off = (VkDeviceSize)(a - e->lo);
+    return 1;
+}
+static int vbuf_host_get(uint64_t addr, size_t len, VkBuffer *out_b, VkDeviceSize *out_off) {
+    if (!geom_host_get(addr, len, 4096, out_b, out_off)) return 0;
+    g_vb_host_hits++; g_vb_host_bytes += len; return 1;
+}
+static int ib_host_get(uint64_t addr, size_t len, VkBuffer *out_b, VkDeviceSize *out_off) {
+    if (!geom_host_get(addr, len, 1024, out_b, out_off)) return 0;
+    g_ib_host_hits++; g_ib_host_bytes += len; return 1;
+}
+static int ubo_host_get(uint64_t addr, size_t n, size_t al, int immutable, VkBuffer *out_b, VkDeviceSize *out_off) {
+    if (!C || !ubo_host_on() || !g_get_host_ptr_props || !n || al != n || n < 128 || n > IB_CHUNK_STRIDE) return 0;
+    if (n > g_vk.props.limits.maxUniformBufferRange || mvw_hit(addr, n)) return 0;
+    VkDeviceSize ual = g_vk.props.limits.minUniformBufferOffsetAlignment;
+    ib_pool_t *e = host_chunk_get(addr, n, 0);
+    if (!e || !e->imported || !e->has_ubo) return 0;
+    if (!immutable && e->imported == 2 && !e->span) return 0;   // require dirty-tracker span on non-coherent mutable UBOs
+    const uint8_t *a = (const uint8_t *)(uintptr_t)addr;
+    VkDeviceSize off = (VkDeviceSize)(a - e->lo);
+    if (ual > 1 && (off & (ual - 1)) != 0) return 0;
+    if (!immutable && e->blk_no_ubo) {
+        size_t b0 = (size_t)(a - e->lo) >> 16, b1 = (size_t)(a + n - 1 - e->lo) >> 16;
+        if (b1 >= IB_FLUSH_BLKS) b1 = IB_FLUSH_BLKS - 1;
+        for (size_t b = b0; b <= b1; b++) if (e->blk_no_ubo[b]) return 0;
+    }
+    if (e->imported == 2) ib_pool_flush_range(e, a, n, immutable ? 1 : C->seq);
+    ib_mark_rd_blks(e, a, n, C->seq);
+    *out_b = e->b; *out_off = off;
+    g_ubo_host_hits++; g_ubo_host_bytes += n;
     return 1;
 }
 void vt_drop_pool(const void *pool);   // below, with the textures
@@ -3189,6 +3650,15 @@ void mtl_mem_stat(unsigned long long frame, unsigned long long mb) { LOG("[vk] f
                         (unsigned long long)g_dr_passes, (unsigned long long)g_dr_clr_merged, (unsigned long long)g_dr_clr_flushed);
     if (g_push_desc) LOG("[vk] push descriptors: %llu vkCmdPushDescriptorSetKHR calls (cumulative; maxPushDescriptors %u, DM_VK_PUSH_DESC)",
                          (unsigned long long)g_pd_calls, g_max_push_desc);
+    if (g_captures) LOG("[vk] transform feedback: %llu captures in %llu render passes, %llu write-backs marked forwardable (cumulative; DM_VK_TF_BATCH, DM_VK_TF_FWD)",
+                        (unsigned long long)g_captures, (unsigned long long)g_tf_passes, (unsigned long long)g_tf_fwd_wb);
+    if (g_vb_host_hits || g_ib_host_hits || g_ubo_host_hits) LOG("[vk] zero-copy host buffers: %llu VB (%.1f MB) + %llu IB (%.1f MB) + %llu UBO (%.1f MB), %llu flush calls (%llu ranges, %.1f MB, %.1f ms), %llu dyn 64KB blocks, %llu drains, %d chunks (DM_VK_VBUF_HOST, DM_VK_UBO_HOST)",
+                            (unsigned long long)g_vb_host_hits, g_vb_host_bytes / 1048576.0, (unsigned long long)g_ib_host_hits, g_ib_host_bytes / 1048576.0,
+                            (unsigned long long)g_ubo_host_hits, g_ubo_host_bytes / 1048576.0,
+                            (unsigned long long)g_vb_host_flushes, (unsigned long long)g_vb_host_flush_ranges, g_vb_host_flush_bytes / 1048576.0, g_vb_host_flush_ns / 1e6,
+                            (unsigned long long)g_vb_host_dyn_blks, (unsigned long long)g_ib_wait_drains, g_nib_pools);
+    if (g_dind_gpu || g_dind_cpu || g_dind_fb) LOG("[vk] indirect draws: %llu on the GPU (%llu patched c0 base_instance, %llu VS rewritten via BaseInstance), %llu on the CPU, %llu fell back to CPU (cumulative; DM_VK_DRAW_IND_FWD, DM_VK_SPV_BINST)",
+                        (unsigned long long)g_dind_gpu, (unsigned long long)g_dind_c0, (unsigned long long)g_binst_shaders, (unsigned long long)g_dind_cpu, (unsigned long long)g_dind_fb);
     LOG("[vk] indirect dispatches on the GPU's arguments whose shader reads no group count (no copy into its c0 bank, DM_VK_IND_CDIM): %llu, %llu of them after no barrier; compute shaders that read none: %llu (cumulative)", (unsigned long long)g_ind_nocpy, (unsigned long long)g_ind_nocpy_free, (unsigned long long)g_cdim_no);
     LOG("[vk] compute dispatches: %llu with no barrier before them, %llu after a barrier of the game's, %llu after a command of another kind (a full barrier), %llu runs closed by a later command (cumulative; %s)",
         (unsigned long long)g_cs_free, (unsigned long long)g_cs_gbarred, (unsigned long long)g_cs_first, (unsigned long long)g_cs_closed, cs_game() ? "ordered by the game's barriers, DM_VK_CS_BARRIER" : "DM_VK_CS_BARRIER=full");

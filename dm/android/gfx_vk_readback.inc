@@ -17,6 +17,9 @@ static uint32_t g_rb_mt = UINT32_MAX; static int g_rb_coh;   // the readback buf
 static volatile uint64_t g_rb_sink;   // keeps the timed reads
 static VkDeviceSize rb_align(void) { VkDeviceSize a = g_vk.props.limits.nonCoherentAtomSize; return a > 64 ? a : 64; }   // each copy's offset: invalidated ranges stay atom-aligned
 static VkDeviceSize wb_extent(const wb_t *w) { return w->rows ? (VkDeviceSize)w->src_pitch * (w->rows - 1) + w->row_bytes : 0; }   // the bytes it reads from its source
+// DM_VK_GSNAP_RB=0 (env.txt): GPU-copied snapshots (wl_gpu_copy) stay read from the uncached arena instead of being copied into the chunk's cached readback buffer
+static int gsnap_rb_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_VK_GSNAP_RB"); v = !(e && *e == '0'); if (!v) LOG("[vk] DM_VK_GSNAP_RB=0: GPU-copied snapshots (wl_gpu_copy) are read from the arena"); } return v; }
+static VkDeviceSize wb_snap_extent(const wb_t *w) { return w->gsnap && w->snap && w->rows && gsnap_rb_on() ? (VkDeviceSize)w->rows * w->row_bytes : 0; }
 static uint32_t rb_mem_type(uint32_t bits) { return vkb_mem_type(bits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT); }
 // MB/s of a CPU read of 256 KB in a buffer of that usage, in the arena's memory type (readback 0) or the readback type (1), the CPU's own writes read; *mt: the type
 static double rb_speed(VkBufferUsageFlags usage, int readback, uint32_t *mt) {
@@ -74,15 +77,26 @@ static int rb_grow(chunk *c, VkDeviceSize need) {
 static void rb_record(chunk *c) {
     if (!c->nwb || !wb_rb_on()) return;
     const VkDeviceSize al = rb_align(); VkDeviceSize need = 0; int nrg = 0;
-    for (int i = 0; i < c->nwb; i++) { VkDeviceSize n = c->wb[i].st < 0 ? wb_extent(&c->wb[i]) : 0; if (n) { need += (n + al - 1) & ~(al - 1); nrg++; } }
+    for (int i = 0; i < c->nwb; i++) {
+        const wb_t *w = &c->wb[i];
+        VkDeviceSize n = w->st < 0 ? wb_extent(w) : 0;
+        if (n) { need += (n + al - 1) & ~(al - 1); nrg++; }
+        VkDeviceSize sn = wb_snap_extent(w);
+        if (sn) { need += (sn + al - 1) & ~(al - 1); nrg++; }
+    }
     if (!need || (need > c->rb.n && !rb_grow(c, need))) return;
     static VkBufferCopy *rg; static int crg;   // the replay thread's alone (chunk_submit runs under g_bk)
     if (nrg > crg) { VkBufferCopy *g = realloc(rg, (size_t)nrg * sizeof *g); if (!g) return; rg = g; crg = nrg; }
     VkDeviceSize at = 0;
     for (int k = 0; k < c->nar; k++) {
         int n = 0;
-        for (int i = 0; i < c->nwb; i++) { wb_t *w = &c->wb[i]; VkDeviceSize sz = w->st == -1 - k ? wb_extent(w) : 0; if (!sz) continue;
-            rg[n++] = (VkBufferCopy){w->off, at, sz}; w->rb = (size_t)at + 1; at += (sz + al - 1) & ~(al - 1); }
+        for (int i = 0; i < c->nwb; i++) {
+            wb_t *w = &c->wb[i];
+            VkDeviceSize sz = w->st == -1 - k ? wb_extent(w) : 0;
+            if (sz) { rg[n++] = (VkBufferCopy){w->off, at, sz}; w->rb = (size_t)at + 1; at += (sz + al - 1) & ~(al - 1); }
+            VkDeviceSize ssz = w->gsnap && w->gsnap_blk == k ? wb_snap_extent(w) : 0;
+            if (ssz) { rg[n++] = (VkBufferCopy){w->gsnap_off, at, ssz}; w->gsnap_rb = (size_t)at + 1; at += (ssz + al - 1) & ~(al - 1); }
+        }
         if (n) vkCmdCopyBuffer(c->cb, c->ar[k].b, c->rb.b, (uint32_t)n, rg);
     }
     c->rb.used = at;

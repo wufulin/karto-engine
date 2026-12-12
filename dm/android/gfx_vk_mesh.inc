@@ -27,6 +27,7 @@ static int mesh_left_out(const vshader *ms, const vshader *ts) {
 }
 static int vk_memu_draw_(const p_draw *dw);   // gfx_vk_meshemu.inc: the same draw in compute form, without VK_EXT_mesh_shader
 static int vk_mesh_draw(const p_draw *dw) {
+    tf_end();
     p_draw d2;
     if (dw->ind) {   // {count, first}, read on the CPU once the GPU's writes to it have landed
         rd_rng r[1] = {{(uintptr_t)dw->ind, (uintptr_t)dw->ind + 8}}; ranges_view(r, 1);

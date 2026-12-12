@@ -20,7 +20,7 @@
 #include <sched.h>
 enum { RQ_SIZE = 8u << 20 };   // about 25,000 records a frame of 30 to 200 bytes: several frames' worth
 enum { R_BEGINQ = 1, R_BEGINRP, R_BEGINREND, R_BINDDS, R_BINDIB, R_BINDP, R_BINDVB, R_BLIT, R_CLRATT, R_CLRCOL, R_CLRDS, R_CPB2I, R_CPI, R_CPI2B, R_DISPATCH, R_DRAW, R_DRAWIDX, R_ENDQ, R_ENDRP, R_ENDREND,
-       R_BARRIER, R_PUSH, R_PUSHDESC, R_RESETQ, R_RESOLVE, R_BLENDC, R_DBIAS, R_LINEW, R_SCISSOR, R_SCMASK, R_SREF, R_SWMASK, R_VIEWPORT, R_TS, R_BEGINCB, R_ENDCB, R_SUBMIT, R_WRAP, R_CPB, R_UPDDS, R_DRAWMESH, R_DISPIND, R_DRAWIDXIND, R_FILLB };
+       R_BARRIER, R_PUSH, R_PUSHDESC, R_RESETQ, R_RESOLVE, R_BLENDC, R_DBIAS, R_LINEW, R_SCISSOR, R_SCMASK, R_SREF, R_SWMASK, R_VIEWPORT, R_TS, R_BEGINCB, R_ENDCB, R_SUBMIT, R_WRAP, R_CPB, R_UPDDS, R_DRAWMESH, R_DISPIND, R_DRAWIND, R_DRAWIDXIND, R_FILLB };
 typedef struct { uint32_t fn, n; VkCommandBuffer cb; } rq_hdr;   // n: the record's bytes, header included, a multiple of 16
 static uint8_t *g_rq;
 static _Atomic uint64_t g_rq_w, g_rq_r;   // bytes written / made since the start (the ring offset is the count modulo RQ_SIZE)
@@ -228,6 +228,10 @@ static void rec_vkCmdDrawIndexed(VkCommandBuffer cb, uint32_t xc, uint32_t ic, u
     uint8_t *r = rq_take(R_DRAWIDX, cb, sizeof(rq_hdr) + sizeof(a_drawidx)); *(a_drawidx *)(void *)(r + sizeof(rq_hdr)) = (a_drawidx){xc, ic, fx, vo, fi}; rq_push(r);
 }
 typedef struct { VkBuffer b; VkDeviceSize o; uint32_t n, stride; } a_drawidxind;
+static void rec_vkCmdDrawIndirect(VkCommandBuffer cb, VkBuffer b, VkDeviceSize o, uint32_t n, uint32_t stride) {
+    if (!rec_on()) { vkCmdDrawIndirect(cb, b, o, n, stride); return; }
+    uint8_t *r = rq_take(R_DRAWIND, cb, sizeof(rq_hdr) + sizeof(a_drawidxind)); *(a_drawidxind *)(void *)(r + sizeof(rq_hdr)) = (a_drawidxind){b, o, n, stride}; rq_push(r);
+}
 static void rec_vkCmdDrawIndexedIndirect(VkCommandBuffer cb, VkBuffer b, VkDeviceSize o, uint32_t n, uint32_t stride) {
     if (!rec_on()) { vkCmdDrawIndexedIndirect(cb, b, o, n, stride); return; }
     uint8_t *r = rq_take(R_DRAWIDXIND, cb, sizeof(rq_hdr) + sizeof(a_drawidxind)); *(a_drawidxind *)(void *)(r + sizeof(rq_hdr)) = (a_drawidxind){b, o, n, stride}; rq_push(r);
@@ -384,6 +388,7 @@ static void rq_make(const uint8_t *rec) {   // one record's call
         case R_DISPIND: { const a_dispind *a = (const void *)s; vkCmdDispatchIndirect(cb, a->b, a->o); break; }
         case R_DRAW: { const a_draw *a = (const void *)s; vkCmdDraw(cb, a->vc, a->ic, a->fv, a->fi); break; }
         case R_DRAWIDX: { const a_drawidx *a = (const void *)s; vkCmdDrawIndexed(cb, a->xc, a->ic, a->fx, a->vo, a->fi); break; }
+        case R_DRAWIND: { const a_drawidxind *a = (const void *)s; vkCmdDrawIndirect(cb, a->b, a->o, a->n, a->stride); break; }
         case R_DRAWIDXIND: { const a_drawidxind *a = (const void *)s; vkCmdDrawIndexedIndirect(cb, a->b, a->o, a->n, a->stride); break; }
         case R_FILLB: { const a_fillb *a = (const void *)s; vkCmdFillBuffer(cb, a->b, a->o, a->n, a->v); break; }
         case R_DRAWMESH: { const a_drawmesh *a = (const void *)s; g_draw_mesh(cb, a->x, a->y, a->z); break; }
@@ -456,6 +461,7 @@ static void *rq_thread(void *arg) {
 #define vkCmdDispatchIndirect rec_vkCmdDispatchIndirect
 #define vkCmdDraw rec_vkCmdDraw
 #define vkCmdDrawIndexed rec_vkCmdDrawIndexed
+#define vkCmdDrawIndirect rec_vkCmdDrawIndirect
 #define vkCmdDrawIndexedIndirect rec_vkCmdDrawIndexedIndirect
 #define vkCmdFillBuffer rec_vkCmdFillBuffer
 #define vkCmdEndQuery rec_vkCmdEndQuery
