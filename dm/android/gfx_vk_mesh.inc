@@ -58,7 +58,7 @@ static int vk_mesh_draw_(const p_draw *dw) {
     g_drawing = 1;
     pipe_key_build(&k, DM_PRIM_MESH_TASKS);   // the mesh shader reads no vertex attribute (io_in 0): the key has none
     pipe_t *pp = pipe_get(&k); if (!pp) { g_drop[2]++; g_mesh_nopipe++; return 0; }
-    VkDescriptorSet sets[4] = {0}; uint32_t dyn[4][18];   // dyn: each stage's dynamic offsets (stage_set, set reuse)
+    VkDescriptorSet sets[4] = {0}; uint32_t dyn[4][CB_MAX];   // dyn: each stage's dynamic offsets (stage_set, set reuse)
     for (int t = 0;; t++) {   // as vk_draw_: every stage again from the chunk recorded now when a sync inside stage_set closed the one the sets came from
         int i = 0; g_bind_bad = 0;
         if (!cur()) { g_drop[3]++; return 0; }

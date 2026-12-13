@@ -175,7 +175,7 @@ static VkDescriptorSet memu_set(vshader *l, uint32_t n, uint32_t base, const VkD
 // `most`. A kernel whose shared memory is past the GPU's limit has it in a storage buffer (spv_tgspill, s->tgs), a region a workgroup, which stage_set sizes by g_cdim
 // and takes from the compute form's arena at spill (g_tgs_b): scratch for this dispatch alone, where the chunk's arena would keep it for every dispatch of the chunk
 static int memu_kernel(vshader *s, const prog_t *pr, int pst, const VkDeviceSize r[8], uint32_t first, uint32_t groups, VkDeviceSize ind, uint32_t most, VkDeviceSize spill) {
-    VkDescriptorSet set, es; uint32_t dyn[18]; int ok;
+    VkDescriptorSet set, es; uint32_t dyn[CB_MAX]; int ok;
     g_cdim[0] = groups ? groups : most; g_cdim[1] = g_cdim[2] = 1;
     g_tgs_b = s->tgs ? g_me.b : VK_NULL_HANDLE; g_tgs_off = spill;
     for (int t = 0;; t++) {   // as vk_dispatch: the set taken again when a sync inside stage_set closed the chunk it came from
@@ -220,7 +220,7 @@ static int memu_draw(memu_t *m, vshader *fs, const prog_t *fpr, int fpst, const 
     g_drawing = 1;
     pipe_key_build(&k, m->verts == 3 ? 4 : m->verts == 2 ? 1 : 0);   // NVN's triangles, lines, points
     pipe_t *pp = pipe_get(&k); if (!pp) { g_drop[2]++; return 0; }
-    VkDescriptorSet fset = VK_NULL_HANDLE, vset; uint32_t dyn[18];
+    VkDescriptorSet fset = VK_NULL_HANDLE, vset; uint32_t dyn[CB_MAX];
     for (int t = 0;; t++) {
         g_bind_bad = 0; if (!cur()) { g_drop[3]++; return 0; }
         uint64_t dseq = C->seq;
