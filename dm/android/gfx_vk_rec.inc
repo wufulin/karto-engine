@@ -20,7 +20,9 @@
 #include <sched.h>
 enum { RQ_SIZE = 8u << 20 };   // about 25,000 records a frame of 30 to 200 bytes: several frames' worth
 enum { R_BEGINQ = 1, R_BEGINRP, R_BEGINREND, R_BINDDS, R_BINDIB, R_BINDP, R_BINDVB, R_BLIT, R_CLRATT, R_CLRCOL, R_CLRDS, R_CPB2I, R_CPI, R_CPI2B, R_DISPATCH, R_DRAW, R_DRAWIDX, R_ENDQ, R_ENDRP, R_ENDREND,
-       R_BARRIER, R_PUSH, R_PUSHDESC, R_RESETQ, R_RESOLVE, R_BLENDC, R_DBIAS, R_LINEW, R_SCISSOR, R_SCMASK, R_SREF, R_SWMASK, R_VIEWPORT, R_TS, R_BEGINCB, R_ENDCB, R_SUBMIT, R_WRAP, R_CPB, R_UPDDS, R_DRAWMESH, R_DISPIND, R_DRAWIND, R_DRAWIDXIND, R_FILLB };
+       R_BARRIER, R_PUSH, R_PUSHDESC, R_RESETQ, R_RESOLVE, R_BLENDC, R_DBIAS, R_LINEW, R_SCISSOR, R_SCMASK, R_SREF, R_SWMASK, R_VIEWPORT, R_TS, R_BEGINCB, R_ENDCB, R_SUBMIT, R_WRAP, R_CPB, R_UPDDS, R_DRAWMESH, R_DISPIND, R_DRAWIND, R_DRAWIDXIND, R_FILLB,
+       R_EDS_U32, R_EDS_SOP, R_EDS_CBEN, R_EDS_CBEQ, R_EDS_CWM };
+enum { EDS_CULL = 1, EDS_FRONT, EDS_TOPO, EDS_DT, EDS_DW, EDS_DF, EDS_ST, EDS_DBEN, EDS_RESTART, EDS_LOGICOP, EDS_DCLAMP, EDS_POLYMODE, EDS_A2C, EDS_LOGICOP_EN };
 typedef struct { uint32_t fn, n; VkCommandBuffer cb; } rq_hdr;   // n: the record's bytes, header included, a multiple of 16
 static uint8_t *g_rq;
 static _Atomic uint64_t g_rq_w, g_rq_r;   // bytes written / made since the start (the ring offset is the count modulo RQ_SIZE)
@@ -303,6 +305,75 @@ static void rq_stencil(uint32_t fn, VkCommandBuffer cb, VkStencilFaceFlags f, ui
 static void rec_vkCmdSetStencilCompareMask(VkCommandBuffer cb, VkStencilFaceFlags f, uint32_t v) { if (!rec_on()) vkCmdSetStencilCompareMask(cb, f, v); else rq_stencil(R_SCMASK, cb, f, v); }
 static void rec_vkCmdSetStencilReference(VkCommandBuffer cb, VkStencilFaceFlags f, uint32_t v) { if (!rec_on()) vkCmdSetStencilReference(cb, f, v); else rq_stencil(R_SREF, cb, f, v); }
 static void rec_vkCmdSetStencilWriteMask(VkCommandBuffer cb, VkStencilFaceFlags f, uint32_t v) { if (!rec_on()) vkCmdSetStencilWriteMask(cb, f, v); else rq_stencil(R_SWMASK, cb, f, v); }
+typedef struct { uint32_t kind, v; } a_edsu32;
+static void eds_u32_exec(VkCommandBuffer cb, uint32_t kind, uint32_t v) {
+    switch (kind) {
+        case EDS_CULL: if (g_eds_cull) g_eds_cull(cb, (VkCullModeFlags)v); break;
+        case EDS_FRONT: if (g_eds_front) g_eds_front(cb, (VkFrontFace)v); break;
+        case EDS_TOPO: if (g_eds_topo) g_eds_topo(cb, (VkPrimitiveTopology)v); break;
+        case EDS_DT: if (g_eds_dt) g_eds_dt(cb, (VkBool32)v); break;
+        case EDS_DW: if (g_eds_dw) g_eds_dw(cb, (VkBool32)v); break;
+        case EDS_DF: if (g_eds_df) g_eds_df(cb, (VkCompareOp)v); break;
+        case EDS_ST: if (g_eds_st) g_eds_st(cb, (VkBool32)v); break;
+        case EDS_DBEN: if (g_eds_dben) g_eds_dben(cb, (VkBool32)v); break;
+        case EDS_RESTART: if (g_eds_restart) g_eds_restart(cb, (VkBool32)v); break;
+        case EDS_LOGICOP: if (g_eds_logicop) g_eds_logicop(cb, (VkLogicOp)v); break;
+#ifdef VK_EXT_extended_dynamic_state3
+        case EDS_DCLAMP: if (g_eds_dclamp) g_eds_dclamp(cb, (VkBool32)v); break;
+        case EDS_POLYMODE: if (g_eds_polymode) g_eds_polymode(cb, (VkPolygonMode)v); break;
+        case EDS_A2C: if (g_eds_a2c) g_eds_a2c(cb, (VkBool32)v); break;
+        case EDS_LOGICOP_EN: if (g_eds_logicop_en) g_eds_logicop_en(cb, (VkBool32)v); break;
+#endif
+        default: break;
+    }
+}
+static void rec_eds_u32(VkCommandBuffer cb, uint32_t kind, uint32_t v) {
+    g_eds_calls++;
+    if (!rec_on()) { eds_u32_exec(cb, kind, v); return; }
+    uint8_t *r = rq_take(R_EDS_U32, cb, sizeof(rq_hdr) + sizeof(a_edsu32));
+    *(a_edsu32 *)(void *)(r + sizeof(rq_hdr)) = (a_edsu32){kind, v};
+    rq_push(r);
+}
+typedef struct { VkStencilFaceFlags f; VkStencilOp fail, pass, dfail; VkCompareOp cmp; } a_edssop;
+static void rec_eds_sop(VkCommandBuffer cb, VkStencilFaceFlags f, VkStencilOp fail, VkStencilOp pass, VkStencilOp dfail, VkCompareOp cmp) {
+    g_eds_calls++;
+    if (!rec_on()) { if (g_eds_sop) g_eds_sop(cb, f, fail, pass, dfail, cmp); return; }
+    uint8_t *r = rq_take(R_EDS_SOP, cb, sizeof(rq_hdr) + sizeof(a_edssop));
+    *(a_edssop *)(void *)(r + sizeof(rq_hdr)) = (a_edssop){f, fail, pass, dfail, cmp};
+    rq_push(r);
+}
+#ifdef VK_EXT_extended_dynamic_state3
+typedef struct { uint32_t n; VkBool32 en[8]; } a_edscben;
+static void rec_eds_cben(VkCommandBuffer cb, uint32_t n, const VkBool32 *en) {
+    if (!n || n > 8) return;
+    g_eds_calls++;
+    if (!rec_on()) { if (g_eds_cben) g_eds_cben(cb, 0, n, en); return; }
+    uint8_t *r = rq_take(R_EDS_CBEN, cb, sizeof(rq_hdr) + sizeof(a_edscben));
+    a_edscben a; memset(&a, 0, sizeof a); a.n = n; memcpy(a.en, en, n * sizeof *en);
+    *(a_edscben *)(void *)(r + sizeof(rq_hdr)) = a;
+    rq_push(r);
+}
+typedef struct { uint32_t n; VkColorBlendEquationEXT eq[8]; } a_edscbeq;
+static void rec_eds_cbeq(VkCommandBuffer cb, uint32_t n, const VkColorBlendEquationEXT *eq) {
+    if (!n || n > 8) return;
+    g_eds_calls++;
+    if (!rec_on()) { if (g_eds_cbeq) g_eds_cbeq(cb, 0, n, eq); return; }
+    uint8_t *r = rq_take(R_EDS_CBEQ, cb, sizeof(rq_hdr) + sizeof(a_edscbeq));
+    a_edscbeq a; memset(&a, 0, sizeof a); a.n = n; memcpy(a.eq, eq, n * sizeof *eq);
+    *(a_edscbeq *)(void *)(r + sizeof(rq_hdr)) = a;
+    rq_push(r);
+}
+typedef struct { uint32_t n; VkColorComponentFlags m[8]; } a_edscwm;
+static void rec_eds_cwm(VkCommandBuffer cb, uint32_t n, const VkColorComponentFlags *m) {
+    if (!n || n > 8) return;
+    g_eds_calls++;
+    if (!rec_on()) { if (g_eds_cwm) g_eds_cwm(cb, 0, n, m); return; }
+    uint8_t *r = rq_take(R_EDS_CWM, cb, sizeof(rq_hdr) + sizeof(a_edscwm));
+    a_edscwm a; memset(&a, 0, sizeof a); a.n = n; memcpy(a.m, m, n * sizeof *m);
+    *(a_edscwm *)(void *)(r + sizeof(rq_hdr)) = a;
+    rq_push(r);
+}
+#endif
 typedef struct { VkPipelineStageFlagBits st; VkQueryPool p; uint32_t q; } a_ts;
 static void rec_vkCmdWriteTimestamp(VkCommandBuffer cb, VkPipelineStageFlagBits st, VkQueryPool p, uint32_t q) {
     if (!rec_on()) { vkCmdWriteTimestamp(cb, st, p, q); return; }
@@ -410,6 +481,13 @@ static void rq_make(const uint8_t *rec) {   // one record's call
         case R_SCMASK: { const a_stencil *a = (const void *)s; vkCmdSetStencilCompareMask(cb, a->f, a->v); break; }
         case R_SREF: { const a_stencil *a = (const void *)s; vkCmdSetStencilReference(cb, a->f, a->v); break; }
         case R_SWMASK: { const a_stencil *a = (const void *)s; vkCmdSetStencilWriteMask(cb, a->f, a->v); break; }
+        case R_EDS_U32: { const a_edsu32 *a = (const void *)s; eds_u32_exec(cb, a->kind, a->v); break; }
+        case R_EDS_SOP: { const a_edssop *a = (const void *)s; if (g_eds_sop) g_eds_sop(cb, a->f, a->fail, a->pass, a->dfail, a->cmp); break; }
+#ifdef VK_EXT_extended_dynamic_state3
+        case R_EDS_CBEN: { const a_edscben *a = (const void *)s; if (g_eds_cben) g_eds_cben(cb, 0, a->n, a->en); break; }
+        case R_EDS_CBEQ: { const a_edscbeq *a = (const void *)s; if (g_eds_cbeq) g_eds_cbeq(cb, 0, a->n, a->eq); break; }
+        case R_EDS_CWM: { const a_edscwm *a = (const void *)s; if (g_eds_cwm) g_eds_cwm(cb, 0, a->n, a->m); break; }
+#endif
         case R_TS: { const a_ts *a = (const void *)s; vkCmdWriteTimestamp(cb, a->st, a->p, a->q); break; }
         case R_UPDDS: { const a_updds *a = (const void *)s; VkWriteDescriptorSet w[RD_MAX]; rd_unpack(s + sizeof *a, a->n, w); vkUpdateDescriptorSets(g_vk.dev, a->n, w, 0, NULL); break; }
         case R_BEGINCB: vkBeginCommandBuffer(cb, (const VkCommandBufferBeginInfo *)(const void *)s); break;
