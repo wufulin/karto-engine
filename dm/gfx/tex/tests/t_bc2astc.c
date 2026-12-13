@@ -3,9 +3,12 @@
 // Usage: t_bc2astc [-v] [--unit]
 
 #define BCDEC_IMPLEMENTATION
+#define BCDEC_STATIC
+#define BCDEC_BC4BC5_PRECISE
 #include "../../../third_party/bcdec/bcdec.h"
 #include "../bc2astc_core.h"
 #include "../nvn_bc2astc.h"
+#include "../nvn_bc_xlat.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -386,6 +389,34 @@ int main(int argc, char **argv) {
 
     printf("[table / decode]\n");
     check_trit_table(); check_col_vs_bcdec(); check_bc1_rgb_opaque_black();
+    {   // Phase E3.1: PSNR >= 38 dB gate, ETC2 & EAC transcoders
+        uint8_t bc1_img[16 * 8], bc1_planar[16 * 8], bc4_img[16 * 8];
+        for (int i = 0; i < 16; i++) g_bc1_ramp(bc1_img + i * 8);
+        // Monotone horizontal BC1 gradient (BC1 weights 0 -> idx 0, 1/3 -> idx 2, 2/3 -> idx 3, 1 -> idx 1 along x = 0..3)
+        static const uint8_t bc_mon[4] = {0, 2, 3, 1};
+        uint32_t mon_ix = 0;
+        for (int p = 0; p < 16; p++) mon_ix |= (uint32_t)bc_mon[p & 3] << (2 * p);
+        for (int i = 0; i < 16; i++) colblk(bc1_planar + i * 8, 0xCE59u, 0x3186u, mon_ix);
+        double psnr_astc = 0, psnr_etc2_mon = 0, psnr_etc2_chr = 0;
+        CHECK(nvn_bca_psnr(K4, bc1_img, 4 * 8, 16, 16, 1, &psnr_astc) && psnr_astc >= 48.0, "nvn_bca_psnr BC1 ramp %.2f < 48 dB", psnr_astc);
+        CHECK(nvn_etc2_psnr(0, bc1_planar, 4 * 8, 16, 16, 1, &psnr_etc2_mon) && psnr_etc2_mon >= 40.0, "nvn_etc2_psnr monotone BC1 %.2f < 40 dB", psnr_etc2_mon);
+        CHECK(nvn_etc2_psnr(0, bc1_img, 4 * 8, 16, 16, 1, &psnr_etc2_chr) && psnr_etc2_chr < 38.0, "nvn_etc2_psnr failed to flag non-monotone chrominance stripe (%.2f dB)", psnr_etc2_chr);
+        // Adversarial BC1 RGB speckle block (c0=0x07FF cyan, c1=0xFFE0 yellow -> 3 distinct channel vectors + checkerboard index 3 matching no 2-partition seed -> < 38 dB)
+        uint8_t speck_img[16 * 8];
+        for (int i = 0; i < 16; i++) {
+            uint8_t sb[8] = {0xFF, 0x07, 0xE0, 0xFF, 0xE4, 0x1B, 0xE4, 0x1B};
+            memcpy(speck_img + i * 8, sb, 8);
+        }
+        double psnr_bad = 0;
+        CHECK(nvn_bca_psnr(K4, speck_img, 4 * 8, 16, 16, 1, &psnr_bad) && psnr_bad < 38.0, "nvn_bca_psnr failed to flag <38 dB adversarial block (got %.2f dB)", psnr_bad);
+        for (int i = 0; i < 16; i++) {
+            bc4_img[i * 8 + 0] = (uint8_t)(40 + i * 10);
+            bc4_img[i * 8 + 1] = (uint8_t)(20 + i * 10);
+            for (int k = 2; k < 8; k++) bc4_img[i * 8 + k] = (uint8_t)rnd32();
+        }
+        double psnr_eac = 0;
+        CHECK(nvn_eac_psnr(0, 0, bc4_img, 4 * 8, 16, 16, 1, &psnr_eac) && psnr_eac >= 45.0, "nvn_eac_psnr smooth BC4 %.2f < 45 dB", psnr_eac);
+    }
 
     // public interface: format map, level helper against the block helper, zero block, layout/swap coverage & pixel accuracy
     {

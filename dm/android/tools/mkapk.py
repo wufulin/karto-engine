@@ -433,6 +433,8 @@ def pack_game_apk(
                 continue
             if rel == "spv.zip":
                 entries.append((f"assets/game/{rel}", path, apksign.ZIP_STORED, 4))
+            elif rel.lower().endswith(".so"):
+                entries.append((f"assets/game/{rel}", path, apksign.ZIP_STORED, 16384))
             else:
                 entries.append((f"assets/game/{rel}", path, apksign.ZIP_DEFLATED, 1))
 

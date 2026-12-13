@@ -26,6 +26,7 @@ static int bcd_kind(int conv) {   // the shader's format number for a decoded im
 // whether bcrt_shadow may shadow decoded image b (bcd_decode then decodes the shadow after the pass)
 static int bcd_takes(const vtex *b) {
     if (!bcd_on()) return 0;
+    if (conv_is_eac(b->conv)) vt_fallback_decode((vtex *)b, "bcrt_shadow", 0.0);
     if (bcd_kind(b->conv) >= 0) return 1;
     RED_ONCE(175, "a GPU block encoder draws into a BC texture decoded on the CPU (format %d): only BC4 and BC5 are decoded on the GPU, the pass draws into the decoded image", b->nvfmt);
     return 0;

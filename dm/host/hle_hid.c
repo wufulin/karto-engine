@@ -711,18 +711,24 @@ static uint64_t single_joy_fold(uint32_t style, uint64_t buttons, int32_t a[4]) 
     a[2 * !side] = 0; a[2 * !side + 1] = 0;
     return folded;
 }
+#ifdef __ANDROID__
+void dm_android_hint_guest(void);
+#else
+static inline void dm_android_hint_guest(void) {}
+#endif
 static void fill(NpadState *s, uint32_t id, uint32_t style) {
     memset(s, 0, sizeof *s);
     s->sampling = atomic_fetch_add(&g_sampling, 1) + 1;
     npad_ref ref = npad_resolve(id);
     uint32_t shown = kind_style(ref, id);
     if (!(shown & style) || ref.pad < 0 || ref.pad >= DM_PLAYERS) return;   // no controller of this id / style: attributes = 0
-    if (ref.kind >= KIND_DUAL) { fill_joy(s, ref); return; }
+    if (ref.kind >= KIND_DUAL) { if (!ref.pad) dm_android_hint_guest(); fill_joy(s, ref); return; }
     int pl = ref.pad;
     // Player 1: keyboard / touch, script, its controller and the players merged into it; another player: its own controller path
     uint32_t src = pad_sources(pl);
     uint64_t b = 0; int32_t a[4] = {0};
     if (!pl) {
+        dm_android_hint_guest();
         keys_sync();   // DM_KEYS frame steps due in this frame, before the read
         b = atomic_load(&g_btn) | atomic_exchange(&g_latch, 0);
         uint64_t k = atomic_load(&g_axes); for (int i = 0; i < 4; i++) a[i] = ax(k, i);

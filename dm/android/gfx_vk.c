@@ -229,7 +229,7 @@ static int vk_try(char *why, size_t nwhy) {
         vkGetPhysicalDeviceProperties2(g_vk.pd, &p2); g_sg_stages = sg.supportedStages; g_sg_size = sg.subgroupSize; g_sg_ops = sg.supportedOperations;
     }
     VkPhysicalDeviceFeatures f; vkGetPhysicalDeviceFeatures(g_vk.pd, &f);
-    g_vk.has_bc = f.textureCompressionBC; g_vk.has_astc = f.textureCompressionASTC_LDR;
+    g_vk.has_bc = f.textureCompressionBC; g_vk.has_astc = f.textureCompressionASTC_LDR; g_vk.has_etc2 = f.textureCompressionETC2;
     uint32_t nq = 0; vkGetPhysicalDeviceQueueFamilyProperties(g_vk.pd, &nq, NULL);
     VkQueueFamilyProperties qp[16]; if (nq > 16) nq = 16; vkGetPhysicalDeviceQueueFamilyProperties(g_vk.pd, &nq, qp);
     for (g_vk.qf = 0; g_vk.qf < nq && !(qp[g_vk.qf].queueFlags & VK_QUEUE_GRAPHICS_BIT); g_vk.qf++) {}
@@ -554,8 +554,8 @@ static int vk_try(char *why, size_t nwhy) {
     LOG("[vk] descriptor sets bound at once: %u, subgroup operations in stages %#x (%#x of them), %u lanes", g_vk.props.limits.maxBoundDescriptorSets, g_sg_stages, g_sg_ops, g_sg_size);
     { void crash_set_gfx_hook(void (*)(void)); crash_set_gfx_hook(pb_dump); }   // a crash dump lists the pipelines being built (gfx_vk_draw.inc)
     { void crash_set_mark_hook(void (*)(void)); crash_set_mark_hook(pb_mark); }   // and a crash in a build is recorded first, for the next start (pk_guard.h)
-    LOG("[vk] %s (Vulkan %u.%u.%u): BC %s, ASTC %s", g_vk.props.deviceName, VK_API_VERSION_MAJOR(g_vk.props.apiVersion), VK_API_VERSION_MINOR(g_vk.props.apiVersion),
-        VK_API_VERSION_PATCH(g_vk.props.apiVersion), g_vk.has_bc ? "native" : "decoded on the CPU", g_vk.has_astc ? "native" : "missing");
+    LOG("[vk] %s (Vulkan %u.%u.%u): BC %s, ASTC %s, ETC2 %s", g_vk.props.deviceName, VK_API_VERSION_MAJOR(g_vk.props.apiVersion), VK_API_VERSION_MINOR(g_vk.props.apiVersion),
+        VK_API_VERSION_PATCH(g_vk.props.apiVersion), g_vk.has_bc ? "native" : "transcoded / decoded", g_vk.has_astc ? "native" : "missing", g_vk.has_etc2 ? "native" : "missing");
     vk_start_device(g_vk.props.deviceName, g_driver_id);
     return 1;
 }
@@ -594,7 +594,7 @@ typedef struct { VkBuffer b; VkDeviceMemory m; uint8_t *p; VkDeviceSize n, used;
 static _Atomic uint64_t g_stg_allocs, g_stg_frees; static uint32_t g_stg_mt = UINT32_MAX;   // staging vkAllocateMemory / vkFreeMemory calls (DM_VK_STG_STAT); the memory type the last one took
 static int stg_new(stg_t *s, VkDeviceSize n) {
     memset(s, 0, sizeof *s); if (!n) n = 16;
-    VkBufferCreateInfo bc = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = n, .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+    VkBufferCreateInfo bc = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = n, .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT};
     if (vkCreateBuffer(g_vk.dev, &bc, NULL, &s->b) != VK_SUCCESS) return 0;
     VkMemoryRequirements mr; vkGetBufferMemoryRequirements(g_vk.dev, s->b, &mr);
     uint32_t mt = vkb_mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
@@ -665,6 +665,7 @@ typedef struct chunk {
     tbv_ent tbv[TBV_CH_MAX]; int ntbv;   // same-chunk read-only texel buffer view cache (DM_VK_TBUF_CACHE)
     VkDescriptorSet *dsc; int ndsc, cdsc, dsc_used;   // the depth-stencil copies' sets (gfx_vk_dscopy.inc dsc_set): made from its pools, handed out again once it completes
     VkDescriptorSet *bcd; int nbcd, cbcd, bcd_used;   // the GPU BC decodes' sets (gfx_vk_bcdec.inc bcd_set), the same way
+    VkDescriptorSet *bca; int nbca, cbca, bca_used;   // the GPU BC1-3->ASTC transcodes' sets (gfx_vk_bc2astc.inc bca_set), the same way
     VkDescriptorSet *ups; int nups, cups, ups_used;   // the upscaler replacement's sets (gfx_vk_upsq.inc upsq_set), the same way
     uint64_t rq_ticket;   // its submission's ticket with the recorder on (gfx_vk_rec.inc rec_submit), 0 when submitted by the replay
     VkResult sub_r;   // VK_SUCCESS once its fence is on the queue; else what the queue said, and the completion thread doesn't wait on the fence (submit_or_fence)
@@ -928,8 +929,8 @@ static int stg_pool_on(void) {
 }
 static int stg_stat(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_VK_STG_STAT"); v = e && atoi(e) != 0; } return v; }
 static VkDeviceSize sp_gcd(VkDeviceSize a, VkDeviceSize b) { while (b) { VkDeviceSize r = a % b; a = b; b = r; } return a; }
-static VkDeviceSize stg_align(int texel) {   // a slice's offset alignment: lcm of the texel block size (0: no image copy), 4, and the device's copy and atom alignments (powers of two), at least 64
-    static VkDeviceSize base; if (!base) { base = 64; VkDeviceSize o = g_vk.props.limits.optimalBufferCopyOffsetAlignment, k = g_vk.props.limits.nonCoherentAtomSize; if (o > base) base = o; if (k > base) base = k; }
+static VkDeviceSize stg_align(int texel) {   // a slice's offset alignment: lcm of the texel block size (0: no image copy), 4, and the device's copy, storage-buffer and atom alignments (powers of two), at least 64
+    static VkDeviceSize base; if (!base) { base = 64; VkDeviceSize o = g_vk.props.limits.optimalBufferCopyOffsetAlignment, k = g_vk.props.limits.nonCoherentAtomSize, sb = g_vk.props.limits.minStorageBufferOffsetAlignment; if (o > base) base = o; if (k > base) base = k; if (sb > base) base = sb; }
     VkDeviceSize t = texel > 0 ? (VkDeviceSize)texel : 1;
     return base / sp_gcd(base, t) * t;   // base is a multiple of 4: lcm(base, t) is a multiple of lcm(t, 4)
 }
@@ -2202,8 +2203,13 @@ static VkFormat vk_of_mtl(uint32_t m) {
     if (m >= 186 && m <= 200 && astc_idx[m - 186] != 255) return (VkFormat)(VK_FORMAT_ASTC_4x4_SRGB_BLOCK + 2 * astc_idx[m - 186]);
     return VK_FORMAT_UNDEFINED;
 }
-// BC decoded on the CPU when the GPU has no BC: the format the decoder writes
-enum { CONV_NONE, CONV_BC1, CONV_BC2, CONV_BC3, CONV_BC4, CONV_BC4S, CONV_BC5, CONV_BC5S, CONV_BC6H, CONV_BC6HS, CONV_BC7, CONV_U16H, CONV_S16H };
+// BC decoded on the CPU or block-transcoded (ASTC 4x4 / ETC2 / EAC) when the GPU has no BC
+enum { CONV_NONE, CONV_BC1, CONV_BC2, CONV_BC3, CONV_BC4, CONV_BC4S, CONV_BC5, CONV_BC5S, CONV_BC6H, CONV_BC6HS, CONV_BC7, CONV_U16H, CONV_S16H,
+       CONV_BCA_BC1_RGBA, CONV_BCA_BC2, CONV_BCA_BC3, CONV_BCA_BC1_RGB, CONV_ETC2_RGB, CONV_ETC2_RGBA1, CONV_EAC_R11, CONV_EAC_R11S, CONV_EAC_RG11, CONV_EAC_RG11S };
+static inline int conv_is_bca(int c) { return c >= CONV_BCA_BC1_RGBA && c <= CONV_BCA_BC1_RGB; }
+static inline int conv_is_etc2(int c) { return c == CONV_ETC2_RGB || c == CONV_ETC2_RGBA1; }
+static inline int conv_is_eac(int c) { return c >= CONV_EAC_R11 && c <= CONV_EAC_RG11S; }
+static inline int conv_is_block(int c) { return c >= CONV_BCA_BC1_RGBA && c <= CONV_EAC_RG11S; }
 // A 16-bit normalized colour format the GPU cannot filter linearly, made as the 16-bit float format of its channels where that one filters (and draws, and blends where
 // the normalized one does): the Xclipse 950 filters none of R16_UNORM, R16G16_UNORM, R16G16B16A16_UNORM and their SNORM forms (no SAMPLED_IMAGE_FILTER_LINEAR), and
 // the Adreno 830 and Mali-G715 filter them all. A Maxwell sampler filters them, and games count on it: Brilliant Diamond's water simulation steps its R16G16_UNORM
@@ -2326,6 +2332,7 @@ typedef struct {
     uint8_t rbx;   // NVN RGBA4 / RGB5 / RGB5A1 / RGB565: the image holds the Vulkan format's order and guest bytes are exchanged where they cross (rb16.h: red's bit, 4 for RGBA4); 0: as they are
     uint8_t ds_copied;   // a depth image a copy wrote since its last render pass (copy_t2t; gfx_vk_dscopy.inc copied_depth_pass)
     uint8_t sparse; uint64_t vgen, vseen;   // uploaded through its sparse pool's page table (sparse_tex), and the mapping generations of that upload and of the last look
+    uint64_t bca_base_bytes; uint8_t bca_tracked;   // gfx_vk_bc2astc.inc: uncompressed baseline bytes for BC1-3 / BC4-5 VRAM savings telemetry
     struct { VkImage img; VkImageViewType type; VkFormat fmt; uint32_t level, nlevels, layer, nlayers; VkImageAspectFlags aspect; uint8_t swz[4], has_swz, slice; VkImageView iv; } vm;   // view_get's last answer for this image, as asked (gfx_vk_draw.inc)
 } vtex;
 static nvn_hmap g_tex = {.klen = 8}, g_cpuw = {.klen = 8};   // serial → vtex; serials the CPU wrote (WriteTexels). Keyed by the 8-byte serial
@@ -2364,8 +2371,15 @@ void vkb_frame_forget(uint64_t serial);
 // stage_textures are used again in stage_set only while it has not moved (gfx_vk_draw.inc tex_once)
 static uint64_t g_vt_gen = 1;
 static uint64_t g_im_live, g_im_n;   // the textures' image memory alive and their count (under g_bk; the periodic line reads them as they are)
-static void im_in(vtex *v, uint64_t b) { v->mem_bytes = b; g_im_live += b; g_im_n++; }
-static void im_out(vtex *v) { if (v->mem_bytes) { g_im_live -= v->mem_bytes; g_im_n--; v->mem_bytes = 0; } }
+static void bca_mem_in(vtex *v, uint64_t msz); static void bca_mem_out(vtex *v, uint64_t msz);   // gfx_vk_bc2astc.inc
+static VkFormat bca_target(const tex_t *t, VkFormat nf, int *conv, int *px);
+static void bca_clear_zero(vtex *v);
+static int bca_upload_tex(vtex *v, const tex_t *t, const uint8_t *src, int bw, int bh, int bpb, size_t *out_bytes);
+static int vt_fallback_decode(vtex *v, const char *why, double psnr);
+static VkFormat bca_view_format(const vtex *v, VkFormat f);
+static void bca_stat(void);
+static void im_in(vtex *v, uint64_t b) { v->mem_bytes = b; g_im_live += b; g_im_n++; bca_mem_in(v, b); }
+static void im_out(vtex *v) { if (v->mem_bytes) { bca_mem_out(v, v->mem_bytes); g_im_live -= v->mem_bytes; g_im_n--; v->mem_bytes = 0; } }
 #include "gfx_vk_spare.inc"   // a freed image's memory kept as a spare (DM_VK_IMAGE_SPARE)
 static void vt_destroy(vtex *v) {   // with the replay's lock held; the front end may be drawing the image: it is taken off the presented frame first (vkb_frame_forget waits for that)
     if (!v) return;
@@ -2420,7 +2434,7 @@ static vtex *vt_create(const tex_t *t) {
             RED_ONCE(11, "buffer texture of %u elements of format %#x has no rows of %u texels on this GPU (largest 2D image %u): the slot reads 0", (unsigned)t->d.width, t->d.format, TBR_ROW, g_vk.props.limits.maxImageDimension2D); return NULL; } }
     VkFormat nf = vk_of_mtl(m), f = nf; int conv = CONV_NONE, px = 0;
     if (nf == VK_FORMAT_UNDEFINED) { RED_ONCE(12, "Metal format %u not mapped to Vulkan (NVN format %#x)", m, t->d.format); return NULL; }
-    if (nf >= VK_FORMAT_BC1_RGB_UNORM_BLOCK && nf <= VK_FORMAT_BC7_SRGB_BLOCK && !g_vk.has_bc) f = bc_target(nf, &conv, &px);
+    if (nf >= VK_FORMAT_BC1_RGB_UNORM_BLOCK && nf <= VK_FORMAT_BC7_SRGB_BLOCK && !g_vk.has_bc) f = bca_target(t, nf, &conv, &px);
     else if (!rows && !is_linear(t) && !(t->d.flags & NVN_TEXTURE_FLAGS_IMAGE) && t->d.samples <= 1) { VkFormat h = n16_half(nf, &conv, &px); if (h) f = h; }   // not a storage image: shaders declare those formats (rows: fetched, their bits as they are)
     // rows of 32-bit integers are held as the float format of their size: the translator declares every texture float, and KTGL's light and decal lists (32-bit integer buffer
     // textures) are fetched through such a slot and their bits taken back from the result (nvn_mtl.m tbuf_view_format). A float image hands its bits over as they are; an
@@ -2611,6 +2625,17 @@ static int vt_upload_(vtex *v, const tex_t *t, int track) {
         g_sp_up++; g_sp_bytes += t->L.size; if (t->L.size > g_sp_max) g_sp_max = t->L.size; }
     int bw, bh, bpb = nvn_fmt_bpb(t->d.format, &bw, &bh);
     if (!bpb) { RED_ONCE(20, "packaged texture format %#x has no block size", t->d.format); free(sp); return 0; }
+    if (conv_is_block(v->conv)) {
+        size_t xlat_bytes = 0;
+        int xr = bca_upload_tex(v, t, src, bw, bh, bpb, &xlat_bytes);
+        if (xr >= 0) {
+            free(sp);
+            if (!xr) return 0;
+            g_up_bytes += xlat_bytes;
+            if (track) { v->span = v->sparse ? NULL : nvn_dirty_span(t->mem, t->L.size); v->seen = v->stamp; }
+            return 1;
+        }
+    }
     size_t total = 0;
     for (unsigned l = 0; l < v->levels; l++) {
         uint32_t w = v->w >> l ? v->w >> l : 1, h = v->h >> l ? v->h >> l : 1, z = v->type == VK_IMAGE_TYPE_3D ? (v->d >> l ? v->d >> l : 1) : 1;
@@ -2861,7 +2886,8 @@ static vtex *vt_get_(const tex_t *ct, int rows) {
         if (v->sparse) g_sp_ns += clock_gettime_nsec_np(CLOCK_MONOTONIC) - t0;
         if (v->sparse) { static uint64_t n; if (n++ < 4) LOG("[vk] texture in a sparse pool: ser=%llu %ux%ux%u format %#x, uploaded through its page table, again when a mapping or a page behind it changes (%llu so far)",
                                                              (unsigned long long)t->serial, t->d.width, t->d.height, t->d.depth, t->d.format, (unsigned long long)n); } }
-    else if (t->pool) { v->filled = (uint8_t)tex_init_fill(v, t); share_take_over(&k); nvn_hm_put(&g_share, &k, v); v->shared = 1; }
+    else if (t->pool) { v->filled = (uint8_t)tex_init_fill(v, t); if (!v->filled && conv_is_bca(v->conv)) bca_clear_zero(v); share_take_over(&k); nvn_hm_put(&g_share, &k, v); v->shared = 1; }
+    else if (conv_is_bca(v->conv)) bca_clear_zero(v);
     vt_ref(t->serial, v);
     return v;
 }
@@ -3009,6 +3035,7 @@ static int ds_up(vtex *v, uint32_t nvn_format, unsigned level, unsigned layer0, 
 // The plain copy of a depth-stencil image that ds_wb does not take (a format it does not know) copies the depth aspect alone into a slice sized by the guest's texel, which
 // leaves part of each row unwritten: a pool slice holds an earlier slice's bytes, so it is zeroed first and the guest gets what a buffer of its own gave (zeros)
 static void stg_zero_ds(stg_sl s, VkDeviceSize n, const vtex *v) { if (s.p && s.st >= SP_ST && v->aspect == (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) memset(s.p, 0, n); }
+static int bca_copy_b2t(vtex *v, const p_copy_b2t *c, unsigned level, unsigned layer0, size_t rb, size_t rows, size_t row, size_t img, int is3d, int nz);   // gfx_vk_bc2astc.inc
 static void copy_b2t(const p_copy_b2t *c) {
     vtex *v = vt_get_w(c->tex); if (!v) return;
     unsigned level, layer0; if (!tex_level_layer(v, &c->view, c->has_view, &level, &layer0)) return;
@@ -3019,6 +3046,7 @@ static void copy_b2t(const p_copy_b2t *c) {
     if (!mtl_addr(c->src, img * (nz - 1) + row * (rows - 1) + rb, NULL, NULL)) { RED_ONCE(40, "buffer→texture copy source is in no memory pool"); return; }
     g_vs = 3; cpu_view();
     if (!v->conv && ds_up(v, (uint32_t)c->tex->d.format, level, layer0, &c->r, (const uint8_t *)c->src, row, img)) { cb_barrier(); return; }   // depth / stencil: split into the aspects' planes
+    if (conv_is_block(v->conv) && bca_copy_b2t(v, c, level, layer0, rb, rows, row, img, is3d, nz)) return;
     size_t out_row = v->conv ? (size_t)c->r.width * v->px : rb, out_rows = v->conv ? (size_t)c->r.height : rows;
     stg_sl s = stg_take(out_row * out_rows * nz, v->conv ? v->px : bpb); VkCommandBuffer cbuf = cb(); if (!s.p || !cbuf) return;
     for (int z = 0; z < nz; z++) {
@@ -3068,6 +3096,7 @@ static void copy_t2t(const p_copy_t2t *c) {
     if (d->aspect & VK_IMAGE_ASPECT_DEPTH_BIT) d->ds_copied = 1;   // its next render pass begins with gfx_vk_dscopy.inc copied_depth_pass's draw
     unsigned sl, sz, dl, dz;
     if (!tex_level_layer(s, &c->sv, c->has_sv, &sl, &sz) || !tex_level_layer(d, &c->dv, c->has_dv, &dl, &dz)) return;
+    if (conv_is_block(d->conv) && s->fmt != d->fmt && s->fmt != srgb_twin(d->fmt)) vt_fallback_decode(d, "copy_t2t", 0.0);
     VkCommandBuffer cbuf = cb(); if (!cbuf) return;
     int ns = c->sr.depth ? c->sr.depth : 1, nd = c->dr.depth ? c->dr.depth : 1;
     VkImageAspectFlags as = s->aspect, ad = d->aspect;
@@ -3082,7 +3111,8 @@ static void copy_t2t(const p_copy_t2t *c) {
     // between depth formats, so those keep the raw copy
     int blits = s->aspect == VK_IMAGE_ASPECT_COLOR_BIT && d->aspect == VK_IMAGE_ASPECT_COLOR_BIT && !fmt_int(s->fmt) && !fmt_int(d->fmt);
     int same = c->sr.width == c->dr.width && c->sr.height == c->dr.height && ns == nd && !(c->flags & (NVN_COPY_FLAGS_MIRROR_X_BIT | NVN_COPY_FLAGS_MIRROR_Y_BIT | NVN_COPY_FLAGS_MIRROR_Z_BIT))
-               && (s->fmt == d->fmt || (s->conv == d->conv && aspect_of(s->fmt) == aspect_of(d->fmt) && s->px == d->px && (s->conv != CONV_NONE || !blits)));
+               && (s->fmt == d->fmt || (conv_is_block(s->conv) && conv_is_block(d->conv) && s->fmt == srgb_twin(d->fmt)) ||
+                   (s->conv == d->conv && aspect_of(s->fmt) == aspect_of(d->fmt) && s->px == d->px && (s->conv != CONV_NONE || !blits)));
     int s3 = s->type == VK_IMAGE_TYPE_3D, d3 = d->type == VK_IMAGE_TYPE_3D;
     if (same && s->samples == d->samples) {
         VkImageCopy r = {.srcSubresource = {as, sl, s3 ? 0 : sz + c->sr.zoffset, s3 ? 1 : (uint32_t)ns}, .srcOffset = {c->sr.xoffset, c->sr.yoffset, s3 ? c->sr.zoffset : 0},
@@ -3231,6 +3261,7 @@ int vkb_fallback(const char *why) {
 }
 #include "gfx_vk_dscopy.inc"
 #include "gfx_vk_bcdec.inc"   // a GPU block encoder's blocks decoded into a BC texture the CPU decoded (bcd_decode)
+#include "gfx_vk_bc2astc.inc"   // BC1-3 -> ASTC 4x4 GPU compute transcoding, ETC2/EAC evaluation & PSNR >= 38 dB quality gate
 #include "gfx_vk_upsq.inc"   // a game's upscaler network replaced by a bilinear scale and a signed square (upsq_run)
 #include "gfx_vk_readback.inc"   // arena write-backs read through a cached copy where the arena reads slowly (DM_VK_WB_READBACK)
 #include "gfx_vk_shadow.inc"   // DM_VK_SKIP_SHADOWS: a game's shadow map passes left out (vk_shadow_rt)
@@ -3255,14 +3286,14 @@ static void post(post_op o) {   // done when the current chunk completes, after 
 // reported to the hint, it would have asked for full boost at any load. Wall clock, as the hint's contract asks: the replay's waits for the GPU (about 5 ms a
 // frame there) are part of the frame. The threads that acquired or replayed since the last present go with it, so the session follows the threads doing the work
 static _Atomic uint64_t g_hint_paced, g_hint_gen = 1;   // the acquires' pacing since the last present; presents so far (+ 1), for hint_note
-static pthread_mutex_t g_hint_mu = PTHREAD_MUTEX_INITIALIZER; static int32_t g_hint_tid[4]; static int g_hint_ntid;   // 4: the acquiring, submitting and replay threads, and the recorder (gfx_vk_rec.inc)
+static pthread_mutex_t g_hint_mu = PTHREAD_MUTEX_INITIALIZER; static int32_t g_hint_tid[8]; static int g_hint_ntid;   // 8: acquiring, submitting, replay, recorder, and worker threads
 static void hint_note(void) {   // the calling thread works on this frame (once per thread and frame)
     static __thread uint64_t seen; uint64_t g = atomic_load_explicit(&g_hint_gen, memory_order_relaxed);
     if (seen == g) return;
     seen = g; int32_t t = gettid();
     pthread_mutex_lock(&g_hint_mu);
     int i = 0; while (i < g_hint_ntid && g_hint_tid[i] != t) i++;
-    if (i == g_hint_ntid && i < 4) g_hint_tid[g_hint_ntid++] = t;
+    if (i == g_hint_ntid && i < 8) g_hint_tid[g_hint_ntid++] = t;
     pthread_mutex_unlock(&g_hint_mu);
 }
 void dm_acquire_paced(uint64_t ns) { atomic_fetch_add_explicit(&g_hint_paced, ns, memory_order_relaxed); hint_note(); }
@@ -3276,7 +3307,7 @@ void dm_acquire_paced(uint64_t ns) { atomic_fetch_add_explicit(&g_hint_paced, ns
 static void hint_frame(uint64_t now, uint64_t from) {   // the present thread, before its pacing sleep; from: when the last one ended (0 = no present yet)
     void dm_android_hint_frame(uint64_t work_ns, const int32_t *tids, int n, uint64_t hold_ns, int thermal);
     uint64_t nvn_fstep_hold(int *k, int *kmin, int *thermal);
-    int32_t t[4]; pthread_mutex_lock(&g_hint_mu); int n = g_hint_ntid; memcpy(t, g_hint_tid, sizeof t); g_hint_ntid = 0; pthread_mutex_unlock(&g_hint_mu);
+    int32_t t[8]; pthread_mutex_lock(&g_hint_mu); int n = g_hint_ntid; memcpy(t, g_hint_tid, sizeof t); g_hint_ntid = 0; pthread_mutex_unlock(&g_hint_mu);
     atomic_fetch_add_explicit(&g_hint_gen, 1, memory_order_relaxed);
     uint64_t paced = atomic_exchange_explicit(&g_hint_paced, 0, memory_order_relaxed), span = from && now > from ? now - from : 0;
     int k, kmin, th; uint64_t vs = nvn_fstep_hold(&k, &kmin, &th), hold = vs ? (uint64_t)(FSTEP_FIT * (k - 1 > kmin ? k - 1 : kmin) * (double)vs) : 0;
@@ -3783,7 +3814,7 @@ void mtl_mem_stat(unsigned long long frame, unsigned long long mb) { LOG("[vk] f
     frame, mb, g_tex.n, (unsigned long long)g_pkg_uploads, (unsigned long long)g_pkg_reuploads, (unsigned long long)(g_up_bytes >> 20), (unsigned long long)g_lsnap, (unsigned long long)g_lsnap_stale,
     (unsigned long long)atomic_load(&g_lwb_whole), (unsigned long long)atomic_load(&g_lwb_diff), (unsigned long long)(atomic_load(&g_lwb_bytes) >> 10), (unsigned long long)atomic_load(&g_lwb_same),
     atomic_load(&g_lwb_ns) / 1e6, (unsigned long long)atomic_load(&g_ab_taken), (unsigned long long)atomic_load(&g_ab_noted), (unsigned long long)atomic_load(&g_ab_clean), (unsigned long long)atomic_load(&g_ab_differ), (unsigned long long)atomic_load(&g_ab_refused));
-    ev_stat(); ph_stat(); spare_stat(); fb_stat();
+    ev_stat(); bca_stat(); ph_stat(); spare_stat(); fb_stat();
     if (wb_revert_on()) rv_stat(frame);
     if (g_rc_skipped || g_rc_landed || g_rc_flying || g_rc_n) LOG("[vk] conditional rendering: %llu clears and draws dropped, samples-passed conditions %llu read once landed / %llu in flight (drawn), %u counter report addresses kept "
                                  "(cumulative)", (unsigned long long)g_rc_skipped, (unsigned long long)g_rc_landed, (unsigned long long)g_rc_flying, g_rc_n);

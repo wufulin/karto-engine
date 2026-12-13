@@ -892,17 +892,111 @@ def write_data(dst, rom, images):   # the data file beside a game app: the RomFS
     return at
 
 
+def validate_arm64_vk_driver_elf(data, label):
+    """Validate that `data` begins with a 64-bit little-endian ARM64 (EM_AARCH64 = 183) shared object ELF header."""
+    if len(data) < 64 or data[:4] != b'\x7fELF':
+        raise BuildError(f'--vk-driver {label}: not an ELF shared library (.so)')
+    ei_class, ei_data = data[4], data[5]
+    if ei_class != 2 or ei_data != 1:
+        raise BuildError(f'--vk-driver {label}: expected 64-bit little-endian ELF (got class={ei_class}, endian={ei_data})')
+    e_type, e_machine = struct.unpack_from('<HH', data, 16)
+    if e_type != 3:
+        raise BuildError(f'--vk-driver {label}: expected shared library ET_DYN (e_type=3, got {e_type})')
+    if e_machine != 183:
+        raise BuildError(f'--vk-driver {label}: expected ARM64 EM_AARCH64 (183), got e_machine={e_machine}')
+
+
+def _safe_driver_lib_name(raw_name, label):
+    name = Path(str(raw_name).replace('\\', '/')).name.strip()
+    if not name or not name.lower().endswith('.so') or '/' in name or '\\' in name or '..' in name:
+        raise BuildError(f'--vk-driver {label}: invalid driver library filename {raw_name!r}')
+    if not re.fullmatch(r'[A-Za-z0-9._+-]+\.so', name):
+        raise BuildError(f'--vk-driver {label}: unsupported characters in library filename {name!r}')
+    return name
+
+
+def inspect_vk_driver(path):
+    """Inspect and validate a custom ARM64 Vulkan driver (.adpkg.zip / .zip with meta.json, or raw .so)."""
+    import zipfile
+    p = Path(path).expanduser()
+    if not p.is_file():
+        raise BuildError(f'--vk-driver: no such file: {p}')
+    lower = p.name.lower()
+    if lower.endswith('.zip'):
+        try:
+            with zipfile.ZipFile(p, 'r') as z:
+                entries = [i for i in z.infolist() if not i.is_dir() and not i.filename.startswith('__MACOSX/')]
+                meta = {}
+                meta_info = next((i for i in entries if Path(i.filename).name == 'meta.json'), None)
+                if meta_info is not None:
+                    try:
+                        parsed = json.loads(z.read(meta_info).decode('utf-8'))
+                        if isinstance(parsed, dict):
+                            meta = parsed
+                    except Exception as exc:
+                        raise BuildError(f'--vk-driver {p.name}: invalid meta.json ({exc})') from None
+                want_lib = str(meta.get('libraryName') or '').strip()
+                if want_lib:
+                    lib_name = _safe_driver_lib_name(want_lib, p.name)
+                    so_info = next((i for i in entries if Path(i.filename).name == lib_name), None)
+                    if so_info is None:
+                        raise BuildError(f'--vk-driver {p.name}: meta.json names {lib_name!r}, which is missing from the archive')
+                else:
+                    so_infos = [i for i in entries if i.filename.lower().endswith('.so')]
+                    if not so_infos:
+                        raise BuildError(f'--vk-driver {p.name}: archive contains no .so driver library')
+                    if len(so_infos) > 1:
+                        raise BuildError(f'--vk-driver {p.name}: archive has {len(so_infos)} .so files without meta.json libraryName')
+                    so_info = so_infos[0]
+                    lib_name = _safe_driver_lib_name(so_info.filename, p.name)
+                so_bytes = z.read(so_info)
+        except zipfile.BadZipFile as exc:
+            raise BuildError(f'--vk-driver {p.name}: corrupted ZIP archive ({exc})') from None
+        validate_arm64_vk_driver_elf(so_bytes, f'{p.name}:{lib_name}')
+        return {
+            'lib_name': lib_name,
+            'bytes': so_bytes,
+            'display_name': str(meta.get('name') or p.stem),
+            'driver_version': str(meta.get('driverVersion') or ''),
+            'vendor': str(meta.get('vendor') or ''),
+        }
+    if lower.endswith('.so'):
+        lib_name = _safe_driver_lib_name(p.name, p.name)
+        so_bytes = p.read_bytes()
+        validate_arm64_vk_driver_elf(so_bytes, p.name)
+        return {
+            'lib_name': lib_name,
+            'bytes': so_bytes,
+            'display_name': lib_name,
+            'driver_version': '',
+            'vendor': '',
+        }
+    raise BuildError(f'--vk-driver {p.name}: expected .adpkg.zip, .zip, or ARM64 .so')
+
+
+def stage_vk_driver(driver_info, work):
+    """Write validated driver .so bytes into `<work>/vk_driver_in/<lib_name>` and return `(staged_path, lib_name)`."""
+    if not driver_info:
+        return None
+    d = Path(work) / 'vk_driver_in'
+    shutil.rmtree(d, ignore_errors=True)
+    d.mkdir(parents=True, exist_ok=True)
+    dst = d / driver_info['lib_name']
+    dst.write_bytes(driver_info['bytes'])
+    return dst, driver_info['lib_name']
+
+
 # The game's defaults.txt: the language, then the profile's Android switches (dm/games/<id>/android_defaults.txt: KEY=VALUE per line, # comments), for a game that needs
 # a switch only some games want. The host takes them as it takes env.txt's, without overriding a key env.txt or the settings screen sets (front_android.c); a game app
 # sets them the same way (GameStart.java)
-def defaults_text(g, lang, romfs=None):   # romfs: the RomFS image's path on the phone when it is not in the game's folder (--romfs-dir); the launcher reads defaults.txt before it sets its own
-    lines = [f'DM_LANG={lang}'] + [f'DM_ROMFS={romfs}'] * bool(romfs)
+def defaults_text(g, lang, romfs=None, vk_driver_rel=None):   # romfs: the RomFS image's path on the phone when it is not in the game's folder (--romfs-dir); the launcher reads defaults.txt before it sets its own
+    lines = [f'DM_LANG={lang}'] + [f'DM_ROMFS={romfs}'] * bool(romfs) + [f'DM_VK_DRIVER={vk_driver_rel}'] * bool(vk_driver_rel)
     own = g.dir / 'android_defaults.txt'
     if own.is_file(): lines += [ln.strip() for ln in own.read_text(encoding='utf-8').splitlines() if '=' in ln and not ln.lstrip().startswith('#')]
     return ''.join(ln + '\n' for ln in lines)
 
 
-def make_game_app(sdk, g, game, patched, spv, font, aoc, defaults, so, meta, work, logs, env, out_dir, xapk, beside=False):
+def make_game_app(sdk, g, game, patched, spv, font, aoc, defaults, so, meta, work, logs, env, out_dir, xapk, beside=False, vk_driver=None):
     sys.path.insert(0, str(REPO / 'dm/android/tools')); import build_apk   # pyright: ignore[reportMissingImports]  # dm/android/tools, put on the path here
     pkg = build_apk.game_package(g.id)
     rom = bi.rfs.source(game)
@@ -914,6 +1008,12 @@ def make_game_app(sdk, g, game, patched, spv, font, aoc, defaults, so, meta, wor
     if spv and Path(spv).is_dir(): bi.PROG.set(step='packing the shaders into one file'); pack_spv(spv, stage / SPV_ZIP)
     for f in ('icon.jpg', 'control.nacp'):
         if (game / f).is_file(): stage_link(stage / f, (game / f).resolve())
+    g_dir = getattr(g, 'dir', None)
+    if isinstance(g_dir, (str, Path)) and (Path(g_dir) / 'bc3_keep_rgba8.tsv').is_file():
+        stage_link(stage / 'bc3_keep_rgba8.tsv', (Path(g_dir) / 'bc3_keep_rgba8.tsv').resolve())
+    if vk_driver:
+        drv_dir = stage / 'vk_driver'; drv_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(vk_driver[0], drv_dir / vk_driver[1])
     (stage / 'defaults.txt').write_text(defaults, encoding='utf-8', newline='\n')   # \n on Windows too, as the phone's files are
     staged = [(f.relative_to(stage).as_posix(), n) for f, n in walk(stage)]
     parts = {'code': 0, 'shaders': 0, 'font': 0, 'the rest': 4096 + sum(len(f) + 1 for f, _ in staged)}   # the rest: icon, control data, defaults; game.json and files.txt
@@ -1747,7 +1847,7 @@ def restore_backup(serial, folder, gid, work, logs):   # a game's save (gid), or
 
 @survives_drops
 @says_when_phone_full
-def push_game(serial, gid, game, patched, spv, font, aoc, defaults, work, logs, meta, romfs_at=None, romfs_push=True):
+def push_game(serial, gid, game, patched, spv, font, aoc, defaults, work, logs, meta, romfs_at=None, romfs_push=True, vk_driver=None, bc3_keep=None):
     """The game's files → files/games/<gid>/ (the RomFS with --sync: a repeat copies only what changed). romfs_at: the RomFS image's path elsewhere on the phone
     (--romfs-dir), which defaults names; romfs_push False: the player copies it there (--no-romfs)"""
     dst = f'{REMOTE}/games/{gid}'
@@ -1790,6 +1890,11 @@ def push_game(serial, gid, game, patched, spv, font, aoc, defaults, work, logs, 
     # game.json; env.txt is the player's and stays as it is (a key it sets wins over the settings screen)
     for f in ('icon.jpg', 'control.nacp'):
         if (game / f).is_file(): adb(serial, 'push', game / f, f'{dst}/{f}')
+    if bc3_keep and Path(bc3_keep).is_file():
+        adb(serial, 'push', bc3_keep, f'{dst}/bc3_keep_rgba8.tsv')
+    if vk_driver:
+        adb(serial, 'shell', 'mkdir', '-p', f'{dst}/vk_driver')
+        adb(serial, 'push', vk_driver[0], f'{dst}/vk_driver/{vk_driver[1]}')
     dflt = work / 'android_defaults.txt'; dflt.write_text(defaults, encoding='utf-8', newline='\n')   # \n on Windows too: the desktop app reads game.json by lines
     adb(serial, 'push', dflt, f'{dst}/defaults.txt')
     gj = work / 'android_game.json'; gj.write_text(json.dumps(meta, indent=1), encoding='utf-8', newline='\n')
@@ -2033,6 +2138,8 @@ def main(argv):
     ap.add_argument('--romfs-beside', action='store_true', help="with --game-apk: the RomFS beside the APK as <name>.romfs whatever the game's size, "
                                                                  'so the APK stays small; the player puts it anywhere on the device and picks it once')
     ap.add_argument('--out', help='with --game-apk: the folder for the app (default: the NSP folder)')
+    ap.add_argument('--vk-driver', metavar='PATH',
+                    help='bundle a custom ARM64 Vulkan driver (.adpkg.zip / .zip or .so, e.g. Mesa Turnip for Snapdragon Adreno) and set DM_VK_DRIVER in defaults.txt')
     ap.add_argument('--save-seed', nargs='?', const='', default=None, metavar='DIR',
                     help='persist extracted ExeFS/RomFS.img/DLC into a reusable Karto build-seed folder (defaults to KARTO_BUILD_SEEDS_DIR or Karto data dir)')
     ap.add_argument('--setup', action='store_true', help='install what --check finds missing (Windows and x86_64 Linux: the JDK, the .NET SDK and the Android SDK, into your user folders)')
@@ -2093,6 +2200,9 @@ def main(argv):
     src, keys = Path(a.nsp_dir).expanduser().resolve(), Path(a.keys).expanduser().resolve() if a.keys else None
     if not src.exists(): raise BuildError(f'not a folder: {src}')
     if keys and not keys.is_file(): raise BuildError(f'no such file: {keys}')
+    vk_drv_info = inspect_vk_driver(a.vk_driver) if a.vk_driver else None
+    if vk_drv_info:
+        say(f'custom Vulkan driver: {vk_drv_info["display_name"]} -> {vk_drv_info["lib_name"]} ({len(vk_drv_info["bytes"]):,} B, Adreno/Xclipse only)')
     # zbic: a code module built for system 22.0.0 on (Switch 2 games such as Ocarina of Time) has ZBIC segments, which stop the build at its first read without it (droidplay#16)
     missing = [m for m in ('lz4.block', 'capstone', 'zbic') if not bi._importable(m)]
     if missing: raise BuildError(f'the current Python ({sys.executable}) is missing modules: {", ".join(missing)} (pip install lz4 capstone zbic)')
@@ -2248,7 +2358,9 @@ def main(argv):
         font = button_font(work, logs, env)
     have_l = nacp.languages(game / 'control.nacp')
     lang = bi.game_language(bi.language_code(a.language) or 'en-US', a.language != 'en-US', have_l)
-    defaults = defaults_text(g, lang)
+    vk_drv_staged = stage_vk_driver(vk_drv_info, work) if vk_drv_info else None
+    vk_drv_rel = f'games/{g.id}/vk_driver/{vk_drv_staged[1]}' if vk_drv_staged else None
+    defaults = defaults_text(g, lang, vk_driver_rel=vk_drv_rel)
     label = nacp.name(game / 'control.nacp') or g.get('name', '') or g.id
     if a.game_apk:
         rom = bi.rfs.source(game)
@@ -2256,7 +2368,7 @@ def main(argv):
                 'romfs_bytes': Path(rom).stat().st_size if bi.rfs.is_image(rom) else None}
         bi.PROG.stage('game app')
         made, inside = make_game_app(sdk, g, game, patched, spv, font, work / 'aoc', defaults, so, meta, work, logs, env,
-                                     Path(a.out).expanduser().resolve() if a.out else nsp_dir, a.xapk, a.romfs_beside)
+                                     Path(a.out).expanduser().resolve() if a.out else nsp_dir, a.xapk, a.romfs_beside, vk_driver=vk_drv_staged)
         bi.PROG.end(str(made[0]))
         if a.install_game_apk:
             sys.path.insert(0, str(REPO / 'dm/android/tools')); import build_apk   # pyright: ignore[reportMissingImports]
@@ -2281,9 +2393,12 @@ def main(argv):
         adb(serial, 'shell', 'am', 'force-stop', PKG)
         rom = bi.rfs.source(game)
         romfs_at = romfs_at or (romfs_path(serial, a.romfs_dir, g.id) if a.romfs_dir else None)
-        push_game(serial, g.id, game, patched, spv, font, work / 'aoc', defaults_text(g, lang, romfs_at), work, logs,
+        g_dir = getattr(g, 'dir', None)
+        bc3_keep = Path(g_dir) / 'bc3_keep_rgba8.tsv' if isinstance(g_dir, (str, Path)) and (Path(g_dir) / 'bc3_keep_rgba8.tsv').is_file() else None
+        push_game(serial, g.id, game, patched, spv, font, work / 'aoc', defaults_text(g, lang, romfs_at, vk_driver_rel=vk_drv_rel), work, logs,
                   {'title_id': g.id, 'name': label, 'version': pkg_ver, 'display': nacp.version(game / 'control.nacp'),
-                   'romfs_bytes': Path(rom).stat().st_size if bi.rfs.is_image(rom) else None}, romfs_at=romfs_at, romfs_push=not a.no_romfs)
+                   'romfs_bytes': Path(rom).stat().st_size if bi.rfs.is_image(rom) else None}, romfs_at=romfs_at, romfs_push=not a.no_romfs,
+                  vk_driver=vk_drv_staged, bc3_keep=bc3_keep)
     bi.PROG.end(f'{REMOTE}/games/{g.id}')
     if romfs_at: say(f'the RomFS: {romfs_at}' + (f' (copy {bi.rfs.source(game)} there before playing)' if a.no_romfs else ''))
     say(f'done: open DroidPlay on the phone and pick "{label}". Log: {REMOTE}/log.txt (adb logcat -s DroidPlay)')

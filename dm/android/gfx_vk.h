@@ -74,7 +74,7 @@ int vk_fp_host(void);   // vk_driver.c: the driver's compiles run with FPCR 0 (D
 typedef struct {
     VkInstance inst; VkPhysicalDevice pd; VkDevice dev; VkQueue q; uint32_t qf;
     VkPhysicalDeviceProperties props; VkPhysicalDeviceMemoryProperties mp;
-    int has_bc, has_astc, has_surface, has_swapchain;
+    int has_bc, has_astc, has_etc2, has_surface, has_swapchain;
     int has_display_timing;   // VK_GOOGLE_display_timing enabled: frames start on the display's vsyncs and are shown at a given time (gfx_vk_vsync.inc)
     pthread_mutex_t qmu;   // every vkQueueSubmit / vkQueuePresentKHR / vkQueueWaitIdle on q
 } vkb_ctx;

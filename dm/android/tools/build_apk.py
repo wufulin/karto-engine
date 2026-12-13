@@ -218,7 +218,7 @@ def main():
                         for f in sorted(fs):
                             path = os.path.join(root, f); rel = os.path.relpath(path, a.game_dir).replace(os.sep, '/')
                             if rel != 'RomFS.img':
-                                put(z, path, f'assets/game/{rel}', **({'compress_type': zipfile.ZIP_STORED} if rel == 'spv.zip' else {}))
+                                put(z, path, f'assets/game/{rel}', **({'compress_type': zipfile.ZIP_STORED} if (rel == 'spv.zip' or rel.lower().endswith('.so')) else {}))
                     if a.romfs: put(z, a.romfs, 'assets/game/RomFS.img', compress_type=zipfile.ZIP_STORED)
         except zipfile.LargeZipFile as why:   # (only a game app's ZIP is written without ZIP64)
             sys.exit(zip64_message(a.out, why, writing))

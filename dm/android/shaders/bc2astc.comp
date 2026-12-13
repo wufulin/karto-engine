@@ -1,0 +1,525 @@
+#version 450
+#extension GL_EXT_control_flow_attributes : enable
+// MIT License — Karto Engine (Phase E3.1)
+// BC1 (RGB & RGBA) / BC2 / BC3 block -> ASTC 4x4 LDR block (16 bytes), integer only, zero shaderInt64 dependency.
+// Bit-for-bit identical to dm/gfx/tex/bc2astc_core.h (bc2astc_body.inc).
+// pc.kind: 0 = fill valid ASTC void-extent zero blocks (0,0,0,0); 1 = BC1 RGBA; 2 = BC2; 3 = BC3; 4 = BC1 RGB.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(std430, set = 0, binding = 0) readonly buffer Src { uint w[]; } src;
+layout(std430, set = 0, binding = 1) writeonly buffer Dst { uint w[]; } dst;
+layout(push_constant) uniform Pc { uint bw, bh, src_stride_w, kind; } pc;
+
+const uint BCA_L0_SOLID = 0u;
+const uint BCA_L1A_RGB = 1u;
+const uint BCA_L1B_RGBA_UNIFORM = 2u;
+const uint BCA_L2_BC1_PUNCH = 3u;
+const uint BCA_L3_ALPHA = 4u;
+const uint BCA_L4_BC1_RGB3 = 5u;
+const uint BCA_SWAPPED = 0x100u;
+
+const uint bca_trit_enc[243] = uint[243](
+    0u,1u,2u,4u,5u,6u,8u,9u,10u,16u,17u,18u,20u,21u,22u,24u,25u,26u,3u,7u,11u,19u,23u,27u,12u,13u,14u,
+    32u,33u,34u,36u,37u,38u,40u,41u,42u,48u,49u,50u,52u,53u,54u,56u,57u,58u,35u,39u,43u,51u,55u,59u,44u,45u,46u,
+    64u,65u,66u,68u,69u,70u,72u,73u,74u,80u,81u,82u,84u,85u,86u,88u,89u,90u,67u,71u,75u,83u,87u,91u,76u,77u,78u,
+    128u,129u,130u,132u,133u,134u,136u,137u,138u,144u,145u,146u,148u,149u,150u,152u,153u,154u,131u,135u,139u,147u,151u,155u,140u,141u,142u,
+    160u,161u,162u,164u,165u,166u,168u,169u,170u,176u,177u,178u,180u,181u,182u,184u,185u,186u,163u,167u,171u,179u,183u,187u,172u,173u,174u,
+    192u,193u,194u,196u,197u,198u,200u,201u,202u,208u,209u,210u,212u,213u,214u,216u,217u,218u,195u,199u,203u,211u,215u,219u,204u,205u,206u,
+    96u,97u,98u,100u,101u,102u,104u,105u,106u,112u,113u,114u,116u,117u,118u,120u,121u,122u,99u,103u,107u,115u,119u,123u,108u,109u,110u,
+    224u,225u,226u,228u,229u,230u,232u,233u,234u,240u,241u,242u,244u,245u,246u,248u,249u,250u,227u,231u,235u,243u,247u,251u,236u,237u,238u,
+    28u,29u,30u,60u,61u,62u,92u,93u,94u,156u,157u,158u,188u,189u,190u,220u,221u,222u,31u,63u,95u,159u,191u,223u,124u,125u,126u
+);
+
+const int bca_unq48[48] = int[48](
+    0,5,11,16,21,27,32,38,43,48,54,59,65,70,76,81,86,92,97,103,108,113,119,124,
+    131,136,142,147,152,158,163,169,174,179,185,190,196,201,207,212,217,223,228,234,239,244,250,255
+);
+
+const uint bca_raw48[48] = uint[48](
+    0u,16u,32u,2u,18u,34u,4u,20u,36u,6u,22u,38u,8u,24u,40u,10u,26u,42u,12u,28u,44u,14u,30u,46u,
+    47u,31u,15u,45u,29u,13u,43u,27u,11u,41u,25u,9u,39u,23u,7u,37u,21u,5u,35u,19u,3u,33u,17u,1u
+);
+
+const int bca_w4[4] = int[4](0, 21, 43, 64);
+
+const uint bca_p2[64] = uint[64](
+    0x01b90003u, 0x0118c000u, 0x003b0810u, 0x0157dbffu, 0x00900240u, 0x00f9eeffu, 0x009c008cu, 0x014f0222u,
+    0x0364ff3eu, 0x02b8ffb9u, 0x01158808u, 0x03bfcef7u, 0x01784801u, 0x00ae1348u, 0x01460070u, 0x0149cdfbu,
+    0x0206f87fu, 0x00304444u, 0x02c37eeeu, 0x02bcb001u, 0x01f00017u, 0x00de9b77u, 0x0064fec3u, 0x022208e0u,
+    0x0324eb7fu, 0x019ceee6u, 0x03b18898u, 0x0296cf1fu, 0x00a1f0ffu, 0x01a3dbf6u, 0x02fee77bu, 0x00046c00u,
+    0x03af8241u, 0x025f98a8u, 0x032b4892u, 0x03338822u, 0x024b220du, 0x00c28fecu, 0x013f5198u, 0x00021133u,
+    0x008ac01du, 0x02f2fcf8u, 0x0287aabfu, 0x03fe006cu, 0x00b72222u, 0x0386fc1fu, 0x006f277fu, 0x00f71fe9u,
+    0x0382e868u, 0x00739ceeu, 0x009e088au, 0x00a8eedbu, 0x00d33a20u, 0x017630ffu, 0x02d6817fu, 0x01e7f2eeu,
+    0x02120f8fu, 0x015b264cu, 0x004b12c0u, 0x0059100fu, 0x007dc007u, 0x02fa01b4u, 0x00c60cffu, 0x0151b376u
+);
+
+void bca_putl(inout uint w[4], uint pos, uint lim, uint n, uint v) {
+    uint end = lim < 128u ? lim : 128u;
+    if (pos >= end || n == 0u) return;
+    uint nb = (end - pos) < n ? (end - pos) : n;
+    uint val = v & ((1u << nb) - 1u);
+    uint wi = pos >> 5, sh = pos & 31u;
+    w[wi] |= val << sh;
+    if (sh + nb > 32u) w[wi + 1u] |= val >> (32u - sh);
+}
+
+void bca_rev(inout uint out_w[4], const uint tmp[4], uint n) {
+    // tmp bits [n..95] are always 0, so bitfieldReverse ORs only bits [0..n-1] into [127..128-n]
+    if (n > 0u)  out_w[3] |= bitfieldReverse(tmp[0]);
+    if (n > 32u) out_w[2] |= bitfieldReverse(tmp[1]);
+    if (n > 64u) out_w[1] |= bitfieldReverse(tmp[2]);
+}
+
+uint bca_ise_trit(inout uint dst_w[4], uint pos, const uint vals[32], uint n, uint nb) {
+    uint total = n * nb + (n * 8u + 4u) / 5u, lim = pos + total, p = pos, mask = (1u << nb) - 1u;
+    for (uint g = 0u; g < n; g += 5u) {
+        uint m[5], t[5];
+        for (uint k = 0u; k < 5u; k++) {
+            uint v = (g + k < n) ? vals[g + k] : 0u;
+            m[k] = v & mask;
+            t[k] = v >> nb;
+        }
+        uint T = bca_trit_enc[t[0] + 3u * t[1] + 9u * t[2] + 27u * t[3] + 81u * t[4]];
+        bca_putl(dst_w, p, lim, nb, m[0]); p += nb;
+        bca_putl(dst_w, p, lim, 2u, T & 3u); p += 2u;
+        bca_putl(dst_w, p, lim, nb, m[1]); p += nb;
+        bca_putl(dst_w, p, lim, 2u, (T >> 2) & 3u); p += 2u;
+        bca_putl(dst_w, p, lim, nb, m[2]); p += nb;
+        bca_putl(dst_w, p, lim, 1u, (T >> 4) & 1u); p += 1u;
+        bca_putl(dst_w, p, lim, nb, m[3]); p += nb;
+        bca_putl(dst_w, p, lim, 2u, (T >> 5) & 3u); p += 2u;
+        bca_putl(dst_w, p, lim, nb, m[4]); p += nb;
+        bca_putl(dst_w, p, lim, 1u, (T >> 7) & 1u); p += 1u;
+    }
+    return total;
+}
+
+void bca_col(uint c0, uint c1, uint three, out int ref[16]) {
+    int r0 = int((c0 >> 11) & 31u), g0 = int((c0 >> 5) & 63u), b0 = int(c0 & 31u);
+    int r1 = int((c1 >> 11) & 31u), g1 = int((c1 >> 5) & 63u), b1 = int(c1 & 31u);
+    ref[0] = (r0 * 527 + 23) >> 6; ref[1] = (g0 * 259 + 33) >> 6; ref[2] = (b0 * 527 + 23) >> 6; ref[3] = 255;
+    ref[4] = (r1 * 527 + 23) >> 6; ref[5] = (g1 * 259 + 33) >> 6; ref[6] = (b1 * 527 + 23) >> 6; ref[7] = 255;
+    if (three == 0u) {
+        ref[8]  = ((2 * r0 + r1) * 351 + 61) >> 7; ref[9]  = ((2 * g0 + g1) * 2763 + 1039) >> 11; ref[10] = ((2 * b0 + b1) * 351 + 61) >> 7; ref[11] = 255;
+        ref[12] = ((r0 + r1 * 2) * 351 + 61) >> 7; ref[13] = ((g0 + g1 * 2) * 2763 + 1039) >> 11; ref[14] = ((b0 + b1 * 2) * 351 + 61) >> 7; ref[15] = 255;
+    } else {
+        ref[8]  = ((r0 + r1) * 1053 + 125) >> 8; ref[9]  = ((g0 + g1) * 4145 + 1019) >> 11; ref[10] = ((b0 + b1) * 1053 + 125) >> 8; ref[11] = 255;
+        ref[12] = 0; ref[13] = 0; ref[14] = 0; ref[15] = 0;
+    }
+}
+
+int bca_lerp(int e0, int e1, int w) {
+    return (((e0 * (64 - w) + e1 * w) * 257 + 32) >> 6) >> 8;
+}
+
+int bca_near48(int x) {
+    int best = 0, bd = 1 << 20;
+    [[dont_unroll]] for (int i = 0; i < 48; i++) {
+        int d = bca_unq48[i] - x;
+        d = d < 0 ? -d : d;
+        if (d < bd) { bd = d; best = i; }
+    }
+    return best;
+}
+
+// Exact 32-bit uvec2 equivalent of clamp(((pos_a * pos_b - neg_a * neg_b) * 64 + det / 2) / det, 0, 255)
+int bca_solve_ep(uint pos_a, uint pos_b, uint neg_a, uint neg_b, uint det) {
+    uint p_hi, p_lo, m_hi, m_lo;
+    umulExtended(pos_a, pos_b, p_hi, p_lo);
+    umulExtended(neg_a, neg_b, m_hi, m_lo);
+    p_hi = (p_hi << 6) | (p_lo >> 26); p_lo <<= 6;
+    m_hi = (m_hi << 6) | (m_lo >> 26); m_lo <<= 6;
+    uint c = 0u;
+    p_lo = uaddCarry(p_lo, det >> 1, c);
+    p_hi += c;
+    if (p_hi < m_hi || (p_hi == m_hi && p_lo <= m_lo)) return 0;
+    uint bw = 0u;
+    uint n_lo = usubBorrow(p_lo, m_lo, bw);
+    uint n_hi = p_hi - m_hi - bw;
+    uint q = 0u;
+    for (int b = 7; b >= 0; b--) {
+        uint cand = q | (1u << uint(b));
+        uint q_hi, q_lo;
+        umulExtended(cand, det, q_hi, q_lo);
+        if (q_hi < n_hi || (q_hi == n_hi && q_lo <= n_lo)) q = cand;
+    }
+    return int(q);
+}
+
+void bca_fit48(const int vals[16], const int wt[16], out int q0, out int q1) {
+    uint saa = 0u, sab = 0u, sbb = 0u, sac = 0u, sbc = 0u;
+    int sum = 0;
+    for (uint i = 0u; i < 16u; i++) {
+        uint a = uint(64 - wt[i]), b = uint(wt[i]), c = uint(vals[i]);
+        saa += a * a; sab += a * b; sbb += b * b; sac += a * c; sbc += b * c;
+        sum += vals[i];
+    }
+    // saa + sbb <= 65536 => 0 <= saa * sbb <= 2^30 (fits in 32-bit uint/int)
+    uint det = saa * sbb - sab * sab;
+    int e0, e1;
+    if (det == 0u) {
+        e0 = (sum + 8) >> 4;
+        e1 = e0;
+    } else {
+        e0 = bca_solve_ep(sac, sbb, sbc, sab, det);
+        e1 = bca_solve_ep(saa, sbc, sab, sac, det);
+    }
+    int c0 = bca_near48(e0), c1 = bca_near48(e1), best = 1 << 30, b0 = c0, b1 = c1;
+    [[dont_unroll]] for (int d0 = -1; d0 <= 1; d0++) [[dont_unroll]] for (int d1 = -1; d1 <= 1; d1++) {
+        int i0 = c0 + d0, i1 = c1 + d1;
+        if (i0 < 0 || i0 > 47 || i1 < 0 || i1 > 47) continue;
+        int err = 0;
+        for (uint i = 0u; i < 16u; i++) {
+            int d = bca_lerp(bca_unq48[i0], bca_unq48[i1], wt[i]) - vals[i];
+            err += d * d;
+        }
+        if (err < best) { best = err; b0 = i0; b1 = i1; }
+    }
+    q0 = b0; q1 = b1;
+}
+
+int bca_near7(int x) {
+    int q = x >> 1, best = q, bd = 1 << 20;
+    for (int c = q; c <= q + 1 && c < 128; c++) {
+        int u = (c << 1) | (c >> 6), d = u - x;
+        d = d < 0 ? -d : d;
+        if (d < bd) { bd = d; best = c; }
+    }
+    return best;
+}
+
+int bca_near6(int x) {
+    int q = x >> 2, best = q, bd = 1 << 20;
+    for (int k = 0; k < 3; k++) {
+        int c = q - 1 + k;
+        if (c < 0 || c > 63) continue;
+        int u = (c << 2) | (c >> 4), d = u - x;
+        d = d < 0 ? -d : d;
+        if (d < bd) { bd = d; best = c; }
+    }
+    return best;
+}
+
+uint bca_transcode(const uint bc[4], uint kind, out uint out_w[4]) {
+    out_w[0] = 0u; out_w[1] = 0u; out_w[2] = 0u; out_w[3] = 0u;
+    uint is_bc1 = (kind == 1u || kind == 4u) ? 1u : 0u;
+    uint co = (is_bc1 != 0u) ? 0u : 2u, c0 = bc[co] & 0xffffu, c1 = bc[co] >> 16, ix = bc[co + 1u];
+    uint three = (is_bc1 != 0u && c0 <= c1) ? 1u : 0u;
+    int ref[16];
+    bca_col(c0, c1, three, ref);
+    if (kind == 4u && three != 0u) ref[15] = 255;
+    int ci[16], px[16][4], al[16];
+    for (uint i = 0u; i < 16u; i++) {
+        ci[i] = int((ix >> (2u * i)) & 3u);
+        for (uint c = 0u; c < 4u; c++) px[i][c] = ref[ci[i] * 4 + int(c)];
+    }
+    if (kind == 2u) {
+        for (uint i = 0u; i < 16u; i++) al[i] = int((bc[i >> 3] >> ((i & 7u) * 4u)) & 15u) * 17;
+    } else if (kind == 3u) {
+        int a0 = int(bc[0] & 255u), a1 = int((bc[0] >> 8) & 255u), at[8];
+        at[0] = a0; at[1] = a1;
+        if (a0 > a1) {
+            for (int k = 1; k < 7; k++) at[k + 1] = ((7 - k) * a0 + k * a1) / 7;
+        } else {
+            for (int k = 1; k < 5; k++) at[k + 1] = ((5 - k) * a0 + k * a1) / 5;
+            at[6] = 0; at[7] = 255;
+        }
+        for (uint i = 0u; i < 16u; i++) {
+            uint p = 16u + 3u * i, k;
+            if (p + 3u <= 32u) k = (bc[0] >> p) & 7u;
+            else if (p >= 32u) k = (bc[1] >> (p - 32u)) & 7u;
+            else k = ((bc[0] >> p) | (bc[1] << (32u - p))) & 7u;
+            al[i] = at[k];
+        }
+    } else {
+        for (uint i = 0u; i < 16u; i++) al[i] = px[i][3];
+    }
+    if (is_bc1 == 0u) {
+        for (uint i = 0u; i < 16u; i++) px[i][3] = al[i];
+    }
+
+    uint same = 1u;
+    for (uint i = 1u; i < 16u; i++) for (uint c = 0u; c < 4u; c++) if (px[i][c] != px[0][c]) same = 0u;
+    if (same != 0u) {
+        out_w[0] = 0xFFFFFDFCu; out_w[1] = 0xFFFFFFFFu;
+        out_w[2] = uint(px[0][0] * 257) | (uint(px[0][1] * 257) << 16);
+        out_w[3] = uint(px[0][2] * 257) | (uint(px[0][3] * 257) << 16);
+        return BCA_L0_SOLID;
+    }
+
+    uint auni = 1u;
+    for (uint i = 1u; i < 16u; i++) if (al[i] != al[0]) auni = 0u;
+    uint wmap[4] = uint[4](0u, 3u, 1u, 2u);
+
+    if (three == 0u && (is_bc1 != 0u || auni != 0u)) {
+        int e0[4], e1[4]; uint w[16];
+        for (uint c = 0u; c < 3u; c++) { e0[c] = ref[c]; e1[c] = ref[4u + c]; }
+        e0[3] = al[0]; e1[3] = al[0];
+        for (uint i = 0u; i < 16u; i++) w[i] = wmap[ci[i]];
+        uint sw = 0u;
+        if (e1[0] + e1[1] + e1[2] < e0[0] + e0[1] + e0[2]) {
+            for (uint c = 0u; c < 4u; c++) { int t = e0[c]; e0[c] = e1[c]; e1[c] = t; }
+            for (uint i = 0u; i < 16u; i++) w[i] = 3u - w[i];
+            sw = BCA_SWAPPED;
+        }
+        uint rgba = (is_bc1 == 0u && al[0] != 255) ? 1u : 0u;
+        uint tmp[4] = uint[4](0u, 0u, 0u, 0u);
+        bca_putl(out_w, 0u, 128u, 11u, 0x42u);
+        bca_putl(out_w, 13u, 128u, 4u, (rgba != 0u) ? 12u : 8u);
+        uint pos = 17u;
+        for (uint c = 0u; c < ((rgba != 0u) ? 4u : 3u); c++) {
+            bca_putl(out_w, pos, 128u, 8u, uint(e0[c])); pos += 8u;
+            bca_putl(out_w, pos, 128u, 8u, uint(e1[c])); pos += 8u;
+        }
+        for (uint i = 0u; i < 16u; i++) bca_putl(tmp, 2u * i, 128u, 2u, w[i]);
+        bca_rev(out_w, tmp, 32u);
+        return ((rgba != 0u) ? BCA_L1B_RGBA_UNIFORM : BCA_L1A_RGB) | sw;
+    }
+
+    if (three != 0u && kind == 1u) {
+        int q0[3], q1[3], u0[3], u1[3];
+        for (uint c = 0u; c < 3u; c++) {
+            q0[c] = bca_near7(ref[c]); q1[c] = bca_near7(ref[4u + c]);
+            u0[c] = (q0[c] << 1) | (q0[c] >> 6); u1[c] = (q1[c] << 1) | (q1[c] >> 6);
+        }
+        uint dark = (u0[0] + u0[1] + u0[2] <= u1[0] + u1[1] + u1[2]) ? 0u : 2u;
+        uint wc[16], wa[16];
+        for (uint i = 0u; i < 16u; i++) {
+            uint k = uint(ci[i]);
+            wc[i] = k == 0u ? 0u : (k == 1u ? 2u : (k == 2u ? 1u : dark));
+            wa[i] = k == 3u ? 0u : 2u;
+        }
+        int a0 = 0, a1 = 127;
+        uint sw = 0u;
+        if (u1[0] + u1[1] + u1[2] < u0[0] + u0[1] + u0[2]) {
+            sw = BCA_SWAPPED;
+            for (uint c = 0u; c < 3u; c++) { int t = q0[c]; q0[c] = q1[c]; q1[c] = t; }
+            int t = a0; a0 = a1; a1 = t;
+            for (uint i = 0u; i < 16u; i++) { wc[i] = 2u - wc[i]; wa[i] = 2u - wa[i]; }
+        }
+        uint ev[8], wv[32], tmp[4] = uint[4](0u, 0u, 0u, 0u);
+        for (uint c = 0u; c < 3u; c++) { ev[2u * c] = uint(q0[c]); ev[2u * c + 1u] = uint(q1[c]); }
+        ev[6] = uint(a0); ev[7] = uint(a1);
+        bca_putl(out_w, 0u, 128u, 11u, 0x451u); bca_putl(out_w, 13u, 128u, 4u, 12u);
+        for (uint i = 0u; i < 8u; i++) bca_putl(out_w, 17u + 7u * i, 128u, 7u, ev[i]);
+        for (uint i = 0u; i < 16u; i++) { wv[2u * i] = wc[i]; wv[2u * i + 1u] = wa[i]; }
+        uint nbits = bca_ise_trit(tmp, 0u, wv, 32u, 0u);
+        bca_rev(out_w, tmp, nbits);
+        bca_putl(out_w, 128u - nbits - 2u, 128u, 2u, 3u);
+        return BCA_L2_BC1_PUNCH | sw;
+    }
+
+    if (three != 0u) {
+        uint m[4] = uint[4](0u, 0u, 0u, 0u), cnt[4] = uint[4](0u, 0u, 0u, 0u);
+        for (uint i = 0u; i < 16u; i++) { uint k = uint(ci[i]); m[k] |= 1u << i; cnt[k]++; }
+        uint nk = (cnt[0] != 0u ? 1u : 0u) + (cnt[1] != 0u ? 1u : 0u) + (cnt[2] != 0u ? 1u : 0u);
+        if (cnt[3] == 0u || c0 == c1 || nk <= 1u) {
+            int e0[3], e1[3];
+            uint wv[32]; for (uint i = 0u; i < 32u; i++) wv[i] = 0u;
+            uint tmp[4] = uint[4](0u, 0u, 0u, 0u), sw = 0u;
+            if (cnt[3] == 0u) {
+                for (uint c = 0u; c < 3u; c++) { e0[c] = ref[c]; e1[c] = ref[4u + c]; }
+                for (uint i = 0u; i < 16u; i++) { uint k = uint(ci[i]); wv[i] = k == 0u ? 0u : (k == 1u ? 2u : 1u); }
+                if (e1[0] + e1[1] + e1[2] < e0[0] + e0[1] + e0[2]) {
+                    for (uint c = 0u; c < 3u; c++) { int t = e0[c]; e0[c] = e1[c]; e1[c] = t; }
+                    for (uint i = 0u; i < 16u; i++) wv[i] = 2u - wv[i];
+                    sw = BCA_SWAPPED;
+                }
+            } else {
+                uint pk = cnt[0] != 0u ? 0u : (cnt[1] != 0u ? 1u : 2u);
+                for (uint c = 0u; c < 3u; c++) { e0[c] = 0; e1[c] = ref[4u * pk + c]; }
+                for (uint i = 0u; i < 16u; i++) wv[i] = ci[i] == 3 ? 0u : 2u;
+            }
+            bca_putl(out_w, 0u, 128u, 11u, 0x051u); bca_putl(out_w, 13u, 128u, 4u, 8u);
+            for (uint c = 0u; c < 3u; c++) {
+                bca_putl(out_w, 17u + 16u * c, 128u, 8u, uint(e0[c]));
+                bca_putl(out_w, 25u + 16u * c, 128u, 8u, uint(e1[c]));
+            }
+            uint nbits = bca_ise_trit(tmp, 0u, wv, 16u, 0u);
+            bca_rev(out_w, tmp, nbits);
+            return BCA_L4_BC1_RGB3 | sw;
+        }
+
+        uint m01 = m[0] | m[1], m02 = m[0] | m[2], m12 = m[1] | m[2];
+        [[dont_unroll]] for (uint idx = 0u; idx < 64u; idx++) {
+            uint entry = bca_p2[idx], seed = entry >> 16, mask1 = entry & 0xffffu;
+            for (uint inv = 0u; inv < 2u; inv++) {
+                uint bm = (inv != 0u) ? ((~mask1) & 0xffffu) : mask1;
+                if ((bm & m[3]) != m[3]) continue;
+                uint sp = bm & (~m[3] & 0xffffu);
+                if ((sp & m12) != 0u && (sp & m02) != 0u && (sp & m01) != 0u) continue;
+                int qC0[3] = int[3](bca_near6(ref[0]), bca_near6(ref[1]), bca_near6(ref[2]));
+                int qC1[3] = int[3](bca_near6(ref[4]), bca_near6(ref[5]), bca_near6(ref[6]));
+                int uC0 = ((qC0[0] << 2) | (qC0[0] >> 4)) + ((qC0[1] << 2) | (qC0[1] >> 4)) + ((qC0[2] << 2) | (qC0[2] >> 4));
+                int uC1 = ((qC1[0] << 2) | (qC1[0] >> 4)) + ((qC1[1] << 2) | (qC1[1] >> 4)) + ((qC1[2] << 2) | (qC1[2] >> 4));
+                uint sw = 0u;
+                if (uC1 < uC0) {
+                    for (uint c = 0u; c < 3u; c++) { int t = qC0[c]; qC0[c] = qC1[c]; qC1[c] = t; }
+                    sw = BCA_SWAPPED;
+                }
+                int qA1[3] = int[3](0, 0, 0);
+                if (sp != 0u) {
+                    uint pk = (sp & m[0]) != 0u ? 0u : ((sp & m[1]) != 0u ? 1u : 2u);
+                    for (uint c = 0u; c < 3u; c++) qA1[c] = bca_near6(ref[4u * pk + c]);
+                }
+                uint ev[12], wv[32]; for (uint i = 0u; i < 32u; i++) wv[i] = 0u;
+                uint tmp[4] = uint[4](0u, 0u, 0u, 0u);
+                uint blk_off = (inv != 0u) ? 0u : 6u, col_off = (inv != 0u) ? 6u : 0u;
+                for (uint c = 0u; c < 3u; c++) {
+                    ev[blk_off + 2u * c] = 0u; ev[blk_off + 2u * c + 1u] = uint(qA1[c]);
+                    ev[col_off + 2u * c] = uint(qC0[c]); ev[col_off + 2u * c + 1u] = uint(qC1[c]);
+                }
+                for (uint i = 0u; i < 16u; i++) {
+                    uint k = uint(ci[i]);
+                    if (((bm >> i) & 1u) != 0u) wv[i] = k == 3u ? 0u : 2u;
+                    else { uint cw = k == 0u ? 0u : (k == 1u ? 2u : 1u); wv[i] = (sw != 0u) ? (2u - cw) : cw; }
+                }
+                bca_putl(out_w, 0u, 128u, 11u, 0x051u); bca_putl(out_w, 11u, 128u, 2u, 1u);
+                bca_putl(out_w, 13u, 128u, 10u, seed); bca_putl(out_w, 23u, 128u, 6u, 8u << 2);
+                for (uint j = 0u; j < 12u; j++) bca_putl(out_w, 29u + 6u * j, 128u, 6u, ev[j]);
+                uint nbits = bca_ise_trit(tmp, 0u, wv, 16u, 0u);
+                bca_rev(out_w, tmp, nbits);
+                return BCA_L4_BC1_RGB3 | sw;
+            }
+        }
+
+        int dp_score = 1 << 30, dp_e1[3] = int[3](0, 0, 0);
+        uint dp_ccs = 0u, dp_w0[4] = uint[4](0u, 0u, 0u, 0u), dp_w1[4] = uint[4](0u, 0u, 0u, 0u);
+        [[dont_unroll]] for (uint ccs = 0u; ccs < 3u; ccs++) {
+            int e1[3] = int[3](ref[0] > ref[4] ? ref[0] : ref[4], ref[1] > ref[5] ? ref[1] : ref[5], ref[2] > ref[6] ? ref[2] : ref[6]);
+            uint wk0[4] = uint[4](0u, 0u, 0u, 0u), wk1[4] = uint[4](0u, 0u, 0u, 0u);
+            for (uint it = 0u; it < 2u; it++) {
+                for (uint k = 0u; k < 3u; k++) {
+                    int be0 = 1 << 30, be1 = 1 << 30; uint bw0 = 0u, bw1 = 0u;
+                    for (uint wi = 0u; wi < 3u; wi++) {
+                        int w = int(wi * 32u), mx0 = 0, se0 = 0;
+                        for (uint ch = 0u; ch < 3u; ch++) if (ch != ccs) {
+                            int d = bca_lerp(0, e1[ch], w) - ref[4u * k + ch];
+                            int ad = d < 0 ? -d : d; if (ad > mx0) mx0 = ad; se0 += d * d;
+                        }
+                        int sc0 = mx0 * 64 + se0;
+                        if (sc0 < be0) { be0 = sc0; bw0 = wi; }
+                        int d1 = bca_lerp(0, e1[ccs], w) - ref[4u * k + ccs];
+                        if (d1 * d1 < be1) { be1 = d1 * d1; bw1 = wi; }
+                    }
+                    wk0[k] = bw0; wk1[k] = bw1;
+                }
+                if (it == 0u) {
+                    for (uint ch = 0u; ch < 3u; ch++) {
+                        int num = 0, den = 0;
+                        for (uint k = 0u; k < 3u; k++) if (cnt[k] != 0u) {
+                            int w = int((ch == ccs ? wk1[k] : wk0[k]) * 32u);
+                            num += int(cnt[k]) * w * ref[4u * k + ch] * 64;
+                            den += int(cnt[k]) * w * w;
+                        }
+                        if (den > 0) { int v = (num + den / 2) / den; e1[ch] = v < 0 ? 0 : (v > 255 ? 255 : v); }
+                    }
+                }
+            }
+            int se = 0, mx = 0;
+            for (uint k = 0u; k < 3u; k++) {
+                if (cnt[k] == 0u) continue;
+                for (uint ch = 0u; ch < 3u; ch++) {
+                    int d = bca_lerp(0, e1[ch], int((ch == ccs ? wk1[k] : wk0[k]) * 32u)) - ref[4u * k + ch];
+                    int ad = d < 0 ? -d : d; if (ad > mx) mx = ad;
+                    se += int(cnt[k]) * d * d;
+                }
+            }
+            int score = mx * 128 + se;
+            if (score < dp_score) {
+                dp_score = score; dp_ccs = ccs;
+                for (uint c = 0u; c < 3u; c++) dp_e1[c] = e1[c];
+                for (uint k = 0u; k < 4u; k++) { dp_w0[k] = wk0[k]; dp_w1[k] = wk1[k]; }
+            }
+        }
+        uint wv[32], tmp[4] = uint[4](0u, 0u, 0u, 0u);
+        bca_putl(out_w, 0u, 128u, 11u, 0x451u); bca_putl(out_w, 13u, 128u, 4u, 8u);
+        for (uint c = 0u; c < 3u; c++) {
+            bca_putl(out_w, 17u + 16u * c, 128u, 8u, 0u);
+            bca_putl(out_w, 25u + 16u * c, 128u, 8u, uint(dp_e1[c]));
+        }
+        for (uint i = 0u; i < 16u; i++) {
+            uint k = uint(ci[i]);
+            wv[2u * i] = k == 3u ? 0u : dp_w0[k];
+            wv[2u * i + 1u] = k == 3u ? 0u : dp_w1[k];
+        }
+        uint nbits = bca_ise_trit(tmp, 0u, wv, 32u, 0u);
+        bca_rev(out_w, tmp, nbits);
+        bca_putl(out_w, 128u - nbits - 2u, 128u, 2u, dp_ccs);
+        return BCA_L4_BC1_RGB3;
+    }
+
+    int cw[16], vals[16], q0[4], q1[4];
+    uint wc[16], wa[16], sw = 0u;
+    for (uint i = 0u; i < 16u; i++) { wc[i] = wmap[ci[i]]; cw[i] = bca_w4[wc[i]]; }
+    [[dont_unroll]] for (uint c = 0u; c < 3u; c++) {
+        for (uint i = 0u; i < 16u; i++) vals[i] = px[i][c];
+        bca_fit48(vals, cw, q0[c], q1[c]);
+    }
+    {
+        int lo = 255, hi = 0, aw[16];
+        for (uint i = 0u; i < 16u; i++) { lo = al[i] < lo ? al[i] : lo; hi = al[i] > hi ? al[i] : hi; }
+        int a0 = bca_near48(lo), a1 = bca_near48(hi);
+        [[dont_unroll]] for (uint it = 0u; it < 3u; it++) {
+            for (uint i = 0u; i < 16u; i++) {
+                int bk = 0, bd = 1 << 20;
+                for (int k = 0; k < 4; k++) {
+                    int d = bca_lerp(bca_unq48[a0], bca_unq48[a1], bca_w4[k]) - al[i];
+                    d = d < 0 ? -d : d;
+                    if (d < bd) { bd = d; bk = k; }
+                }
+                wa[i] = uint(bk); aw[i] = bca_w4[bk];
+            }
+            if (it < 2u) bca_fit48(al, aw, a0, a1);
+        }
+        q0[3] = a0; q1[3] = a1;
+    }
+    {
+        int s0 = bca_unq48[q0[0]] + bca_unq48[q0[1]] + bca_unq48[q0[2]];
+        int s1 = bca_unq48[q1[0]] + bca_unq48[q1[1]] + bca_unq48[q1[2]];
+        if (s1 < s0) {
+            sw = BCA_SWAPPED;
+            for (uint c = 0u; c < 4u; c++) { int t = q0[c]; q0[c] = q1[c]; q1[c] = t; }
+            for (uint i = 0u; i < 16u; i++) { wc[i] = 3u - wc[i]; wa[i] = 3u - wa[i]; }
+        }
+    }
+    {
+        uint ev[32]; for (uint i = 0u; i < 32u; i++) ev[i] = 0u;
+        uint tmp[4] = uint[4](0u, 0u, 0u, 0u);
+        for (uint c = 0u; c < 4u; c++) { ev[2u * c] = bca_raw48[q0[c]]; ev[2u * c + 1u] = bca_raw48[q1[c]]; }
+        bca_putl(out_w, 0u, 128u, 11u, 0x442u); bca_putl(out_w, 13u, 128u, 4u, 12u);
+        bca_ise_trit(out_w, 17u, ev, 8u, 4u);
+        for (uint i = 0u; i < 16u; i++) {
+            bca_putl(tmp, 4u * i, 128u, 2u, wc[i]);
+            bca_putl(tmp, 4u * i + 2u, 128u, 2u, wa[i]);
+        }
+        bca_rev(out_w, tmp, 64u);
+        bca_putl(out_w, 128u - 64u - 2u, 128u, 2u, 3u);
+        return BCA_L3_ALPHA | sw;
+    }
+}
+
+void main() {
+    uint bx = gl_GlobalInvocationID.x, by = gl_GlobalInvocationID.y;
+    if (bx >= pc.bw || by >= pc.bh) return;
+    uint out_idx = (by * pc.bw + bx) * 4u;
+    if (pc.kind == 0u) {
+        dst.w[out_idx] = 0xFFFFFDFCu;
+        dst.w[out_idx + 1u] = 0xFFFFFFFFu;
+        dst.w[out_idx + 2u] = 0u;
+        dst.w[out_idx + 3u] = 0u;
+        return;
+    }
+    bool is_bc1 = (pc.kind == 1u || pc.kind == 4u);
+    uint in_idx = by * pc.src_stride_w + bx * (is_bc1 ? 2u : 4u);
+    uint bc[4];
+    bc[0] = src.w[in_idx];
+    bc[1] = src.w[in_idx + 1u];
+    bc[2] = is_bc1 ? 0u : src.w[in_idx + 2u];
+    bc[3] = is_bc1 ? 0u : src.w[in_idx + 3u];
+    uint out_w[4];
+    bca_transcode(bc, pc.kind, out_w);
+    dst.w[out_idx] = out_w[0];
+    dst.w[out_idx + 1u] = out_w[1];
+    dst.w[out_idx + 2u] = out_w[2];
+    dst.w[out_idx + 3u] = out_w[3];
+}

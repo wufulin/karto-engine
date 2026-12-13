@@ -2063,8 +2063,8 @@ static void ds_chunk_done(chunk *c);
 static void draw_chunk_reset(chunk *c) {
     for (int i = 0; i < c->nar; i++) c->ar[i].used = 0; c->ar_cur = 0;
     if (ds_recycle()) ds_chunk_done(c);
-    else { for (int i = 0; i < c->ndp; i++) vkResetDescriptorPool(g_vk.dev, c->dp[i], 0); c->dp_cur = 0; c->ndsc = 0; c->nbcd = 0; c->nups = 0; }   // the reset freed the copies' and decodes' sets too
-    c->dsc_used = 0; c->bcd_used = 0; c->ups_used = 0;   // the depth-stencil copies' sets (gfx_vk_dscopy.inc), the BC decodes' (gfx_vk_bcdec.inc) and the upscaler's (gfx_vk_upsq.inc), free again
+    else { for (int i = 0; i < c->ndp; i++) vkResetDescriptorPool(g_vk.dev, c->dp[i], 0); c->dp_cur = 0; c->ndsc = 0; c->nbcd = 0; c->nbca = 0; c->nups = 0; }   // the reset freed the copies' and decodes' sets too
+    c->dsc_used = 0; c->bcd_used = 0; c->bca_used = 0; c->ups_used = 0;   // the depth-stencil copies' sets (gfx_vk_dscopy.inc), the BC decodes' (gfx_vk_bcdec.inc), BC->ASTC's (gfx_vk_bc2astc.inc) and the upscaler's (gfx_vk_upsq.inc), free again
     for (int i = 0; i < c->nbv; i++) vkDestroyBufferView(g_vk.dev, c->bv[i], NULL); c->nbv = 0; c->ntbv = 0;
 }
 
@@ -3117,7 +3117,7 @@ static void ds_chunk_done(chunk *c) {
     if (c->nds <= g_ds_cap) return;
     for (int i = 0; i < c->ndp; i++) vkResetDescriptorPool(g_vk.dev, c->dp[i], 0);
     for (int i = 0; i < c->ndl; i++) c->dl[i]->n = 0;
-    c->dp_cur = 0; c->ndl = 0; c->nds = 0; atomic_fetch_add(&g_ds_resets, 1);
+    c->dp_cur = 0; c->ndl = 0; c->nds = 0; c->ndsc = 0; c->nbcd = 0; c->nbca = 0; c->nups = 0; atomic_fetch_add(&g_ds_resets, 1);
 }
 static const uint8_t c_bases[6] = {0x11, 0x51, 0x41, 0x67, 0x77, 0x31};   // c0 storage-buffer address table per NVN stage (×0x10): vertex 0x110, fragment 0x510, geometry 0x410, compute 0x310, NVN2 task 0x670 and mesh 0x770 (dmsh_abi.h)
 // The driver banks of a stage, made from the bound state: c0 (storage buffer addresses, base instance at 0x644) and c2 (texture, image and sampler handles)
@@ -3647,7 +3647,7 @@ static VkFormat view_format(const vtex *v, const view_t *vv) {
     VkFormat f = vk_of_mtl(m);
     // a BC image decoded on the CPU (vt_create) holds the decoder's texels: a BC view of it is read as what that view's format decodes to, so a view in the image's own
     // BC format is the image itself and its sRGB twin is the decoded format's twin
-    if (v->conv && f >= VK_FORMAT_BC1_RGB_UNORM_BLOCK && f <= VK_FORMAT_BC7_SRGB_BLOCK) { int c, px; f = bc_target(f, &c, &px); }
+    if (v->conv && f >= VK_FORMAT_BC1_RGB_UNORM_BLOCK && f <= VK_FORMAT_BC7_SRGB_BLOCK) f = bca_view_format(v, f);
     if (v->conv == CONV_U16H || v->conv == CONV_S16H) { int c, px; VkFormat h = n16_twin(f, &c, &px); if (h) f = h; }   // a 16-bit normalized view of an image made as halves
     if (!f || f == v->fmt) return VK_FORMAT_UNDEFINED;
     if (v->mutable_ && f == srgb_twin(v->fmt)) return f;   // the image's sRGB / UNORM twin, block formats too (which fmt_bytes doesn't size): vt_create lists it
