@@ -64,6 +64,7 @@
 #include "rec_desc.h"   // a descriptor set's writes packed for the recorder (gfx_vk_rec.inc R_UPDDS)
 #include "rc_pend.h"   // the counter reports replayed last, by address (rc_note, rc_value)
 #include "sb_reuse.h"   // a read-only storage buffer's copy bound again while its pages are unwritten (gfx_vk_sbcopy.inc)
+#include "sblen.h"   // bounded storage buffer length table (DMSH_SBLEN_BANK, c27; gfx_vk_draw.inc stage_set)
 #include "ub_stable.h"   // a game uniform buffer bound in place once its pages have gone unwritten for a while (gfx_vk_gmem_inplace.inc ub_inplace)
 #include "apipe_rule.h"   // which draws are left out while their new pipeline builds in the background (gfx_vk_draw.inc apipe_ok)
 #include "wb_promote.h"   // whether a read of a draw's pending storage buffer write takes its copy on the GPU after a barrier (gfx_vk_draw.inc wb_promote)
@@ -114,33 +115,6 @@ static uint64_t g_dr_passes, g_dr_clr_merged, g_dr_clr_flushed;
 static int g_push_desc; static uint32_t g_max_push_desc;   // VK_KHR_push_descriptor enabled (E2 P2.1; DM_VK_PUSH_DESC=0: off)
 static PFN_vkCmdPushDescriptorSetKHR g_push_desc_fn;
 static uint64_t g_pd_calls;
-// VK_EXT_extended_dynamic_state{,2,3} (E2 P3.1; DM_VK_EDS=0: off)
-static int g_eds1, g_eds2, g_eds2_logicop, g_eds_topo_unr;
-static int g_eds3_dclamp, g_eds3_polymode, g_eds3_a2c, g_eds3_logicop_en, g_eds3_cben, g_eds3_cbeq, g_eds3_cwm;
-static PFN_vkCmdSetCullModeEXT g_eds_cull;
-static PFN_vkCmdSetFrontFaceEXT g_eds_front;
-static PFN_vkCmdSetPrimitiveTopologyEXT g_eds_topo;
-static PFN_vkCmdSetDepthTestEnableEXT g_eds_dt;
-static PFN_vkCmdSetDepthWriteEnableEXT g_eds_dw;
-static PFN_vkCmdSetDepthCompareOpEXT g_eds_df;
-static PFN_vkCmdSetStencilTestEnableEXT g_eds_st;
-static PFN_vkCmdSetStencilOpEXT g_eds_sop;
-static PFN_vkCmdSetDepthBiasEnableEXT g_eds_dben;
-static PFN_vkCmdSetPrimitiveRestartEnableEXT g_eds_restart;
-static PFN_vkCmdSetLogicOpEXT g_eds_logicop;
-#ifdef VK_EXT_extended_dynamic_state3
-static PFN_vkCmdSetDepthClampEnableEXT g_eds_dclamp;
-static PFN_vkCmdSetPolygonModeEXT g_eds_polymode;
-static PFN_vkCmdSetAlphaToCoverageEnableEXT g_eds_a2c;
-static PFN_vkCmdSetLogicOpEnableEXT g_eds_logicop_en;
-static PFN_vkCmdSetColorBlendEnableEXT g_eds_cben;
-static PFN_vkCmdSetColorBlendEquationEXT g_eds_cbeq;
-static PFN_vkCmdSetColorWriteMaskEXT g_eds_cwm;
-#endif
-static uint64_t g_eds_calls;
-// VK_EXT_graphics_pipeline_library (E2 P3.2; DM_VK_GPL=0|1|auto, default auto: on when fastLinking!=0)
-static int g_gpl, g_gpl_fast;
-static _Atomic uint64_t g_gpl_vi_n, g_gpl_pr_n, g_gpl_fs_n, g_gpl_fo_n, g_gpl_linked, g_gpl_fallback, g_gpl_ns;
 static VkDeviceSize g_ext_host_align;   // VK_EXT_external_memory_host (zero-copy imported host pool buffers for GPU indirect draws)
 static PFN_vkGetMemoryHostPointerPropertiesEXT g_get_host_ptr_props;
 static int g_pool_texn;   // the IDs of the game's texture pools in the host table (mtl_set_tex_pool_n, hle_nvn.c): the pool set's image count (gfx_vk_pool.inc)
@@ -174,9 +148,6 @@ static int vk_failed(char *why, size_t n, const char *what, const char *call, Vk
 static int vk_try(char *why, size_t nwhy) {
     // what a try whose driver then failed may have left: values, and a feature chain into its stack
     g_sg_stages = VK_SHADER_STAGE_ALL; g_sg_size = 32; g_sg_ops = 0; g_div_first0 = 0; g_mr_feat = (VkPhysicalDeviceDeviceMemoryReportFeaturesEXT){.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEVICE_MEMORY_REPORT_FEATURES_EXT};
-    g_eds1 = g_eds2 = g_eds2_logicop = g_eds_topo_unr = 0;
-    g_eds3_dclamp = g_eds3_polymode = g_eds3_a2c = g_eds3_logicop_en = g_eds3_cben = g_eds3_cbeq = g_eds3_cwm = 0;
-    g_gpl = g_gpl_fast = 0;
     uint32_t ni = 0; vkEnumerateInstanceExtensionProperties(NULL, &ni, NULL);
     VkExtensionProperties *ie = calloc(ni ? ni : 1, sizeof *ie); vkEnumerateInstanceExtensionProperties(NULL, &ni, ie);
     const char *iext[2]; uint32_t nie = 0;
@@ -245,8 +216,8 @@ static int vk_try(char *why, size_t nwhy) {
           LOG("[vk] driver ID %d: %s, %s", (int)id, dp.driverName, dp.driverInfo); }
       g_driver_id = (int)id;
       g_qcom_driver = id ? id == VK_DRIVER_ID_QUALCOMM_PROPRIETARY : g_vk.props.vendorID == 0x5143 && (g_vk.props.driverVersion & 0x80000000u); }
-    const char *dext[40]; uint32_t nde = 0;   // every extension below at once: swapchain, divisor, stencil export, format list, memory report, host query reset, device fault, descriptor indexing, robustness2,
-                                              // shader module identifier, pipeline creation cache control, display timing, dynamic rendering, push descriptor, EDS1/2/3, GPL, external_memory_host, and task / mesh shaders; raw global memory takes the rest
+    const char *dext[28]; uint32_t nde = 0;   // every extension below at once: swapchain, divisor, stencil export, format list, memory report, host query reset, device fault, descriptor indexing, robustness2,
+                                              // shader module identifier, pipeline creation cache control, display timing, dynamic rendering and the three of task / mesh shaders; raw global memory's (gm_feat_take, gm_np_take) take the rest
     if (has_ext(de, nd, "VK_KHR_swapchain")) { dext[nde++] = "VK_KHR_swapchain"; g_vk.has_swapchain = 1; }
     // A DM_VK_DRIVER driver must offer what the window needs (front_android.c vk_init refuses a device without it); the system's driver goes on without, as before
     if (vk_driver_name() && ((forced = vk_driver_fail("extensions")) || !g_vk.has_surface || !g_vk.has_swapchain)) {
@@ -315,25 +286,6 @@ static int vk_try(char *why, size_t nwhy) {
               dext[nde++] = "VK_EXT_external_memory_host";
           }
       } }
-    // VK_EXT_extended_dynamic_state{,2,3} (E2 P3.1): collapse supported dynamic states out of pipe_key into vkCmdSet*EXT calls. DM_VK_EDS=0: off
-    int eds1_ext = 0, eds2_ext = 0, eds3_ext = 0;
-    { const char *e = getenv("DM_VK_EDS");
-      if (!(e && *e == '0')) {
-          eds1_ext = has_ext(de, nd, "VK_EXT_extended_dynamic_state");
-          eds2_ext = has_ext(de, nd, "VK_EXT_extended_dynamic_state2");
-#ifdef VK_EXT_extended_dynamic_state3
-          eds3_ext = has_ext(de, nd, "VK_EXT_extended_dynamic_state3");
-#endif
-      } }
-    // VK_EXT_graphics_pipeline_library (E2 P3.2): 4-part pipeline library cache & linking. DM_VK_GPL=0|1|auto (default auto: on when fastLinking!=0)
-    int gpl_mode = 2, gpl_ext = 0;   // 0=off, 1=force on, 2=auto
-    { const char *e = getenv("DM_VK_GPL");
-      if (e && *e == '0') gpl_mode = 0;
-      else if (e && *e == '1') gpl_mode = 1;
-#ifdef VK_EXT_graphics_pipeline_library
-      if (gpl_mode && has_ext(de, nd, "VK_KHR_pipeline_library") && has_ext(de, nd, "VK_EXT_graphics_pipeline_library")) gpl_ext = 1;
-#endif
-    }
     int gm = gm_want(de, nd);   // raw global memory (gfx_vk_gmem.inc): asked for only with DM_VK_RAW_GMEM=1
     int dix = has_ext(de, nd, "VK_EXT_descriptor_indexing"), gmdi = gm && (dix || VK_API_VERSION_MINOR(g_vk.props.apiVersion) >= 2 || VK_API_VERSION_MAJOR(g_vk.props.apiVersion) > 1);   // its descriptor array's features
     free(de);
@@ -361,14 +313,6 @@ static int vk_try(char *why, size_t nwhy) {
     VkPhysicalDeviceShaderModuleIdentifierFeaturesEXT smq = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MODULE_IDENTIFIER_FEATURES_EXT, .pNext = &pcq}; if (smid) qn = &smq;
     VkPhysicalDeviceDynamicRenderingFeaturesKHR drq = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES_KHR, .pNext = qn}; if (dr_want) qn = &drq;
     VkPhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesEXT druq = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_UNUSED_ATTACHMENTS_FEATURES_EXT, .pNext = qn}; if (dr_want && dr_unused_ext) qn = &druq;
-    VkPhysicalDeviceExtendedDynamicStateFeaturesEXT eds1q = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT, .pNext = qn}; if (eds1_ext) qn = &eds1q;
-    VkPhysicalDeviceExtendedDynamicState2FeaturesEXT eds2q = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_2_FEATURES_EXT, .pNext = qn}; if (eds2_ext) qn = &eds2q;
-#ifdef VK_EXT_extended_dynamic_state3
-    VkPhysicalDeviceExtendedDynamicState3FeaturesEXT eds3q = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT, .pNext = qn}; if (eds3_ext) qn = &eds3q;
-#endif
-#ifdef VK_EXT_graphics_pipeline_library
-    VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT gplq = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT, .pNext = qn}; if (gpl_ext) qn = &gplq;
-#endif
     if (gm) qn = gm_feat_query(qn);
     VkPhysicalDeviceFeatures2 f2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = qn};
     if (VK_API_VERSION_MINOR(g_vk.props.apiVersion) >= 1 || VK_API_VERSION_MAJOR(g_vk.props.apiVersion) > 1) vkGetPhysicalDeviceFeatures2(g_vk.pd, &f2);
@@ -389,46 +333,6 @@ static int vk_try(char *why, size_t nwhy) {
     dr_unused_ext = dr_want && dr_unused_ext && druq.dynamicRenderingUnusedAttachments;
     if (dr_want) dext[nde++] = "VK_KHR_dynamic_rendering";
     if (dr_unused_ext) dext[nde++] = "VK_EXT_dynamic_rendering_unused_attachments";
-    int eds1_use = eds1_ext && eds1q.extendedDynamicState;
-    int eds2_use = eds2_ext && eds2q.extendedDynamicState2;
-    int eds2_lo_use = eds2_use && eds2q.extendedDynamicState2LogicOp && want.logicOp;
-    if (eds1_use) dext[nde++] = "VK_EXT_extended_dynamic_state";
-    if (eds2_use) dext[nde++] = "VK_EXT_extended_dynamic_state2";
-    int eds3_use = 0, eds3_dclamp_u = 0, eds3_pm_u = 0, eds3_a2c_u = 0, eds3_loen_u = 0, eds3_cben_u = 0, eds3_cbeq_u = 0, eds3_cwm_u = 0, eds3_topo_unr = 0;
-#ifdef VK_EXT_extended_dynamic_state3
-    if (eds3_ext) {
-        eds3_dclamp_u = eds3q.extendedDynamicState3DepthClampEnable && want.depthClamp;
-        eds3_pm_u = eds3q.extendedDynamicState3PolygonMode && want.fillModeNonSolid;
-        eds3_a2c_u = eds3q.extendedDynamicState3AlphaToCoverageEnable != 0;
-        eds3_loen_u = eds3q.extendedDynamicState3LogicOpEnable && eds2_lo_use;
-        eds3_cben_u = eds3q.extendedDynamicState3ColorBlendEnable && eds3q.extendedDynamicState3ColorBlendEquation;
-        eds3_cbeq_u = eds3_cben_u;
-        eds3_cwm_u = eds3q.extendedDynamicState3ColorWriteMask != 0;
-        if (eds3_dclamp_u || eds3_pm_u || eds3_a2c_u || eds3_loen_u || eds3_cben_u || eds3_cwm_u) {
-            eds3_use = 1;
-            dext[nde++] = "VK_EXT_extended_dynamic_state3";
-        }
-        VkPhysicalDeviceExtendedDynamicState3PropertiesEXT eds3p = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_PROPERTIES_EXT};
-        VkPhysicalDeviceProperties2 p2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &eds3p};
-        vkGetPhysicalDeviceProperties2(g_vk.pd, &p2);
-        eds3_topo_unr = eds3p.dynamicPrimitiveTopologyUnrestricted != 0;
-    }
-#endif
-    int gpl_use = 0, gpl_fast = 0, gpl_indep = 0;
-#ifdef VK_EXT_graphics_pipeline_library
-    if (gpl_ext && gplq.graphicsPipelineLibrary) {
-        VkPhysicalDeviceGraphicsPipelineLibraryPropertiesEXT gplp = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_PROPERTIES_EXT};
-        VkPhysicalDeviceProperties2 p2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &gplp};
-        vkGetPhysicalDeviceProperties2(g_vk.pd, &p2);
-        gpl_fast = gplp.graphicsPipelineLibraryFastLinking != 0;
-        gpl_indep = gplp.graphicsPipelineLibraryIndependentInterpolationDecoration != 0;
-        if (gpl_mode == 1 || (gpl_mode == 2 && gpl_fast)) {
-            gpl_use = 1;
-            dext[nde++] = "VK_KHR_pipeline_library";
-            dext[nde++] = "VK_EXT_graphics_pipeline_library";
-        }
-    }
-#endif
     if (gm) gm = gm_feat_take(dext, &nde);
     if (gm && gmdi) gm_np_take(&diq, dix, dext, &nde);   // the pools' descriptor array, for a driver that refuses OpConvertUToPtr (gfx_vk_gmem_noptr.inc)
     VkPhysicalDeviceVertexAttributeDivisorFeaturesEXT dve = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES_EXT, .vertexAttributeInstanceRateDivisor = dv.vertexAttributeInstanceRateDivisor};
@@ -450,23 +354,6 @@ static int vk_try(char *why, size_t nwhy) {
     VkPhysicalDeviceShaderModuleIdentifierFeaturesEXT sme = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MODULE_IDENTIFIER_FEATURES_EXT, .pNext = &pce, .shaderModuleIdentifier = VK_TRUE}; if (smid) en = &sme;
     VkPhysicalDeviceDynamicRenderingFeaturesKHR dre = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES_KHR, .pNext = en, .dynamicRendering = VK_TRUE}; if (dr_want) en = &dre;
     VkPhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesEXT drue = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_UNUSED_ATTACHMENTS_FEATURES_EXT, .pNext = en, .dynamicRenderingUnusedAttachments = VK_TRUE}; if (dr_unused_ext) en = &drue;
-    VkPhysicalDeviceExtendedDynamicStateFeaturesEXT eds1e = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT, .pNext = en, .extendedDynamicState = VK_TRUE}; if (eds1_use) en = &eds1e;
-    VkPhysicalDeviceExtendedDynamicState2FeaturesEXT eds2e = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_2_FEATURES_EXT, .pNext = en, .extendedDynamicState2 = VK_TRUE, .extendedDynamicState2LogicOp = eds2_lo_use ? VK_TRUE : VK_FALSE}; if (eds2_use) en = &eds2e;
-#ifdef VK_EXT_extended_dynamic_state3
-    VkPhysicalDeviceExtendedDynamicState3FeaturesEXT eds3e = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT, .pNext = en,
-        .extendedDynamicState3DepthClampEnable = eds3_dclamp_u ? VK_TRUE : VK_FALSE,
-        .extendedDynamicState3PolygonMode = eds3_pm_u ? VK_TRUE : VK_FALSE,
-        .extendedDynamicState3AlphaToCoverageEnable = eds3_a2c_u ? VK_TRUE : VK_FALSE,
-        .extendedDynamicState3LogicOpEnable = eds3_loen_u ? VK_TRUE : VK_FALSE,
-        .extendedDynamicState3ColorBlendEnable = eds3_cben_u ? VK_TRUE : VK_FALSE,
-        .extendedDynamicState3ColorBlendEquation = eds3_cbeq_u ? VK_TRUE : VK_FALSE,
-        .extendedDynamicState3ColorWriteMask = eds3_cwm_u ? VK_TRUE : VK_FALSE};
-    if (eds3_use) en = &eds3e;
-#endif
-#ifdef VK_EXT_graphics_pipeline_library
-    VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT gple = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT, .pNext = en, .graphicsPipelineLibrary = VK_TRUE};
-    if (gpl_use) en = &gple;
-#endif
     if (gm) en = gm_feat_enable(en);
     VkDeviceCreateInfo dc = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = en, .queueCreateInfoCount = 1, .pQueueCreateInfos = &qc, .enabledExtensionCount = nde, .ppEnabledExtensionNames = dext,
                              .pEnabledFeatures = &want};
@@ -503,47 +390,6 @@ static int vk_try(char *why, size_t nwhy) {
         g_get_host_ptr_props = (PFN_vkGetMemoryHostPointerPropertiesEXT)vkGetDeviceProcAddr(g_vk.dev, "vkGetMemoryHostPointerPropertiesEXT");
         if (g_get_host_ptr_props) { g_ext_host_align = eh_align; LOG("[vk] external memory host: on (VK_EXT_external_memory_host, align %llu; DM_VK_EXT_HOST_MEM=0: off)", (unsigned long long)g_ext_host_align); }
     }
-    if (eds1_use) {
-        g_eds_cull = (PFN_vkCmdSetCullModeEXT)vkGetDeviceProcAddr(g_vk.dev, "vkCmdSetCullModeEXT");
-        g_eds_front = (PFN_vkCmdSetFrontFaceEXT)vkGetDeviceProcAddr(g_vk.dev, "vkCmdSetFrontFaceEXT");
-        g_eds_topo = (PFN_vkCmdSetPrimitiveTopologyEXT)vkGetDeviceProcAddr(g_vk.dev, "vkCmdSetPrimitiveTopologyEXT");
-        g_eds_dt = (PFN_vkCmdSetDepthTestEnableEXT)vkGetDeviceProcAddr(g_vk.dev, "vkCmdSetDepthTestEnableEXT");
-        g_eds_dw = (PFN_vkCmdSetDepthWriteEnableEXT)vkGetDeviceProcAddr(g_vk.dev, "vkCmdSetDepthWriteEnableEXT");
-        g_eds_df = (PFN_vkCmdSetDepthCompareOpEXT)vkGetDeviceProcAddr(g_vk.dev, "vkCmdSetDepthCompareOpEXT");
-        g_eds_st = (PFN_vkCmdSetStencilTestEnableEXT)vkGetDeviceProcAddr(g_vk.dev, "vkCmdSetStencilTestEnableEXT");
-        g_eds_sop = (PFN_vkCmdSetStencilOpEXT)vkGetDeviceProcAddr(g_vk.dev, "vkCmdSetStencilOpEXT");
-        if (g_eds_cull && g_eds_front && g_eds_topo && g_eds_dt && g_eds_dw && g_eds_df && g_eds_st && g_eds_sop) {
-            g_eds1 = 1; g_eds_topo_unr = eds3_topo_unr;
-        }
-    }
-    if (eds2_use) {
-        g_eds_dben = (PFN_vkCmdSetDepthBiasEnableEXT)vkGetDeviceProcAddr(g_vk.dev, "vkCmdSetDepthBiasEnableEXT");
-        g_eds_restart = (PFN_vkCmdSetPrimitiveRestartEnableEXT)vkGetDeviceProcAddr(g_vk.dev, "vkCmdSetPrimitiveRestartEnableEXT");
-        if (g_eds_dben && g_eds_restart) g_eds2 = 1;
-        if (g_eds2 && eds2_lo_use) {
-            g_eds_logicop = (PFN_vkCmdSetLogicOpEXT)vkGetDeviceProcAddr(g_vk.dev, "vkCmdSetLogicOpEXT");
-            if (g_eds_logicop) g_eds2_logicop = 1;
-        }
-    }
-#ifdef VK_EXT_extended_dynamic_state3
-    if (eds3_use) {
-        if (eds3_dclamp_u && (g_eds_dclamp = (PFN_vkCmdSetDepthClampEnableEXT)vkGetDeviceProcAddr(g_vk.dev, "vkCmdSetDepthClampEnableEXT"))) g_eds3_dclamp = 1;
-        if (eds3_pm_u && (g_eds_polymode = (PFN_vkCmdSetPolygonModeEXT)vkGetDeviceProcAddr(g_vk.dev, "vkCmdSetPolygonModeEXT"))) g_eds3_polymode = 1;
-        if (eds3_a2c_u && (g_eds_a2c = (PFN_vkCmdSetAlphaToCoverageEnableEXT)vkGetDeviceProcAddr(g_vk.dev, "vkCmdSetAlphaToCoverageEnableEXT"))) g_eds3_a2c = 1;
-        if (eds3_loen_u && g_eds2_logicop && (g_eds_logicop_en = (PFN_vkCmdSetLogicOpEnableEXT)vkGetDeviceProcAddr(g_vk.dev, "vkCmdSetLogicOpEnableEXT"))) g_eds3_logicop_en = 1;
-        if (eds3_cben_u && eds3_cbeq_u) {
-            g_eds_cben = (PFN_vkCmdSetColorBlendEnableEXT)vkGetDeviceProcAddr(g_vk.dev, "vkCmdSetColorBlendEnableEXT");
-            g_eds_cbeq = (PFN_vkCmdSetColorBlendEquationEXT)vkGetDeviceProcAddr(g_vk.dev, "vkCmdSetColorBlendEquationEXT");
-            if (g_eds_cben && g_eds_cbeq) { g_eds3_cben = 1; g_eds3_cbeq = 1; }
-        }
-        if (eds3_cwm_u && (g_eds_cwm = (PFN_vkCmdSetColorWriteMaskEXT)vkGetDeviceProcAddr(g_vk.dev, "vkCmdSetColorWriteMaskEXT"))) g_eds3_cwm = 1;
-    }
-#endif
-    LOG("[vk] extended dynamic state: EDS1=%d (topoUnr=%d) EDS2=%d (logicOp=%d) EDS3[dclamp=%d poly=%d a2c=%d loEn=%d cbEn=%d cbEq=%d cwm=%d] (DM_VK_EDS=0: off)",
-        g_eds1, g_eds_topo_unr, g_eds2, g_eds2_logicop, g_eds3_dclamp, g_eds3_polymode, g_eds3_a2c, g_eds3_logicop_en, g_eds3_cben, g_eds3_cbeq, g_eds3_cwm);
-    g_gpl = gpl_use && g_dyn_rend; g_gpl_fast = gpl_fast;
-    LOG("[vk] graphics pipeline library: %s (ext=%d fastLinking=%d indepInterp=%d mode=%s; DM_VK_GPL=0|1|auto)",
-        g_gpl ? "on" : "off", gpl_ext, gpl_fast, gpl_indep, gpl_mode == 0 ? "0" : gpl_mode == 1 ? "1" : "auto");
     LOG("[vk] shader modules: %s", g_smid ? "made only for a pipeline the driver's cache does not have, which takes their identifiers (VK_EXT_shader_module_identifier; DM_VK_MODULE_ID=0: made at once)" : "made as each shader loads");
     if (gm) gm_device_made();
     if (pstats) ps_device_made();
@@ -1748,22 +1594,19 @@ static int mtl_pool_bounds(uint64_t addr, const uint8_t **lo_out, const uint8_t 
 // Uses 16 MB chunks on an 8 MB stride (so any range <= 8 MB fits inside a single chunk without crossing
 // into unrelated dynamic buffers tens of MB higher in the same unified pool).
 // Prefers zero-copy VK_EXT_external_memory_host; ib_pool_get falls back to a dirty-tracked mirror.
-enum { IB_POOL_MAX = 512, IB_CHUNK_STRIDE = 8u << 20, IB_CHUNK_SIZE = 16u << 20, IB_FLUSH_BLKS = IB_CHUNK_SIZE >> 16, IB_FLUSH_PG_WORDS = (IB_CHUNK_SIZE >> 12) >> 6 };
+enum { IB_POOL_MAX = 128, IB_CHUNK_STRIDE = 8u << 20, IB_CHUNK_SIZE = 16u << 20, IB_FLUSH_BLKS = IB_CHUNK_SIZE >> 16, IB_FLUSH_PG_WORDS = (IB_CHUNK_SIZE >> 12) >> 6 };
 typedef struct {
     const uint8_t *pool_lo, *pool_hi, *lo, *hi;
     VkBuffer b; VkDeviceMemory m; uint8_t *map; const void *span;
     uint64_t stamp, last_rd_seq;
-    int imported, dirty, failed, has_ubo, has_tbuf;
+    int imported, dirty, failed, has_ubo;
     uint64_t *flush_seq, *blk_stamp, *blk_checked, *blk_rd_seq;   // per-64KiB block flush & sync state
     uint8_t *blk_state, *blk_dirty, *blk_no_ubo;                  // blk_state: 0 cold, 1 protected/clean, 2 dynamic (4 KiB deferred flush)
     uint64_t pend_grp, pend_pg[IB_FLUSH_PG_WORDS];                // deferred per-4KiB-page dirty bitmask flushed once at chunk_submit()
 } ib_pool_t;
-enum { IB_HINT_N = 1024 };
 static ib_pool_t g_ib_pools[IB_POOL_MAX]; static int g_nib_pools; static _Atomic int g_has_ib_pools; static int g_ib_pend_any;
-static int16_t g_ib_hint[IB_HINT_N];   // direct-mapped 1-based hint into g_ib_pools (0 = empty), cleared on ib_pool_drop()
-static uint64_t g_vb_host_hits, g_vb_host_bytes, g_ib_host_hits, g_ib_host_bytes, g_ubo_host_hits, g_ubo_host_bytes, g_tbuf_host_hits, g_tbuf_host_bytes, g_ib_wait_drains;
+static uint64_t g_vb_host_hits, g_vb_host_bytes, g_ib_host_hits, g_ib_host_bytes, g_ubo_host_hits, g_ubo_host_bytes, g_ib_wait_drains;
 static uint64_t g_vb_host_flushes, g_vb_host_flush_ranges, g_vb_host_flush_bytes, g_vb_host_flush_ns, g_vb_host_dyn_blks;
-static void tbuf_views_drop_buf(VkBuffer b);   // gfx_vk_draw.inc: destroy persistent VkBufferViews before freeing their imported VkBuffer
 static int vbuf_host_on(void) {
     static int v = -1;
     if (v < 0) { const char *e = getenv("DM_VK_VBUF_HOST"); v = !(e && *e == '0') && !vk_safe(); if (!v) LOG("[vk] DM_VK_VBUF_HOST=0: dynamic vertex buffers copied to arena as before"); }
@@ -1772,21 +1615,6 @@ static int vbuf_host_on(void) {
 static int ubo_host_on(void) {
     static int v = -1;
     if (v < 0) { const char *e = getenv("DM_VK_UBO_HOST"); v = !(e && *e == '0') && vbuf_host_on(); if (!v) LOG("[vk] DM_VK_UBO_HOST=0: guest uniform buffers copied to arena as before"); }
-    return v;
-}
-static size_t ubo_host_min(void) {
-    static size_t v = 0;
-    if (!v) {
-        const char *e = getenv("DM_VK_UBO_HOST_MIN");
-        int m = e && *e ? atoi(e) : 16;
-        v = m < 16 ? 16 : (size_t)m;
-        if (e && *e) LOG("[vk] DM_VK_UBO_HOST_MIN=%zu: guest uniform buffers >= %zu bytes use zero-copy host chunks", v, v);
-    }
-    return v;
-}
-static int tbuf_host_on(void) {
-    static int v = -1;
-    if (v < 0) { const char *e = getenv("DM_VK_TBUF_HOST"); v = !(e && *e == '0') && vbuf_host_on(); if (!v) LOG("[vk] DM_VK_TBUF_HOST=0: guest texel buffers use gc_get / arena copy as before"); }
     return v;
 }
 static void ib_pool_wait_write(uint64_t wr, uint64_t wn) {
@@ -1813,12 +1641,10 @@ static void ib_pool_wait_write(uint64_t wr, uint64_t wn) {
 static void ib_pool_drop(const void *mem) {
     if (!atomic_load_explicit(&g_has_ib_pools, memory_order_acquire)) return;
     int lk = !t_bk_sub; if (lk) pthread_mutex_lock(&g_bk);
-    int waited = 0, dropped = 0;
+    int waited = 0;
     for (int i = 0; i < g_nib_pools; ) {
         if (g_ib_pools[i].pool_lo != (const uint8_t *)mem) { i++; continue; }
-        dropped = 1;
         if (!waited && g_ib_pools[i].b) { all_wait(); waited = 1; }
-        if (g_ib_pools[i].b) tbuf_views_drop_buf(g_ib_pools[i].b);
         if (g_ib_pools[i].map) vkUnmapMemory(g_vk.dev, g_ib_pools[i].m);
         if (g_ib_pools[i].b) vkDestroyBuffer(g_vk.dev, g_ib_pools[i].b, NULL);
         if (g_ib_pools[i].m) vkFreeMemory(g_vk.dev, g_ib_pools[i].m, NULL);
@@ -1826,7 +1652,6 @@ static void ib_pool_drop(const void *mem) {
         free(g_ib_pools[i].blk_rd_seq); free(g_ib_pools[i].blk_state); free(g_ib_pools[i].blk_dirty); free(g_ib_pools[i].blk_no_ubo);
         memmove(&g_ib_pools[i], &g_ib_pools[i + 1], (size_t)(--g_nib_pools - i) * sizeof *g_ib_pools);
     }
-    if (dropped) memset(g_ib_hint, 0, sizeof g_ib_hint);
     atomic_store_explicit(&g_has_ib_pools, g_nib_pools > 0, memory_order_release);
     if (lk) pthread_mutex_unlock(&g_bk);
 }
@@ -1848,18 +1673,13 @@ static inline void ib_pend_mark_pgs(ib_pool_t *e, size_t b, size_t ap0, size_t a
 // Record dirty/dynamic 4 KiB pages for deferred batched flush in chunk_submit() (imported == 2).
 // Static 64 KiB blocks stay write-protected and take the O(1) blk_checked fast path (0 bits set, 0 flushes);
 // genuinely dynamic 64 KiB blocks (>= 3 writes) drop protection (0 faults) and mark only the exact bound 4 KiB pages.
-static inline void ib_pool_flush_range(ib_pool_t *e, const uint8_t *a, size_t len, uint64_t tok) {
+static void ib_pool_flush_range(ib_pool_t *e, const uint8_t *a, size_t len, uint64_t tok) {
     if (e->imported != 2 || !e->flush_seq || !len) return;
+    size_t sz = (size_t)(e->hi - e->lo);
     size_t ap0 = (size_t)(a - e->lo) >> 12, ap1 = (size_t)(a + len - 1 - e->lo) >> 12;
     size_t b0 = ap0 >> 4, b1 = ap1 >> 4;
     if (b1 >= IB_FLUSH_BLKS) b1 = IB_FLUSH_BLKS - 1;
-    // Ultra-hot fast path for dynamic UBO / TBUF blocks (st == 2) fitting in one 64 KiB block: 0 atomics, 0 loops
-    if (tok != 1 && b0 == b1 && e->blk_state && e->blk_state[b0] == 2) {
-        ib_pend_mark_pgs(e, b0, ap0, ap1);
-        return;
-    }
-    size_t sz = (size_t)(e->hi - e->lo);
-    uint64_t now = 0; int has_now = 0;
+    uint64_t now = e->span ? nvn_dirty_now() : 0;
     for (size_t b = b0; b <= b1; b++) {
         if (tok == 1) {   // static IB one-shot flush
             if (e->flush_seq[b] < 1) { e->flush_seq[b] = 1; ib_pend_mark_blk(e, b); }
@@ -1870,11 +1690,6 @@ static inline void ib_pool_flush_range(ib_pool_t *e, const uint8_t *a, size_t le
             continue;
         }
         uint8_t st = e->blk_state[b];
-        if (st == 2) {   // genuinely dynamic block, 0 faults, flush exact 4 KiB pages once at chunk_submit()
-            ib_pend_mark_pgs(e, b, ap0, ap1);
-            continue;
-        }
-        if (!has_now) { now = nvn_dirty_now(); has_now = 1; }
         if (st == 1) {
             if (e->blk_checked[b] == now) continue;   // O(1) clean fast path: 0 page scan, 0 flush
             size_t boff = b << 16, blen = sz - boff < 65536 ? sz - boff : 65536;
@@ -1882,11 +1697,13 @@ static inline void ib_pool_flush_range(ib_pool_t *e, const uint8_t *a, size_t le
             ib_pend_mark_blk(e, b);
             if (++e->blk_dirty[b] >= 3) { e->blk_state[b] = 2; g_vb_host_dyn_blks++; }
             else { e->blk_stamp[b] = now; e->blk_checked[b] = now; nvn_dirty_protect_span(e->span, e->lo + boff, blen); }
-        } else {   // st == 0
+        } else if (st == 0) {
             size_t boff = b << 16, blen = sz - boff < 65536 ? sz - boff : 65536;
             ib_pend_mark_blk(e, b);
             e->blk_stamp[b] = now; e->blk_checked[b] = now; e->blk_state[b] = 1;
             nvn_dirty_protect_span(e->span, e->lo + boff, blen);
+        } else {   // st == 2: genuinely dynamic block, 0 faults, flush exact 4 KiB pages once at chunk_submit()
+            ib_pend_mark_pgs(e, b, ap0, ap1);
         }
     }
 }
@@ -1937,13 +1754,12 @@ static void ib_pool_flush_pending(void) {
     g_vb_host_flush_bytes += bytes;
     g_vb_host_flush_ns += clock_gettime_nsec_np(CLOCK_MONOTONIC) - t0;
 }
-static ib_pool_t *host_chunk_slow(uint64_t addr, size_t len, int allow_mirror, unsigned h) {   // under g_bk (replay thread)
+static ib_pool_t *host_chunk_get(uint64_t addr, size_t len, int allow_mirror) {   // under g_bk (replay thread)
     const uint8_t *a = (const uint8_t *)(uintptr_t)addr;
     for (int i = 0; i < g_nib_pools; i++) {
         ib_pool_t *e = &g_ib_pools[i];
         if (a < e->lo || a >= e->hi) continue;
         if (len ? (a + len > e->hi) : (e->hi != e->pool_hi && (size_t)(e->hi - a) < IB_CHUNK_STRIDE)) continue;
-        g_ib_hint[h] = (int16_t)(i + 1);
         if (e->failed) return NULL;
         if (!allow_mirror && !e->imported) return NULL;
         return e;
@@ -1960,21 +1776,14 @@ static ib_pool_t *host_chunk_slow(uint64_t addr, size_t len, int allow_mirror, u
     if (len && (uintptr_t)a + len > c_hi) return NULL;
     const uint8_t *lo = (const uint8_t *)c_lo, *hi = (const uint8_t *)c_hi;
     size_t sz = (size_t)(hi - lo);
-    if (!allow_mirror && sz < (64u << 10)) return NULL;   // skip tiny shader/c1 pools (< 64 KiB) so they don't burn vkAllocateMemory / IB_POOL_MAX slots
     // Mechanism A: zero-copy VK_EXT_external_memory_host (open protected pages during pin so kernel get_user_pages succeeds)
     if (g_get_host_ptr_props && g_ext_host_align && ((uintptr_t)lo % g_ext_host_align) == 0 && (sz % g_ext_host_align) == 0) {
         VkExternalMemoryBufferCreateInfo emb = {.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO, .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT};
-        int try_ubo = ubo_host_on(), try_tbuf = tbuf_host_on();
+        int try_ubo = ubo_host_on();
         VkBufferCreateInfo bc = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .pNext = &emb, .size = sz,
-                                 .usage = VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
-                                          (try_ubo ? VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT : 0u) |
-                                          (try_tbuf ? VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT : 0u)};
+                                 .usage = VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | (try_ubo ? VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT : 0u)};
         VkBuffer b = VK_NULL_HANDLE;
-        if (vkCreateBuffer(g_vk.dev, &bc, NULL, &b) != VK_SUCCESS && try_tbuf) {
-            try_tbuf = 0; bc.usage &= ~(VkBufferUsageFlags)VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT; b = VK_NULL_HANDLE;
-            if (vkCreateBuffer(g_vk.dev, &bc, NULL, &b) != VK_SUCCESS) b = VK_NULL_HANDLE;
-        }
-        if (b == VK_NULL_HANDLE && try_ubo) {
+        if (vkCreateBuffer(g_vk.dev, &bc, NULL, &b) != VK_SUCCESS && try_ubo) {
             try_ubo = 0; bc.usage = VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
             b = VK_NULL_HANDLE;
             if (vkCreateBuffer(g_vk.dev, &bc, NULL, &b) != VK_SUCCESS) b = VK_NULL_HANDLE;
@@ -2018,13 +1827,12 @@ static ib_pool_t *host_chunk_slow(uint64_t addr, size_t len, int allow_mirror, u
                         memset(e, 0, sizeof *e);
                         e->pool_lo = pool_lo; e->pool_hi = pool_hi; e->lo = lo; e->hi = hi;
                         e->b = b; e->m = m; e->map = (uint8_t *)mp_ptr; e->span = sp;
-                        e->imported = coh ? 1 : 2; e->has_ubo = try_ubo; e->has_tbuf = try_tbuf;
+                        e->imported = coh ? 1 : 2; e->has_ubo = try_ubo;
                         e->flush_seq = fl; e->blk_stamp = bs; e->blk_checked = bc_; e->blk_rd_seq = brd;
                         e->blk_state = bst; e->blk_dirty = bdt; e->blk_no_ubo = bnou;
-                        g_ib_hint[h] = (int16_t)g_nib_pools;
                         atomic_store_explicit(&g_has_ib_pools, 1, memory_order_release);
-                        LOG("[vk] pool chunk %p (%.1f MB) imported zero-copy (VK_EXT_external_memory_host, mt=%u, flags=%#x, %s%s%s)",
-                            (const void *)lo, sz / 1048576.0, mt, g_vk.mp.memoryTypes[mt].propertyFlags, coh ? "coherent" : "flushed", try_ubo ? ", ubo" : "", try_tbuf ? ", tbuf" : "");
+                        LOG("[vk] pool chunk %p (%.1f MB) imported zero-copy (VK_EXT_external_memory_host, mt=%u, flags=%#x, %s%s)",
+                            (const void *)lo, sz / 1048576.0, mt, g_vk.mp.memoryTypes[mt].propertyFlags, coh ? "coherent" : "flushed", try_ubo ? ", ubo" : "");
                         return e;
                     }
                     LOG("[vk] pool chunk %p (%.1f MB) host import failed (alloc=%d bind=%d map=%d)", (const void *)lo, sz / 1048576.0, (int)ar, (int)br, (int)mpr);
@@ -2071,20 +1879,6 @@ static ib_pool_t *host_chunk_slow(uint64_t addr, size_t len, int allow_mirror, u
     atomic_store_explicit(&g_has_ib_pools, 1, memory_order_release);
     return NULL;
 }
-static inline ib_pool_t *host_chunk_get(uint64_t addr, size_t len, int allow_mirror) {
-    unsigned h = (unsigned)((addr >> 23) ^ (addr >> 33)) & (IB_HINT_N - 1);
-    int hi_idx = (int)g_ib_hint[h] - 1;
-    if (hi_idx >= 0 && hi_idx < g_nib_pools) {
-        ib_pool_t *e = &g_ib_pools[hi_idx];
-        const uint8_t *a = (const uint8_t *)(uintptr_t)addr;
-        if (a >= e->lo && a < e->hi && (len ? (a + len <= e->hi) : (e->hi == e->pool_hi || (size_t)(e->hi - a) >= IB_CHUNK_STRIDE))) {
-            if (e->failed) return NULL;
-            if (!allow_mirror && !e->imported) return NULL;
-            return e;
-        }
-    }
-    return host_chunk_slow(addr, len, allow_mirror, h);
-}
 static inline void ib_mark_rd_blks(ib_pool_t *e, const uint8_t *a, size_t len, uint64_t seq) {
     if (!e->blk_rd_seq) { if (seq > e->last_rd_seq) e->last_rd_seq = seq; return; }
     size_t b0 = (size_t)(a - e->lo) >> 16, b1 = (size_t)(a + len - 1 - e->lo) >> 16;
@@ -2127,46 +1921,25 @@ static int ib_host_get(uint64_t addr, size_t len, VkBuffer *out_b, VkDeviceSize 
     if (!geom_host_get(addr, len, 1024, out_b, out_off)) return 0;
     g_ib_host_hits++; g_ib_host_bytes += len; return 1;
 }
-static int ubo_host_get(uint64_t addr, size_t n, size_t al, size_t avail, int immutable, VkBuffer *out_b, VkDeviceSize *out_off) {
-    if (!C || !ubo_host_on() || !g_get_host_ptr_props || !n || !al || al > avail || al < ubo_host_min() || al > IB_CHUNK_STRIDE) return 0;
-    if (al > g_vk.props.limits.maxUniformBufferRange || mvw_hit(addr, al)) return 0;
+static int ubo_host_get(uint64_t addr, size_t n, size_t al, int immutable, VkBuffer *out_b, VkDeviceSize *out_off) {
+    if (!C || !ubo_host_on() || !g_get_host_ptr_props || !n || al != n || n < 128 || n > IB_CHUNK_STRIDE) return 0;
+    if (n > g_vk.props.limits.maxUniformBufferRange || mvw_hit(addr, n)) return 0;
     VkDeviceSize ual = g_vk.props.limits.minUniformBufferOffsetAlignment;
-    ib_pool_t *e = host_chunk_get(addr, al, 0);
+    ib_pool_t *e = host_chunk_get(addr, n, 0);
     if (!e || !e->imported || !e->has_ubo) return 0;
     if (!immutable && e->imported == 2 && !e->span) return 0;   // require dirty-tracker span on non-coherent mutable UBOs
     const uint8_t *a = (const uint8_t *)(uintptr_t)addr;
     VkDeviceSize off = (VkDeviceSize)(a - e->lo);
     if (ual > 1 && (off & (ual - 1)) != 0) return 0;
     if (!immutable && e->blk_no_ubo) {
-        size_t b0 = (size_t)(a - e->lo) >> 16, b1 = (size_t)(a + al - 1 - e->lo) >> 16;
-        if (b1 >= IB_FLUSH_BLKS) b1 = IB_FLUSH_BLKS - 1;
-        for (size_t b = b0; b <= b1; b++) if (e->blk_no_ubo[b]) return 0;
-    }
-    if (e->imported == 2) ib_pool_flush_range(e, a, al, immutable ? 1 : C->seq);
-    ib_mark_rd_blks(e, a, al, C->seq);
-    *out_b = e->b; *out_off = off;
-    g_ubo_host_hits++; g_ubo_host_bytes += al;
-    return 1;
-}
-static int tbuf_host_get(uint64_t addr, size_t n, VkBuffer *out_b, VkDeviceSize *out_off) {
-    if (!C || !tbuf_host_on() || !g_get_host_ptr_props || !n || n > IB_CHUNK_STRIDE) return 0;
-    if (mvw_hit(addr, n)) return 0;
-    VkDeviceSize tal = g_vk.props.limits.minTexelBufferOffsetAlignment;
-    ib_pool_t *e = host_chunk_get(addr, n, 0);
-    if (!e || !e->imported || !e->has_tbuf) return 0;
-    if (e->imported == 2 && !e->span) return 0;
-    const uint8_t *a = (const uint8_t *)(uintptr_t)addr;
-    VkDeviceSize off = (VkDeviceSize)(a - e->lo);
-    if (tal > 1 && (off & (tal - 1)) != 0) return 0;
-    if (e->blk_no_ubo) {
         size_t b0 = (size_t)(a - e->lo) >> 16, b1 = (size_t)(a + n - 1 - e->lo) >> 16;
         if (b1 >= IB_FLUSH_BLKS) b1 = IB_FLUSH_BLKS - 1;
         for (size_t b = b0; b <= b1; b++) if (e->blk_no_ubo[b]) return 0;
     }
-    if (e->imported == 2) ib_pool_flush_range(e, a, n, C->seq);
+    if (e->imported == 2) ib_pool_flush_range(e, a, n, immutable ? 1 : C->seq);
     ib_mark_rd_blks(e, a, n, C->seq);
     *out_b = e->b; *out_off = off;
-    g_tbuf_host_hits++; g_tbuf_host_bytes += n;
+    g_ubo_host_hits++; g_ubo_host_bytes += n;
     return 1;
 }
 void vt_drop_pool(const void *pool);   // below, with the textures
@@ -3848,9 +3621,9 @@ void mtl_mem_stat(unsigned long long frame, unsigned long long mb) { LOG("[vk] f
         "%llu walks for room let %llu copies go, %llu requests found no walk due (cumulative; gfx_vk_draw.inc gc_get, sb_keep, gc_evict)",
         (unsigned long long)(g_gc_hit - g_gc_sb), (unsigned long long)g_gc_sb, (unsigned long long)g_gc_made, (unsigned long long)(g_gc_bytes >> 20), (unsigned long long)g_gc_copy,
         (unsigned long long)g_gc_evicts, (unsigned long long)g_gc_evicted, (unsigned long long)g_gc_evict_skips);
-    if (g_tbuf_hit_host || g_tbuf_hit_gc || g_tbuf_hit_ch || g_tbuf_miss)
-        LOG("[vk] texel buffer views: %llu zero-copy host + %llu persistent gc_get (%u cached), %llu reused in-chunk, %llu created per-draw (cumulative; DM_VK_TBUF_HOST=%d DM_VK_TBUF_CACHE=%d)",
-            (unsigned long long)g_tbuf_hit_host, (unsigned long long)g_tbuf_hit_gc, (unsigned)g_tbuf_views.n, (unsigned long long)g_tbuf_hit_ch, (unsigned long long)g_tbuf_miss, tbuf_host_on(), tbuf_cache_on());
+    if (g_tbuf_hit_gc || g_tbuf_hit_ch || g_tbuf_miss)
+        LOG("[vk] texel buffer views: %llu from persistent gc_get cache (%u cached), %llu reused in-chunk, %llu created per-draw (cumulative; DM_VK_TBUF_CACHE=%d)",
+            (unsigned long long)g_tbuf_hit_gc, (unsigned)g_tbuf_views.n, (unsigned long long)g_tbuf_hit_ch, (unsigned long long)g_tbuf_miss, tbuf_cache_on());
     { static unsigned long long f0; static uint64_t g0, w0, k0; uint64_t g = atomic_load(&g_gpu_ns), w = atomic_load(&g_chunk_wait_ns);
       if (frame > f0) LOG("[vk] GPU busy %.2f ms per frame over the last %llu frames (%llu command buffers in all); the replay waited %.2f ms per frame for a free one of %d; passes kept over "
                           "the same render targets set again %.1f a frame (rt_keep, DM_VK_RT_KEEP)", (double)(g - g0) / 1e6 / (double)(frame - f0), frame - f0,
@@ -3878,19 +3651,11 @@ void mtl_mem_stat(unsigned long long frame, unsigned long long mb) { LOG("[vk] f
                         (unsigned long long)g_dr_passes, (unsigned long long)g_dr_clr_merged, (unsigned long long)g_dr_clr_flushed);
     if (g_push_desc) LOG("[vk] push descriptors: %llu vkCmdPushDescriptorSetKHR calls (cumulative; maxPushDescriptors %u, DM_VK_PUSH_DESC)",
                          (unsigned long long)g_pd_calls, g_max_push_desc);
-    if (g_eds1 || g_eds2 || g_eds3_dclamp || g_eds3_polymode || g_eds3_a2c || g_eds3_cben || g_eds3_cwm)
-        LOG("[vk] extended dynamic state: %llu vkCmdSet*EXT calls (cumulative; EDS1=%d EDS2=%d EDS3[dclamp=%d poly=%d a2c=%d cb=%d cwm=%d], DM_VK_EDS)",
-            (unsigned long long)g_eds_calls, g_eds1, g_eds2, g_eds3_dclamp, g_eds3_polymode, g_eds3_a2c, g_eds3_cben, g_eds3_cwm);
-    if (g_gpl) LOG("[vk] graphics pipeline library: %llu linked (%.0f ms; VI=%llu PR=%llu FS=%llu FO=%llu, fallback=%llu; DM_VK_GPL)",
-                   (unsigned long long)atomic_load(&g_gpl_linked), atomic_load(&g_gpl_ns) / 1e6,
-                   (unsigned long long)atomic_load(&g_gpl_vi_n), (unsigned long long)atomic_load(&g_gpl_pr_n),
-                   (unsigned long long)atomic_load(&g_gpl_fs_n), (unsigned long long)atomic_load(&g_gpl_fo_n),
-                   (unsigned long long)atomic_load(&g_gpl_fallback));
     if (g_captures) LOG("[vk] transform feedback: %llu captures in %llu render passes, %llu write-backs marked forwardable (cumulative; DM_VK_TF_BATCH, DM_VK_TF_FWD)",
                         (unsigned long long)g_captures, (unsigned long long)g_tf_passes, (unsigned long long)g_tf_fwd_wb);
-    if (g_vb_host_hits || g_ib_host_hits || g_ubo_host_hits || g_tbuf_host_hits) LOG("[vk] zero-copy host buffers: %llu VB (%.1f MB) + %llu IB (%.1f MB) + %llu UBO (%.1f MB) + %llu TBUF (%.1f MB), %llu flush calls (%llu ranges, %.1f MB, %.1f ms), %llu dyn 64KB blocks, %llu drains, %d chunks (DM_VK_VBUF_HOST, DM_VK_UBO_HOST, DM_VK_TBUF_HOST)",
+    if (g_vb_host_hits || g_ib_host_hits || g_ubo_host_hits) LOG("[vk] zero-copy host buffers: %llu VB (%.1f MB) + %llu IB (%.1f MB) + %llu UBO (%.1f MB), %llu flush calls (%llu ranges, %.1f MB, %.1f ms), %llu dyn 64KB blocks, %llu drains, %d chunks (DM_VK_VBUF_HOST, DM_VK_UBO_HOST)",
                             (unsigned long long)g_vb_host_hits, g_vb_host_bytes / 1048576.0, (unsigned long long)g_ib_host_hits, g_ib_host_bytes / 1048576.0,
-                            (unsigned long long)g_ubo_host_hits, g_ubo_host_bytes / 1048576.0, (unsigned long long)g_tbuf_host_hits, g_tbuf_host_bytes / 1048576.0,
+                            (unsigned long long)g_ubo_host_hits, g_ubo_host_bytes / 1048576.0,
                             (unsigned long long)g_vb_host_flushes, (unsigned long long)g_vb_host_flush_ranges, g_vb_host_flush_bytes / 1048576.0, g_vb_host_flush_ns / 1e6,
                             (unsigned long long)g_vb_host_dyn_blks, (unsigned long long)g_ib_wait_drains, g_nib_pools);
     if (g_dind_gpu || g_dind_cpu || g_dind_fb) LOG("[vk] indirect draws: %llu on the GPU (%llu patched c0 base_instance, %llu VS rewritten via BaseInstance), %llu on the CPU, %llu fell back to CPU (cumulative; DM_VK_DRAW_IND_FWD, DM_VK_SPV_BINST)",

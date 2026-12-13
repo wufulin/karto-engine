@@ -58,7 +58,7 @@ static int vk_mesh_draw_(const p_draw *dw) {
     g_drawing = 1;
     pipe_key_build(&k, DM_PRIM_MESH_TASKS);   // the mesh shader reads no vertex attribute (io_in 0): the key has none
     pipe_t *pp = pipe_get(&k); if (!pp) { g_drop[2]++; g_mesh_nopipe++; return 0; }
-    VkDescriptorSet sets[4] = {0}; uint32_t dyn[4][18];   // dyn: each stage's dynamic offsets (stage_set, set reuse)
+    VkDescriptorSet sets[4] = {0}; uint32_t dyn[4][CB_MAX];   // dyn: each stage's dynamic offsets (stage_set, set reuse)
     for (int t = 0;; t++) {   // as vk_draw_: every stage again from the chunk recorded now when a sync inside stage_set closed the one the sets came from
         int i = 0; g_bind_bad = 0;
         if (!cur()) { g_drop[3]++; return 0; }
@@ -80,7 +80,7 @@ static int vk_mesh_draw_(const p_draw *dw) {
     }
     if (pool && !pool_bind(c, VK_PIPELINE_BIND_POINT_GRAPHICS, pp->pl)) { g_drop[3]++; return 0; }
     if (g_gm_np) { int gm = 0; for (int i = 0; i < 4; i++) gm |= k.sh[i] && k.sh[i]->gm; if (gm) gm_np_bind(c, VK_PIPELINE_BIND_POINT_GRAPHICS, pp->pl); }   // raw memory's pools as a descriptor array, as vk_draw_ (gfx_vk_gmem_noptr.inc)
-    VkViewport v; VkRect2D sc; draw_dyn_state(c, &v, &sc, 0, DM_PRIM_MESH_TASKS, 1); (void)v; (void)sc;
+    VkViewport v; VkRect2D sc; draw_dyn_state(c, &v, &sc, 0); (void)v; (void)sc;
     // a task shader's workgroups are the draw's; with none, the mesh shader's. Past the device's X limit (65,535 on the Adreno 840) the draw goes in parts, each with its own first
     uint32_t first = (uint32_t)dw->first, left = (uint32_t)dw->count, mx = g_mesh_max[k.sh[2] ? 0 : 1];
     while (left) {
@@ -92,7 +92,7 @@ static int vk_mesh_draw_(const p_draw *dw) {
     if (g_prof_cur >= 0) { prof_rec *pr = &g_prof[g_prof_cur]; pr->draws++; }
     if (g_mesh_draws == 1) LOG("[vk] task / mesh: first draw, task %s mesh %s fragment %s, %d workgroups from %d", k.sh[2] ? k.sh[2]->key : "-", k.sh[0]->key, k.sh[1] ? k.sh[1]->key : "-", dw->count, dw->first);
     if (dump_on()) LOG("[dump] pass %d draw %llu: task %s mesh %s fs %s, %d workgroups from %d; depth test %u write %u func %u", g_dump_pass + 1, (unsigned long long)g_draws,
-                       k.sh[2] ? k.sh[2]->key : "-", k.sh[0]->key, k.sh[1] ? k.sh[1]->key : "-", dw->count, dw->first, (unsigned)(P.key.depth ? D.ds.dt : 0), (unsigned)D.ds.dw, (unsigned)D.ds.df);
+                       k.sh[2] ? k.sh[2]->key : "-", k.sh[0]->key, k.sh[1] ? k.sh[1]->key : "-", dw->count, dw->first, (unsigned)k.ds.dt, (unsigned)k.ds.dw, (unsigned)k.ds.df);
     return 1;
 }
 // ---- Fragment shaders reading per-primitive outputs ----
