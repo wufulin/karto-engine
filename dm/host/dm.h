@@ -35,7 +35,7 @@ static inline int dm_host_thread_join(pthread_t thread, void **result) {
 // runs on the stack of the game thread that calls it, which can have less left (memory.md, Log lines on small guest stacks). The definition here is a weak one that writes on the
 // caller's stack, for the programs that do not link hle_bigstack.c (unit tests, whose stacks are host stacks); the host's replaces it at link time
 __attribute__((format(printf, 1, 2))) void dm_log(const char *fmt, ...);
-#ifndef DM_LOG_IMPL
+#if !defined(DM_LOG_IMPL) && !defined(DM_WINDOWS_X64)
 #include <stdarg.h>
 __attribute__((weak)) void dm_log(const char *fmt, ...) {
     va_list ap; va_start(ap, fmt);

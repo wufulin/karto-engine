@@ -910,3 +910,29 @@ void dm_win_install_veh(int (*fault_fn)(void *addr, int is_write, void *uc)) {
 }
 
 const struct mach_header_64 _mh_execute_header = { 0xfeedfacfu };
+
+unsigned long dm_win_exe_path(char *buf, unsigned long size) {
+    return GetModuleFileNameA(NULL, buf, size);
+}
+
+int dm_win_file_id(int fd, uint64_t *device, uint64_t *inode) {
+    BY_HANDLE_FILE_INFORMATION info;
+    if (!GetFileInformationByHandle((HANDLE)_get_osfhandle(fd), &info)) return -1;
+    *device = info.dwVolumeSerialNumber;
+    *inode = ((uint64_t)info.nFileIndexHigh << 32) | info.nFileIndexLow;
+    return 0;
+}
+
+int dm_win_lock_exclusive(int fd, int nonblocking) {
+    HANDLE h = (HANDLE)_get_osfhandle(fd);
+    OVERLAPPED ov = {0};
+    DWORD flags = LOCKFILE_EXCLUSIVE_LOCK | (nonblocking ? LOCKFILE_FAIL_IMMEDIATELY : 0);
+    if (LockFileEx(h, flags, 0, MAXDWORD, MAXDWORD, &ov)) return 0;
+    errno = GetLastError() == ERROR_LOCK_VIOLATION ? EWOULDBLOCK : EIO;
+    return -1;
+}
+
+int dm_win_reparse_point(const char *path) {
+    DWORD attr = GetFileAttributesA(path);
+    return attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_REPARSE_POINT);
+}

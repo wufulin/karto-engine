@@ -231,7 +231,7 @@ def rewrite_x64_modules(exefs_dir: Path, out_code_dir: Path, tid: str, progress_
     for n in mods:
         st = (exefs_dir / n).stat()
         h.update(f"{n}:{st.st_size}:{int(st.st_mtime)}".encode())
-    digest = f"x64:{h.hexdigest()[:24]}"
+    digest = f"x64:{tid}:{h.hexdigest()[:24]}"
 
     all_present = out_code_dir.is_dir() and all(
         (out_code_dir / f"{m}.patched.bin").is_file() and (out_code_dir / f"{m}.fixups.tsv").is_file()
@@ -242,23 +242,22 @@ def rewrite_x64_modules(exefs_dir: Path, out_code_dir: Path, tid: str, progress_
         return out_code_dir
 
     out_code_dir.mkdir(parents=True, exist_ok=True)
+    key_file.unlink(missing_ok=True)  # A failed rewrite must never leave a valid cache key.
     env = os.environ.copy()
+    env["DM_GAME"] = tid
     env["DM_TARGET"] = "x64"
     env["DM_REWRITE_J"] = "1"
     env["PYTHONUTF8"] = "1"
 
     emit(progress_mode, {"ev": "step", "step": "rewrite", "pct": 25, "msg": f"Rewriting {len(mods)} NSO modules for Windows x64 (DM_TARGET=x64)..."})
     for idx, mod in enumerate(mods):
-        if (out_code_dir / f"{mod}.patched.bin").is_file() and (out_code_dir / f"{mod}.fixups.tsv").is_file():
-            # Reuse existing patched module if newer than source NSO & patch scripts
-            out_mtime = (out_code_dir / f"{mod}.patched.bin").stat().st_mtime
-            src_mtime = max((exefs_dir / mod).stat().st_mtime, patch_script.stat().st_mtime, nso_asm.stat().st_mtime)
-            if out_mtime >= src_mtime:
-                continue
-        cmd = [sys.executable, "-B", str(patch_script), str(exefs_dir / mod), str(out_code_dir / mod)]
+        cmd = [sys.executable, "-B", str(patch_script), str(exefs_dir / mod), str(out_code_dir), mod]
         r = subprocess.run(cmd, env=env, cwd=str(REPO))
         if r.returncode != 0:
             raise RuntimeError(f"patch_nso.py (DM_TARGET=x64) failed on '{mod}' with exit code {r.returncode}")
+        for suffix in (".patched.bin", ".fixups.tsv"):
+            if not (out_code_dir / (mod + suffix)).is_file():
+                raise RuntimeError(f"Missing rewrite output: {mod}{suffix}")
         pct = 25 + int(17 * (idx + 1) / len(mods))
         emit(progress_mode, {"ev": "step", "step": "rewrite", "pct": pct, "msg": f"Rewrote {mod} ({idx + 1}/{len(mods)})"})
     key_file.write_text(digest + "\n", encoding="utf-8")

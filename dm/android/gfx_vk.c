@@ -239,10 +239,16 @@ static int vk_try(char *why, size_t nwhy) {
     // Which driver runs the Adreno: Qualcomm's, or Turnip (libadrenotools loads one with DM_VK_DRIVER). Builders name Turnip's device differently ("Turnip Adreno (TM) 650",
     // "PurpleVK-public Adreno (TM) 650", Mr. Purple's T30 "Adreno (TM) 840 (git-62ac221a33)/unknown"), so the driver ID decides: VkPhysicalDeviceDriverProperties, core in 1.2
     // and VK_KHR_driver_properties before. Without either, Qualcomm's driverVersion has its top bit set (0x80267062 on an Adreno 730, 0x8032004a on an 830) and Mesa's does not
+    int avoid_host_import = 0;
     { VkDriverId id = 0;
       if (has_ext(de, nd, "VK_KHR_driver_properties") || VK_API_VERSION_MINOR(g_vk.props.apiVersion) >= 2 || VK_API_VERSION_MAJOR(g_vk.props.apiVersion) > 1) {
           VkPhysicalDeviceDriverProperties dp = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
           VkPhysicalDeviceProperties2 p2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &dp}; vkGetPhysicalDeviceProperties2(g_vk.pd, &p2); id = dp.driverID;
+#ifdef DM_WINDOWS_X64
+          // RTX 4060 Laptop, 555.97: importing guest pools loses the device during Sword's title sequence.
+          avoid_host_import = id == VK_DRIVER_ID_NVIDIA_PROPRIETARY && !strcmp(dp.driverInfo, "555.97") &&
+                              !strcmp(g_vk.props.deviceName, "NVIDIA GeForce RTX 4060 Laptop GPU");
+#endif
           LOG("[vk] driver ID %d: %s, %s", (int)id, dp.driverName, dp.driverInfo); }
       g_driver_id = (int)id;
       g_qcom_driver = id ? id == VK_DRIVER_ID_QUALCOMM_PROPRIETARY : g_vk.props.vendorID == 0x5143 && (g_vk.props.driverVersion & 0x80000000u); }
@@ -307,6 +313,10 @@ static int vk_try(char *why, size_t nwhy) {
     // VK_EXT_external_memory_host: zero-copy host pointer import for large static pools (e.g. indirect draw index buffers > GC_MAXN). DM_VK_EXT_HOST_MEM=0: off
     VkDeviceSize eh_align = 0;
     { const char *e = getenv("DM_VK_EXT_HOST_MEM");
+      if (avoid_host_import && (!e || !*e)) {
+          LOG("[vk] external memory host: off for RTX 4060 Laptop driver 555.97 (DM_VK_EXT_HOST_MEM=1 to override)");
+          e = "0";
+      }
       if (!(e && *e == '0') && has_ext(de, nd, "VK_EXT_external_memory_host")) {
           VkPhysicalDeviceExternalMemoryHostPropertiesEXT ehp = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT};
           VkPhysicalDeviceProperties2 p2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &ehp};

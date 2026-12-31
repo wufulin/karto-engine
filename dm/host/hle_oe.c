@@ -609,14 +609,25 @@ HLE_FORCE("_ZN2nn2oe27GetNotificationMessageEventEv", "notification event: the h
 // The Dark Prince's IL2CPP collector could not suspend a waiter blocked in the former host condition variable. On the caller's stack the SDK wait enters the
 // normal SVC gate, which can suspend it and report its guest registers and stack. Event setup and queue access still use the big-stack entries above.
 HLE_FORCE_DIRECT("_ZN2nn2oe22PopNotificationMessageEv", "system notification queue (blocking); waits through the SDK on the queue's event", uint32_t, h_oe_PopMsg, void) {
+#ifdef DM_X64
+    unsigned (*try_pop)(uint32_t *) = h_oe_TryPopMsg;
+    void *(*get_event)(void) = h_oe_GetMsgEv;
+#else
     unsigned (*try_pop)(uint32_t *) = (void *)h_oe_TryPopMsg_bs;
+    void *(*get_event)(void) = (void *)h_oe_GetMsgEv_bs;
+#endif
     uint32_t message;
     if (try_pop(&message)) return message;
-    void *(*get_event)(void) = (void *)h_oe_GetMsgEv_bs;
     void *event = get_event();
     void (*wait)(void *) = guest_sym("_ZN2nn2os15WaitSystemEventEPNS0_15SystemEventTypeE");
     if (!wait) die("nn::os::WaitSystemEvent missing");
-    do { wait(event); } while (!try_pop(&message));
+    do {
+#ifdef DM_X64
+        dm_x64_call1((const void *)wait, (uintptr_t)event);
+#else
+        wait(event);
+#endif
+    } while (!try_pop(&message));
     return message;
 }
 // bool arguments: Switch callers do not extend them, declared as unsigned and only the low 8 bits are looked at

@@ -440,7 +440,9 @@ static inline int dm_setname_two(pthread_t t, const char *n) { (void)t; return d
 #define pthread_setname_np(...) DM_SETNAME_PICK(__VA_ARGS__, dm_setname_two, dm_setname_self)(__VA_ARGS__)
 #define DM_SETNAME_PICK(a, b, f, ...) f
 static inline int pthread_threadid_np(pthread_t t, uint64_t *id) { (void)t; *id = (uint64_t)dm_win_tid(); return 0; }
-static inline int pthread_cond_timedwait_relative_np(pthread_cond_t *c, pthread_mutex_t *m, const struct timespec *rel) {
+// Keep the fallback private even when Winpthreads provides its own inline function.
+#define pthread_cond_timedwait_relative_np dm_win_cond_timedwait_relative
+static inline int dm_win_cond_timedwait_relative(pthread_cond_t *c, pthread_mutex_t *m, const struct timespec *rel) {
     struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts);
     ts.tv_sec += rel->tv_sec; ts.tv_nsec += rel->tv_nsec;
     if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }

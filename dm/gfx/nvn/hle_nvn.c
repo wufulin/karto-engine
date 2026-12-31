@@ -2004,11 +2004,18 @@ static uint8_t *ctlseg_take(void) {
     if (b == CTLSEG_SZ || b % (16u << 20) == 0) LOG("[nvn] the game gave no control memory when asked, the host lends a block (%llu KB so far)", (unsigned long long)(b >> 10));
     return m;
 }
+static void notify_memory(cmd_t *o, NVNcommandBufferMemoryEvent event, size_t size) {
+#ifdef DM_X64
+    dm_x64_call4((const void *)o->cb, (uintptr_t)o, event, size, (uintptr_t)o->cb_data);
+#else
+    o->cb((NVNcommandBuffer *)o, event, size, o->cb_data);
+#endif
+}
 static void ctl_put(cmd_t *o, uint64_t e) {
     uint32_t need = e & CTL_LAST ? 8 : 16;
     for (int tries = 0; !o->ctl_mem || o->ctl_size - o->ctl_used < need; tries++) {
         if (!o->cb || tries == 2) { ctl_set(o, ctlseg_take(), CTLSEG_SZ); break; }
-        o->cb((NVNcommandBuffer *)o, NVN_COMMAND_BUFFER_MEMORY_EVENT_OUT_OF_CONTROL_MEMORY, need, o->cb_data);
+        notify_memory(o, NVN_COMMAND_BUFFER_MEMORY_EVENT_OUT_OF_CONTROL_MEMORY, need);
     }
     uint8_t *p = o->ctl_mem + o->ctl_used;
     // ctlseg_take aborts on allocation failure; otherwise the loop requires non-null ctl_mem with room for this entry. The analyzer loses the allocator's check in the SBT test.
@@ -2040,11 +2047,7 @@ static __attribute__((noinline, cold)) uint8_t *cmd_alloc_slow(cmd_t *o, uint32_
         if (cs_on()) { pthread_mutex_lock(&g_cs_mu); g_cs.cbs++; pthread_mutex_unlock(&g_cs_mu); }
         { static int cblog = -1; if (cblog < 0) cblog = getenv("DM_NVN_CBLOG") != NULL; static uint64_t ncb;
           if (cblog && (++ncb <= 40 || ncb % 1000 == 0)) LOG("[nvn] command memory callback #%llu cmd=%p need %u (used in this segment %ld)", (unsigned long long)ncb, (void *)o, size, o->cur && o->end ? (long)(o->cur - (o->end - 1)) : -1L); }
-#ifdef DM_X64
-        dm_x64_call4((const void *)o->cb, (uint64_t)(uintptr_t)o, NVN_COMMAND_BUFFER_MEMORY_EVENT_OUT_OF_COMMAND_MEMORY, size, (uint64_t)(uintptr_t)o->cb_data);
-#else
-        o->cb((NVNcommandBuffer *)o, NVN_COMMAND_BUFFER_MEMORY_EVENT_OUT_OF_COMMAND_MEMORY, size, o->cb_data);
-#endif
+        notify_memory(o, NVN_COMMAND_BUFFER_MEMORY_EVENT_OUT_OF_COMMAND_MEMORY, size);
     }
     if (cs_on()) { pthread_mutex_lock(&g_cs_mu); g_cs.bytes += size; g_cs.recs++; pthread_mutex_unlock(&g_cs_mu); }
     uint8_t *p = o->cur; o->cur += size; o->used += size; put_hdr(p, 0, size);

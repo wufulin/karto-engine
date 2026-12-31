@@ -51,6 +51,16 @@ static inline FILE *dm_msl_open_shader_tsv(const char *msl_dir, const char *rel_
         return NULL;
     }
     if (out_from_trailer) *out_from_trailer = 1;
+#ifdef DM_WINDOWS_X64
+    // The CRT has no fmemopen. Keep the stream seekable, including empty tables.
+    FILE *f = tmpfile();
+    if (f && (fwrite(tbuf, 1, tlen, f) != tlen || fseek(f, 0, SEEK_SET))) {
+        fclose(f);
+        f = NULL;
+    }
+    free(tbuf);
+    return f;
+#else
     if (!tlen) {
         free(tbuf);
         return fopen("/dev/null", "r");
@@ -62,6 +72,7 @@ static inline FILE *dm_msl_open_shader_tsv(const char *msl_dir, const char *rel_
     }
     *out_tbuf = tbuf;
     return f;
+#endif
 }
 
 #ifdef __OBJC__

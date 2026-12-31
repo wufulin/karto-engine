@@ -85,7 +85,11 @@ HLE_FORCE("_ZN2nn2os6detail21AddressSpaceAllocatorC1Emmm",
     pthread_once(&g_sa_once, stack_alloc_resolve);
     if (!g_orig_ctor_c1) die("AddressSpaceAllocator::C1 not found in sdk");
     sdk0_rewrite_region(&start, &end);
+#ifdef DM_X64
+    dm_x64_call4((const void *)g_orig_ctor_c1, (uintptr_t)self, start, end, guard);
+#else
     g_orig_ctor_c1(self, start, end, guard);
+#endif
     stack_alloc_track(self, start, end, (size_t)guard, 0);
 }
 
@@ -95,7 +99,11 @@ HLE_FORCE("_ZN2nn2os6detail21AddressSpaceAllocatorC2Emmm",
     pthread_once(&g_sa_once, stack_alloc_resolve);
     if (!g_orig_ctor_c2) die("AddressSpaceAllocator::C2 not found in sdk");
     sdk0_rewrite_region(&start, &end);
+#ifdef DM_X64
+    dm_x64_call4((const void *)g_orig_ctor_c2, (uintptr_t)self, start, end, guard);
+#else
     g_orig_ctor_c2(self, start, end, guard);
+#endif
     stack_alloc_track(self, start, end, (size_t)guard, 0);
 }
 
@@ -104,7 +112,11 @@ HLE_FORCE("_ZN2nn2os6detail25AddressSpaceAllocatorBaseImmEC2EmmmPKNS1_36AddressS
           void, h_asa_base_ctor, void *self, uint64_t start, uint64_t end, uint64_t guard, const void *forbidden, size_t forbidden_count) {
     pthread_once(&g_sa_once, stack_alloc_resolve);
     if (!g_orig_base_ctor) die("AddressSpaceAllocatorBase::C2 not found in sdk");
+#ifdef DM_X64
+    dm_x64_call6((const void *)g_orig_base_ctor, (uintptr_t)self, start, end, guard, (uintptr_t)forbidden, forbidden_count);
+#else
     g_orig_base_ctor(self, start, end, guard, forbidden, forbidden_count);
+#endif
     stack_alloc_track(self, start, end, (size_t)guard, forbidden_count);
 }
 
@@ -115,7 +127,11 @@ HLE_FORCE("_ZN2nn2os6detail21AddressSpaceAllocator13AllocateSpaceEmm",
     size_t guard = 0;
     if (stack_alloc_lookup(self, &guard)) return dm_stack_alloc(size, align, 0, guard);
     if (!g_orig_alloc_v1) die("AddressSpaceAllocator::AllocateSpace not found in sdk");
+#ifdef DM_X64
+    return dm_x64_call3((const void *)g_orig_alloc_v1, (uintptr_t)self, size, align);
+#else
     return g_orig_alloc_v1(self, size, align);
+#endif
 }
 
 HLE_FORCE("_ZN2nn2os6detail25AddressSpaceAllocatorBaseImmE13AllocateSpaceEmmm",
@@ -125,7 +141,11 @@ HLE_FORCE("_ZN2nn2os6detail25AddressSpaceAllocatorBaseImmE13AllocateSpaceEmmm",
     size_t guard = 0;
     if (stack_alloc_lookup(self, &guard)) return dm_stack_alloc(size, align, align_offset, guard);
     if (!g_orig_alloc_v2) die("AddressSpaceAllocatorBase::AllocateSpace(3) not found in sdk");
+#ifdef DM_X64
+    return dm_x64_call4((const void *)g_orig_alloc_v2, (uintptr_t)self, size, align, align_offset);
+#else
     return g_orig_alloc_v2(self, size, align, align_offset);
+#endif
 }
 
 HLE_FORCE("_ZN2nn2os6detail25AddressSpaceAllocatorBaseImmE13AllocateSpaceEmmmPFmmE",
@@ -135,5 +155,9 @@ HLE_FORCE("_ZN2nn2os6detail25AddressSpaceAllocatorBaseImmE13AllocateSpaceEmmmPFm
     size_t guard = 0;
     if (stack_alloc_lookup(self, &guard)) return dm_stack_alloc(size, align, align_offset, guard);
     if (!g_orig_alloc_v3) die("AddressSpaceAllocatorBase::AllocateSpace(4) not found in sdk");
+#ifdef DM_X64
+    return dm_x64_call5((const void *)g_orig_alloc_v3, (uintptr_t)self, size, align, align_offset, (uintptr_t)random_fn);
+#else
     return g_orig_alloc_v3(self, size, align, align_offset, random_fn);
+#endif
 }
