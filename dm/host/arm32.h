@@ -117,7 +117,9 @@ _Static_assert(offsetof(arm32_ctx_t, guest_base) == ARM32_CTX_GBASE_OFF, "guest_
 _Static_assert(offsetof(arm32_ctx_t, host_sp_save) == ARM32_CTX_HOST_SP_OFF, "host_sp_save");
 
 // Global 32-bit mode state (strong definitions in hle_arm32.c; weak no-op defaults for standalone host unit tests)
-#ifdef DM_ARM32_IMPL
+// COFF cannot coalesce these weak function bodies across translation units.
+// Windows omits hle_arm32.c and emits the fallback once in plat_windows.c.
+#if defined(DM_ARM32_IMPL) || (defined(DM_WINDOWS_X64) && !defined(DM_ARM32_STUBS))
 extern int g_is_arm32;
 extern uint8_t *g_guest32_base;
 extern arm32_mod_desc_t *g_arm32_mod_dir[65536];

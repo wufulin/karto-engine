@@ -23,7 +23,9 @@
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
 #include <sys/sysctl.h>
+#define DM_ARM32_STUBS 1
 #include "dm.h"
+#include "arm32.h"
 #include "x64_jit.h"
 
 // ---- Thread-local ARM64 register slots (0=K18, 1=KTLS/tpidr_el0, 2=KTLR/tpidrro_el0, 3=KGATE) ----
@@ -921,6 +923,14 @@ int dm_win_file_id(int fd, uint64_t *device, uint64_t *inode) {
     *device = info.dwVolumeSerialNumber;
     *inode = ((uint64_t)info.nFileIndexHigh << 32) | info.nFileIndexLow;
     return 0;
+}
+
+int dm_win_unlock(int fd) {
+    HANDLE h = (HANDLE)_get_osfhandle(fd);
+    OVERLAPPED ov = {0};
+    if (UnlockFileEx(h, 0, MAXDWORD, MAXDWORD, &ov)) return 0;
+    errno = EIO;
+    return -1;
 }
 
 int dm_win_lock_exclusive(int fd, int nonblocking) {

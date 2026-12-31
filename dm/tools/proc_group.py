@@ -120,9 +120,10 @@ class Group:
     def __init__(self, cmd, grace=None, drain=None, **popen):   # grace, drain: GRACE and DRAIN when None
         self.grace, self.drain = GRACE if grace is None else grace, DRAIN if drain is None else drain
         self.paused, self.stragglers, self.done = False, [], False
+        self.job = None
         if os.name == 'nt':
             popen['creationflags'] = popen.get('creationflags', 0) | subprocess.CREATE_NO_WINDOW
-        self.p = subprocess.Popen([str(c) for c in cmd], start_new_session=os.name != 'nt', **popen)
+        self.p = subprocess.Popen([str(c) for c in cmd], start_new_session=sys.platform != 'win32', **popen)
         self.pgid = self.p.pid
         if os.name == 'nt':
             try: self.job = _WindowsJob(self.p)
@@ -166,7 +167,8 @@ class Group:
     def finish(self):
         """After the direct child's exit (waits for it): drain seconds for the other members to go, then stop() those left, listed in stragglers. → the child's exit status"""
         self.p.wait(); self.done = True
-        if os.name == 'nt':
+        if sys.platform == 'win32':
+            if self.job is None: return self.p.returncode
             end = time.monotonic() + self.drain
             while self.job.active() and time.monotonic() < end: time.sleep(TICK)
             if self.job.active():
@@ -184,7 +186,7 @@ class Group:
         The direct child's exit is seen whether or not output comes; finish() then waits for the rest of the group"""
         out = self.p.stdout
         assert out is not None, 'lines() reads a group started with stdout=PIPE'
-        if os.name == 'nt':
+        if sys.platform == 'win32':
             yield from _windows_output(self)
             return
         fd = out.fileno()
@@ -217,11 +219,19 @@ def stop_all(groups, sig=signal.SIGTERM):
     groups = list(groups)
     if not groups: return
     for g in groups: g.done = True
-    if os.name == 'nt':
+    if sys.platform == 'win32':
         for g in groups:
-            g.job.close(terminate=True)
-            if g.p.poll() is None: g.p.terminate()
-        for g in groups: g.p.wait()
+            if g.p.poll() is not None: continue
+            try:
+                subprocess.run(['taskkill', '/T', '/F', '/PID', str(g.p.pid)], capture_output=True,
+                               creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0), timeout=GRACE)
+            except (OSError, subprocess.TimeoutExpired) as e:
+                print(f'taskkill failed for build tool {g.p.pid}: {e}', file=sys.stderr)
+            if g.p.poll() is None: g.p.kill()   # use the child handle if the tree could not be stopped
+            g.p.wait()
+        # The launcher may have exited before taskkill could find its descendants.
+        for g in groups:
+            if g.job is not None: g.job.close(terminate=True)
         return
     late = None
     def still_alive(pool):
