@@ -1,4 +1,5 @@
 """Exercise the actual Windows rewrite subprocess contract with synthetic inputs."""
+import importlib
 import sys
 import tempfile
 import unittest
@@ -6,7 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 with patch.object(sys, "path", [str(Path(__file__).resolve().parents[3] / "scripts"), *sys.path]):
-    import build_windows_x64_from_nsp as pack
+    pack = importlib.import_module("build_windows_x64_from_nsp")
 
 
 class WindowsRewrite(unittest.TestCase):
