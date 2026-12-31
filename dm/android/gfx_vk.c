@@ -649,7 +649,7 @@ typedef struct { int st; size_t off, row_bytes, rows, src_pitch, dst_pitch; uint
                  // another kind of draw (a mesh draw, a capture) reads it; tf: transform feedback capture write-back (tf_capture -> tf_end promotes to fwd)
                  int og, gsnap, wlok, tf; wl_st wl; int gsnap_blk; size_t gsnap_off, gsnap_rb; } wb_t;
 typedef struct { VkBuffer b; VkDeviceMemory m; uint8_t *p; VkDeviceSize n, used; } arena_blk;
-typedef struct { int kind; volatile uint32_t *val; uint32_t mode, v; uint64_t addr; uint32_t type; uint64_t q0, q1, rseq; } post_op;   // kind 1 event, 2 counter, 3 samples passed (occlusion queries q0..q1), 4 a GPU timestamp; rseq: a report's serial (post)
+typedef struct { int kind; volatile uint32_t *val; uint32_t mode, v; uint64_t addr; uint32_t type; uint64_t q0, q1, rseq, queue_serial; } post_op;   // kind 1 event, 2 counter, 3 samples passed (occlusion queries q0..q1), 4 a GPU timestamp; rseq: a report's serial (post)
 typedef struct { int kind; uint64_t h; } dead_t;
 typedef struct { int blk; VkDeviceSize off; const uint8_t *tab; } gm_logref;
 static int gm_store_wait(void); static uint64_t g_gm_store_hits;   // gfx_vk_gmem.inc: a chunk's raw stores count as a GPU write anywhere until it completes (DM_VK_RAW_GMEM_STORE_WAIT)   // a raw store write log in arena block blk, and the pool table its bits index (gfx_vk_gmem.inc gm_bind)
@@ -714,7 +714,9 @@ static void *chunk_thread(void *arg); static int stg_pool_on(void);
 // pass), each a numbered slot; a report notes the slots since the reset and, when its chunk completes, writes their sum. The completion thread copies every chunk's query
 // results into g_qres by slot first. The replay used to write 0: everything a game tests for visibility was fully hidden (nvn_mtl.m found culled lights the same way)
 enum { QRES = 1 << 16 };
-static uint64_t g_qres[QRES], g_qslot;   // results by slot (a ring), the next slot
+static uint64_t queue_samples(uint64_t first, uint64_t end, uint64_t serial);
+static _Atomic uint64_t g_queue_switches, g_queue_restores;
+static uint64_t g_qres[QRES], g_qslot, g_qowner[QRES], g_queue_serial;   // results by slot (a ring), the next slot
 static int g_q_on = 0, g_q_act = -1; static uint64_t g_q_win;   // counting since a reset; the query open in the current pass (chunk-local index; -2: a stretch counted with no query, occl_mode 0); the window's first slot
 static uint64_t g_q_reports, g_q_queries, g_q_noq, g_q_resets, g_ts_reports, g_qr_cmd; static _Atomic uint64_t g_qr_host;   // g_qr_*: queries reset in command buffers / on the host (Query resets below)
 // DM_VK_OCCLUSION (env.txt, or a game's android_defaults.txt): what a draw stretch between two samples-passed reports records. `precise` (the default): an occlusion query with
@@ -3490,7 +3492,7 @@ void mtl_exec(const uint8_t *p) {
             case OP_SIGNAL_EVENT: { volatile uint32_t *val; uint32_t m, v; memcpy(&val, a, 8); memcpy(&m, a + 8, 4); memcpy(&v, a + 12, 4); mtl_sub_event(val, m, v); break; }
             case OP_REPORT_COUNTER: { uint64_t t, ad; memcpy(&t, a, 8); memcpy(&ad, a + 8, 8);
                 rc_note(ad, t == 0 || t == 0x10 ? 1 : t == NVN_COUNTER_TYPE_SAMPLES_PASSED ? 3 : 2);
-                if (t == NVN_COUNTER_TYPE_SAMPLES_PASSED) { occl_end(); g_q_reports++; post((post_op){3, NULL, 0, 0, ad, (uint32_t)t, g_q_on ? g_q_win : g_qslot, g_qslot}); }
+                if (t == NVN_COUNTER_TYPE_SAMPLES_PASSED) { occl_end(); g_q_reports++; post((post_op){3, NULL, 0, 0, ad, (uint32_t)t, g_q_on ? g_q_win : g_qslot, g_qslot, .queue_serial = g_queue_serial}); }
                 else if ((t == 0 || t == 0x10) && ts_first_on() && !C && cur()) { g_ts_first++; goto ts_gpu; }   // the first command of a submission: opens its chunk (below)
                 else if (C && C->tq && C->ntq < 256 && (t == 0 || t == 0x10)) {   // a timestamp: written by the GPU at this point of the commands, so two of them time the GPU work between
                     // (Super Mario Bros. Wonder times its frame's GPU work for its dynamic resolution; the host used to write every report of a chunk with one time, its completion)
@@ -3550,7 +3552,7 @@ static void post_apply(const post_op *o) {   // the completion thread, when the 
     int ts = 0;   // render_cond is evaluated for every game: timestamp report counter field is 0
     uint64_t now = gpu_ticks(), rec[2] = {o->type == NVN_COUNTER_TYPE_SAMPLES_PASSED ? 0 : ts ? now : 0, now};
     if (o->kind == 4) { rec[0] = ts ? o->q1 : 0; rec[1] = o->q1; }   // a timestamp the GPU wrote where the report was (gfx_vk.c OP_REPORT_COUNTER)
-    if (o->kind == 3) { uint64_t sum = 0, a = o->q1 - o->q0 > QRES ? o->q1 - QRES : o->q0; for (uint64_t q = a; q < o->q1; q++) sum += g_qres[q % QRES]; rec[0] = sum; }
+    if (o->kind == 3) rec[0] = queue_samples(o->q0, o->q1, o->queue_serial);
     dm_guest_write_prepare((void *)(uintptr_t)o->addr, sizeof rec); memcpy((void *)(uintptr_t)o->addr, rec, sizeof rec);
     atomic_store_explicit(&g_rc_applied, o->rseq, memory_order_release);   // landed: before the events after it in this chunk are published (rc_pend.h)
 }
@@ -3860,6 +3862,9 @@ void mtl_mem_stat(unsigned long long frame, unsigned long long mb) { LOG("[vk] f
     sbc_stat();
     LOG("[vk] support buffer: %llu stages wrote it, %llu left it unwritten (no module reads binding 0) (cumulative; gfx_vk_draw.inc stage_set)", (unsigned long long)g_sup_written, (unsigned long long)g_sup_skipped);
     gm_stat();   // raw global memory (gfx_vk_gmem.inc), with DM_VK_RAW_GMEM=1
+    if (atomic_load(&g_queue_switches))
+        LOG("[vk] NVN replay queues: %llu switches, %llu restores (cumulative)",
+            (unsigned long long)atomic_load(&g_queue_switches), (unsigned long long)atomic_load(&g_queue_restores));
     if (g_rq) LOG("[vk] recorder: %llu calls queued (%llu of them descriptor set writes, %llu more written directly after a drain), %llu drains, %llu made directly; the replay waited %.1f ms for it (cumulative; gfx_vk_rec.inc)",
                   (unsigned long long)g_rq_records, (unsigned long long)g_rq_desc, (unsigned long long)g_rq_desc_direct, (unsigned long long)g_rq_drains, (unsigned long long)g_rq_direct, atomic_load(&g_rq_waits_ns) / 1e6);
     if (set_reuse()) { static unsigned long long f0; static uint64_t h0, m0;   // per frame since the last line
@@ -3974,9 +3979,6 @@ uint64_t mtl_completed_fence(void) { return atomic_load(&g_done); }
 // Called by the game's thread as it submits (nvn_queue_submit) and by the replay thread before each continuation: both join this frame's performance hint session
 // (hint_note), as the game's render thread did when it replayed its own submissions. The prewarm starts at the 30th present (mtl_present)
 void mtl_prepare(void) { hint_note(); }
-// One replay state for every NVN queue, as before the scheduler (nvn_mtl.m keeps one per queue): a game's second queue (Fire Emblem: Three Houses) sees the first's bindings
-void mtl_queue_activate(uint64_t serial) { static uint64_t last; if (last && serial != last) RED_ONCE(130, "a second NVN queue submits: the Vulkan replay shares one state between queues"); last = serial; }
-void mtl_queue_forget(uint64_t serial) { (void)serial; }
 // A program snapshot needs nothing kept alive here: shaders are found by the program's serial (hle_nvn.c prog_key, prog_c1) and stay in the shader cache
 void mtl_prog_snapshot(prog_t *copy, const prog_t *source) { *copy = *source; }
 void mtl_prog_unpin(prog_t *p) { (void)p; }
@@ -4008,35 +4010,7 @@ static int tex_pinned_release(uint64_t serial) {
     pthread_mutex_lock(&g_pin_mu); tex_pin *p = nvn_hm_get(&g_pins, &serial); if (p) p->released = 1; pthread_mutex_unlock(&g_pin_mu);
     return p != NULL;
 }
-// NVN's bound state carries over to the next submission, but a job's snapshots go once it is replayed: at each commit the bound programs and render targets are copied into
-// the replay's own, as nvn_mtl.m queue_program_preserve and rt_preserve_bound do, and the targets' serials stay pinned while bound. Read every source before writing: a stage
-// may already point into the copies. g_bk held
-static prog_t g_own_prog[6]; static tex_t g_own_rt[9]; static uint64_t g_rt_pin[9];
-static void bound_preserve(void) {
-    const prog_t *b[6] = {D.bst[0], D.bst[1], D.bst[2], D.bst[3], D.bst[4], D.cprog};
-    int need = 0; for (int i = 0; i < 6; i++) need |= b[i] && (b[i] < g_own_prog || b[i] >= g_own_prog + 6);
-    if (need) {
-        prog_t next[6]; const prog_t *from[6]; int idx[6], n = 0;
-        for (int i = 0; i < 6; i++) {
-            idx[i] = -1; if (!b[i]) continue;
-            int k = 0; while (k < n && from[k] != b[i]) k++;
-            if (k == n) { from[n] = b[i]; next[n++] = *b[i]; }
-            idx[i] = k;
-        }
-        memcpy(g_own_prog, next, (size_t)n * sizeof *next);
-        for (int i = 0; i < 5; i++) D.bst[i] = idx[i] < 0 ? NULL : &g_own_prog[idx[i]];
-        D.cprog = idx[5] < 0 ? NULL : &g_own_prog[idx[5]];
-    }
-    if (!R.has_rt) return;
-    const tex_t *src[9]; tex_t next[9]; unsigned pend = 0;
-    for (int k = 0; k < 9; k++) {
-        src[k] = k == 8 ? R.rt.depth : k < R.rt.n ? R.rt.color[k] : NULL;
-        uint64_t ser = src[k] ? src[k]->serial : 0;
-        if (ser != g_rt_pin[k]) { mtl_tex_pin(ser); if (g_rt_pin[k] && tex_unpin_(g_rt_pin[k])) tex_drop(g_rt_pin[k]); g_rt_pin[k] = ser; }
-        if (src[k] && src[k] != &g_own_rt[k]) { next[k] = *src[k]; pend |= 1u << k; }
-    }
-    for (int k = 0; k < 9; k++) if (pend >> k & 1) { g_own_rt[k] = next[k]; if (k == 8) R.rt.depth = &g_own_rt[k]; else R.rt.color[k] = &g_own_rt[k]; }
-}
+#include "gfx_vk_queue.inc"
 
 // The rest of the interface Metal gives and Android does not need yet
 void mtl_tex_gpu_written(const tex_t *t) { (void)t; }   // Metal's record of GPU-written storage (tex_cpu_content); tex_init_fill here decides by the pool's flags
