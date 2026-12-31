@@ -1648,6 +1648,7 @@ static void occl_begin(void) {   // a draw while samples passed are counted: ins
         }
         mode = g_occl_auto_skip ? 0 : 2;
     }
+    g_qowner[g_qslot % QRES] = g_queue_serial;
     if (!mode) { g_qres[g_qslot++ % QRES] = 1; g_q_act = -2; g_q_noq++; return; }   // the stretch's slot reads 1 with no query (DM_VK_OCCLUSION=0 or auto-skipped; the completion thread reads only the slots of queries)
     g_q_act = C->nq++; C->qg[g_q_act] = g_qslot++; g_q_queries++;
     vkCmdBeginQuery(C->cb, C->qp, (uint32_t)g_q_act, mode == 2 && g_vk_feat.occlusionQueryPrecise ? VK_QUERY_CONTROL_PRECISE_BIT : 0);

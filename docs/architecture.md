@@ -27,3 +27,11 @@ On Android, `dm/host/hle_svc.c` tries the SDK 0 and low-address reservations fir
 The Vulkan mesh wrapper reuses existing invocation and workgroup built-ins. For SPIR-V 1.4 and later the compute emulation uses Block with StorageBuffer, and the spill and subgroup rewrites list their new globals in OpEntryPoint. Older compute modules retain their previous buffer and interface rules. The four corresponding `test_spv_*` suites in `dm/tools/tests` validate synthetic modules without a device.
 
 A push to main whose head commit contains `[skip release]` skips the automatic GUI DMG release. Manual dispatch and pull request checks are unchanged.
+
+# NVN queue state on Vulkan
+
+The scheduler in dm/gfx/nvn/nvn_queue.inc activates a serial under the submission lock before replay. Vulkan commits each node independently (dm/android/replay_shared.inc). Previously a second queue inherited the last queue's bindings. Now dm/android/gfx_vk_queue.inc saves draw state, render targets, scissor, strides, conditional rendering and the occlusion window on a switch. A new serial starts with NVN defaults. A resumed serial advances the pipeline generation because restoring a snapshot bypasses normal dirty tracking.
+
+The active state still lives in D, R and S. At commit, bound programs and textures move into stable per-queue storage before the job retires. Queue finalization releases that queue's texture pins under the backend lock. Query results share the existing bounded ring, with the issuing serial recorded per slot and report so completion never dereferences retired queue storage. Device resources and GPU submission order remain shared. Enabling future cross-queue coalescing would require preserving bindings before each switch.
+
+The CPU regression in dm/android/tests/t_vk_queue.c exercises activation, reuse, interleaved samples, pin ownership and finalization. The Vulkan statistics log counts switches and restores separately.
