@@ -665,7 +665,7 @@ static void test_m4_end_local_preserves_cb_state(void) {
     id<MTLTexture> dt = [g_dev newTextureWithDescriptor:td];
     CHECK(dt != nil, "created depth texture for tex_zero_fill check");
     if (dt) {
-        tex_zero_fill(dt);
+        tex_zero_fill(dt, is_astc4(dt.pixelFormat));
         CHECK(g_last_end_relaxed == 1 && g_prim_pend == 1 && g_rp_wrote_buf == 1 && g_rpw_n == 1,
               "tex_zero_fill render clear on g_up_cb preserves g_cb relaxed/prim/wrote/rpw state");
     }

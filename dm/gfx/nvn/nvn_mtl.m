@@ -11634,7 +11634,7 @@ static void wt_trim(int all) {
         for (NvPkg *pk in rm) [g_wt_alias_pkgs removeObject:pk];
     }
     pthread_mutex_unlock(&g_wt_mu);
-    for (int i = 0; i < nd; i++) CFRelease(drops[i]);
+    for (int i = 0; i < nd; i++) CFBridgingRelease(drops[i]);
     [drop_al removeAllObjects];
     }
 }
