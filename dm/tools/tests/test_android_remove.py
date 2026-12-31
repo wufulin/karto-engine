@@ -6,10 +6,12 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
-from test_android_saves import ANDROID_JAR, JDK, files_of, tree
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from test_android_saves import ANDROID_JAR, JDK, files_of, tree   # noqa: E402
 
 REPO = Path(__file__).resolve().parents[3]
 TID, OTHER = '0100000011D90000', '01006F8002326000'

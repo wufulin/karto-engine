@@ -224,11 +224,7 @@ class NoneTranslated(unittest.TestCase):
         pkg = self.work / 'shader/pkg'; pkg.mkdir(parents=True); (pkg / 'ps_0.bin').write_bytes(b''.join(test_spv_build.record(i) for i in range(3)))
         if os.name == 'nt': self.xlate = self.tmp / 'xlate.cmd'; self.xlate.write_text(f'@echo {self.GONE} 1>&2\n@exit /b 1\n')   # Windows runs a .cmd through cmd.exe
         else: self.xlate = self.tmp / 'xlate'; self.xlate.write_text(f'#!/bin/sh\necho "{self.GONE}" >&2\nexit 1\n'); self.xlate.chmod(0o755)
-        real = ba.bi.run
-        def run(cmd, log, env=None, on_line=None):   # the run as build_shaders asks for it, the stand-in in the dll's place
-            cmd = [str(c) for c in cmd]; cmd[cmd.index('--xlate') + 1] = str(self.xlate)
-            return real(cmd, log, env=env)
-        for p in (mock.patch.object(ba.bi, 'run', side_effect=run), mock.patch.object(ba.bi, 'PROG', mock.MagicMock()), mock.patch.object(ba.bi, 'split_shaders'),
+        for p in (mock.patch.object(ba, 'find_dmsh_xlate', return_value=self.xlate), mock.patch.object(ba.bi, 'PROG', mock.MagicMock()), mock.patch.object(ba.bi, 'split_shaders'),
                   mock.patch.object(ba.bi.rfs, 'source', side_effect=lambda p: p), mock.patch.object(ba, 'say')):
             p.start(); self.addCleanup(p.stop)
 

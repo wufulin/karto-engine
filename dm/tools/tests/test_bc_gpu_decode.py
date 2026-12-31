@@ -7,9 +7,11 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_spv_readonly import NDK, HOST, EXE, REPO   # noqa: E402
 
 SHADER = REPO / 'dm/android/shaders/bc_decode.comp'

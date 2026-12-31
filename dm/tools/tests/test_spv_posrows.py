@@ -12,6 +12,7 @@ import unittest
 REPO = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO / 'dm/android/tools'))
 import spv_android as sa   # noqa: E402  # pyright: ignore[reportMissingImports]  # dm/android/tools, put on the path above
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_spv_cbsize import SPV_AS, SPV_VAL   # noqa: E402
 
 # clip x = world x * c3[0].x + world y * c3[1].x + c3[3].x (an Fma), as Unreal's last transform, c3[3] read as the merged translator bounds it (a select, its test true); world x is stored once, world y twice (a phi: the walk stops there,
