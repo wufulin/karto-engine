@@ -8,6 +8,7 @@ The README covers packing and playing. This page is for working on nxnative itse
 
 - macOS 通用宿主与独立 iOS 应用读取 `game_profile.tsv`。共享壳通过游戏框架内的标记定位该框架的 `dm/game_profile.tsv`，在预加载前读取，避免误用壳应用的配置。
 - Android 和 Windows 按游戏构建。CMake 用 `game.py embedded` 生成同一份 TSV 的 UTF-8 字符串，由 `game_profile.c` 解析。多程序选择及 Karto 的网络、阴影和网格配置与宿主共用解析器。新增 ARM32 翻译路径仅用于 Apple 宿主。
+- 在 Windows 上打包 Android 时，共享脚本只注册可用的停止信号，直接读取工具的输出管道，取消时用 `taskkill /T /F` 停止仍在运行的工具及其子进程。工具退出后的进程组检查仅适用于 POSIX 系统。
 - Vulkan 回放使用与 Metal 相同的全局内存目录规划器。固定表头之后保留 Vulkan 页提示，再写入两级目录和宽地址回退表。表缓冲区和无物理指针设备使用的描述符槽位随录制批次完成后回收。更新时需重建着色器缓存。
 - 发布前，在主仓切换引擎锁定提交之前，先验证 Android 两份热修。第一份涉及新的低地址预留逻辑，需要把 Android 降档放在低地址尝试失败后的路径。回退时应同时恢复原锁定提交和与之匹配的补丁队列。Profile 收录与构建通过均不能证明游戏可玩。
 
