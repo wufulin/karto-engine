@@ -4,7 +4,7 @@ The README covers packing and playing. This page is for working on nxnative itse
 
 ## Karto 四端引擎同步
 
-这次以 nxnative 的 `61b000a` 为共同基线，将 `0581ea2` 的改动合入 Karto 引擎。下次同步应使用 README 记录的快照作为共同基线。不要用上游目录直接覆盖引擎，尤其要保留 Karto 的应用标识、存档路径、构建缓存、Android Vulkan 后端、Windows x64 运行时和 iOS 共享壳。
+这次以 nxnative 的 `61b000a` 为共同基线，将截至 `28ae8bf` 的改动合入 Karto 引擎。下次同步应使用 README 记录的快照作为共同基线。不要用上游目录直接覆盖引擎，尤其要保留 Karto 的应用标识、存档路径、构建缓存、Android Vulkan 后端、Windows x64 运行时和 iOS 共享壳。
 
 - macOS 通用宿主与独立 iOS 应用读取 `game_profile.tsv`。共享壳通过游戏框架内的标记定位该框架的 `dm/game_profile.tsv`，在预加载前读取，避免误用壳应用的配置。
 - Android 和 Windows 按游戏构建。CMake 用 `game.py embedded` 生成同一份 TSV 的 UTF-8 字符串，由 `game_profile.c` 解析。多程序选择及 Karto 的网络、阴影和网格配置与宿主共用解析器。新增 ARM32 翻译路径仅用于 Apple 宿主。
