@@ -7,3 +7,7 @@ At runtime, the x64 host calls guest allocators and NVN memory callbacks through
 The Win32 adapter in dm/windows_x64/plat_windows.c provides file identity and exclusive locks for dm/host/save_sync.c. Independent DM_SAVE directories must retain independent lock identities. Windows CRT timestamps have second precision. Cloud conflict handling and concurrent clients require separate validation. The archive traversal subset in dm/windows_x64/compat/fts.h skips dot entries and nested reparse points. Shader trailer reads in dm/gfx/msl_mount.h need a writable temporary directory.
 
 On NVIDIA GeForce RTX 4060 Laptop GPU with driver 555.97 on Windows, dm/android/gfx_vk.c defaults external host memory import off after device loss during Sword startup. DM_VK_EXT_HOST_MEM=1 explicitly opts back in. Graphics pipeline library selection is independent. A second NVN queue can still share replay state. Short offscreen sessions cannot establish long-term rendering stability.
+
+## Packaging process lifetime and compatibility
+
+On Windows, dm/tools/proc_group.py assigns the launcher to a Job Object after Popen. A reader thread forwards output through a queue so the supervisor can enforce the drain timeout and terminate lingering job members. A descendant created before assignment can escape supervision. POSIX signal-based pause and resume remain unavailable on Windows. See dm/tools/tests/test_group_pipe.py for the exit, cancellation and inherited-pipe cases.

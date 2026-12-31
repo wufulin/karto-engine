@@ -1,8 +1,5 @@
 """A subprocess in a process group of its own, which the caller owns with every process it starts (the NSP script's run and rewrite, regress.py's run_heavy and modules_for).
 
-Windows packing reads the tool's pipe directly and waits for the child. Cancellation ends its tree with taskkill /T, as in the Android desktop app.
-The process group, pause and post-exit membership checks below are POSIX-specific.
-
 The caller's interrupt does not reach that group by itself: Spyder's interrupt goes to its kernel alone, a front end's SIGTERM to the script alone, and a terminal's Ctrl-C to
 the terminal's foreground group, which this group is not in (a session of its own: no signal from the terminal reaches it, and a member that reads the terminal fails at once
 instead of stopping on SIGTTIN). So the group is stopped here:
@@ -46,6 +43,75 @@ def members(pgid):
     return out
 
 
+if sys.platform == 'win32':
+    class _WindowsJob:
+        """Track children of a packaging command even after the launcher exits."""
+        def __init__(self, process):
+            from ctypes import wintypes as wt
+            api = ctypes.WinDLL('kernel32', use_last_error=True)
+            api.CreateJobObjectW.argtypes = [ctypes.c_void_p, wt.LPCWSTR]
+            api.CreateJobObjectW.restype = wt.HANDLE
+            api.AssignProcessToJobObject.argtypes = [wt.HANDLE, wt.HANDLE]
+            api.TerminateJobObject.argtypes = [wt.HANDLE, wt.UINT]
+            api.QueryInformationJobObject.argtypes = [wt.HANDLE, ctypes.c_int, ctypes.c_void_p, wt.DWORD, ctypes.c_void_p]
+            api.CloseHandle.argtypes = [wt.HANDLE]
+            self.api = api
+            self.handle = api.CreateJobObjectW(None, None)
+            if not self.handle: raise ctypes.WinError(ctypes.get_last_error())
+            if not api.AssignProcessToJobObject(self.handle, process._handle):
+                error = ctypes.get_last_error()
+                self.close()
+                if process.poll() is None: raise ctypes.WinError(error)
+
+        def active(self):
+            if not self.handle: return False
+            # JOBOBJECT_BASIC_PROCESS_ID_LIST begins with two DWORD counts.
+            ids = (ctypes.c_size_t * 128)()
+            if not self.api.QueryInformationJobObject(self.handle, 3, ids, ctypes.sizeof(ids), None):
+                if ctypes.get_last_error() == 234: return True  # ERROR_MORE_DATA
+                raise ctypes.WinError(ctypes.get_last_error())
+            return bool(ctypes.c_uint32.from_buffer(ids).value)
+
+        def close(self, terminate=False):
+            if self.handle:
+                if terminate and not self.api.TerminateJobObject(self.handle, 1):
+                    raise ctypes.WinError(ctypes.get_last_error())
+                self.api.CloseHandle(self.handle)
+                self.handle = None
+
+
+def _windows_output(group):
+    # Windows selectors handle sockets only. Read a pipe on a worker while the owner
+    # monitors the child, including the case where a descendant holds the pipe open.
+    import queue
+    import threading
+    output = queue.Queue()
+    def read():
+        try:
+            for line in group.p.stdout:
+                output.put(line)
+        except OSError as exc:
+            output.put(exc)
+        finally:
+            output.put(None)
+    threading.Thread(target=read, daemon=True).start()
+    deadline = None
+    while True:
+        try:
+            item = output.get(timeout=TICK)
+        except queue.Empty:
+            if group.p.poll() is not None:
+                if deadline is None: deadline = time.monotonic() + group.drain
+                elif time.monotonic() >= deadline:
+                    group.stragglers.append((None, 'output holder'))
+                    group.stop()
+                    return
+            continue
+        if item is None: return
+        if isinstance(item, OSError): raise item
+        yield item.decode(locale.getpreferredencoding(False), errors='replace').replace('\r\n', '\n')
+
+
 class Group:
     """The direct child (p, a subprocess.Popen started with these Popen arguments; for lines(), stdout=PIPE in binary mode) leads a new session and process group.
     `with Group(...) as g:` stops the group when the block ends by an exception, and finishes it (finish) when it ends otherwise.
@@ -54,8 +120,16 @@ class Group:
     def __init__(self, cmd, grace=None, drain=None, **popen):   # grace, drain: GRACE and DRAIN when None
         self.grace, self.drain = GRACE if grace is None else grace, DRAIN if drain is None else drain
         self.paused, self.stragglers, self.done = False, [], False
-        self.p = subprocess.Popen([str(c) for c in cmd], start_new_session=sys.platform != 'win32', **popen)
+        if os.name == 'nt':
+            popen['creationflags'] = popen.get('creationflags', 0) | subprocess.CREATE_NO_WINDOW
+        self.p = subprocess.Popen([str(c) for c in cmd], start_new_session=os.name != 'nt', **popen)
         self.pgid = self.p.pid
+        if os.name == 'nt':
+            try: self.job = _WindowsJob(self.p)
+            except OSError:
+                self.p.kill()
+                self.p.wait()
+                raise
 
     def __enter__(self): return self
 
@@ -92,7 +166,15 @@ class Group:
     def finish(self):
         """After the direct child's exit (waits for it): drain seconds for the other members to go, then stop() those left, listed in stragglers. → the child's exit status"""
         self.p.wait(); self.done = True
-        if sys.platform != 'win32' and not self._gone(self.drain):
+        if os.name == 'nt':
+            end = time.monotonic() + self.drain
+            while self.job.active() and time.monotonic() < end: time.sleep(TICK)
+            if self.job.active():
+                self.stragglers.append((None, 'job member'))
+                self.job.close(terminate=True)
+            else: self.job.close()
+            return self.p.returncode
+        if not self._gone(self.drain):
             self.stragglers += members(self.pgid); self.stop()
         return self.p.returncode
 
@@ -102,9 +184,8 @@ class Group:
         The direct child's exit is seen whether or not output comes; finish() then waits for the rest of the group"""
         out = self.p.stdout
         assert out is not None, 'lines() reads a group started with stdout=PIPE'
-        if sys.platform == 'win32':   # select() accepts sockets only on Windows
-            with io.TextIOWrapper(out, errors='replace') as stream:
-                yield from stream
+        if os.name == 'nt':
+            yield from _windows_output(self)
             return
         fd = out.fileno()
         dec = io.IncrementalNewlineDecoder(codecs.getincrementaldecoder(locale.getpreferredencoding(False))(errors='replace'), translate=True)
@@ -136,16 +217,11 @@ def stop_all(groups, sig=signal.SIGTERM):
     groups = list(groups)
     if not groups: return
     for g in groups: g.done = True
-    if sys.platform == 'win32':
+    if os.name == 'nt':
         for g in groups:
-            if g.p.poll() is not None: continue
-            try:
-                subprocess.run(['taskkill', '/T', '/F', '/PID', str(g.p.pid)], capture_output=True,
-                               creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0), timeout=GRACE)
-            except (OSError, subprocess.TimeoutExpired) as e:
-                print(f'taskkill failed for build tool {g.p.pid}: {e}', file=sys.stderr)
-            if g.p.poll() is None: g.p.kill()   # use the child handle if the tree could not be stopped
-            g.p.wait()
+            g.job.close(terminate=True)
+            if g.p.poll() is None: g.p.terminate()
+        for g in groups: g.p.wait()
         return
     late = None
     def still_alive(pool):
