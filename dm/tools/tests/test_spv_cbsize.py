@@ -12,6 +12,7 @@ import unittest
 REPO = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO / 'dm/android/tools'))
 import spv_android as sa   # noqa: E402  # pyright: ignore[reportMissingImports]  # dm/android/tools, put on the path above
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_spv_readonly import NDK, HOST, EXE   # noqa: E402
 
 

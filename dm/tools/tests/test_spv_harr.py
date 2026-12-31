@@ -13,6 +13,7 @@ import sys
 import tempfile
 import unittest
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_spv_readonly import NDK, HOST, EXE   # noqa: E402
 
 REPO = Path(__file__).resolve().parents[3]

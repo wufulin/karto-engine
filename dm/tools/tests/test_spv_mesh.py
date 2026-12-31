@@ -16,6 +16,7 @@ sys.path.insert(0, str(REPO / 'dm/android/tools')); sys.path.insert(0, str(REPO 
 import spv_android as sa   # noqa: E402  # pyright: ignore[reportMissingImports]
 import spv_mesh   # noqa: E402  # pyright: ignore[reportMissingImports]
 import dmsh_meshstage as ms_   # noqa: E402  # pyright: ignore[reportMissingImports]
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_spv_readonly import NDK, HOST, EXE   # noqa: E402
 
 TOOL = lambda n: (NDK / 'shader-tools' / HOST / f'{n}{EXE}') if NDK and (NDK / 'shader-tools' / HOST / f'{n}{EXE}').exists() else shutil.which(n)

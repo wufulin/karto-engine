@@ -14,6 +14,7 @@ from unittest import mock
 REPO = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO / 'dm/android/tools'))
 import spv_build as sb   # noqa: E402  # pyright: ignore[reportMissingImports]  # dm/android/tools, put on the path above
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_spv_cbsize, test_spv_posrows   # noqa: E401, E402
 from test_spv_cbsize import SPV_AS   # noqa: E402
 
