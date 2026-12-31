@@ -15,8 +15,10 @@
 #define SS_MTIME_NSEC(s) 0
 #define LOCK_EX 2
 #define LOCK_NB 4
+#define LOCK_UN 8
+int dm_win_unlock(int fd);
 int dm_win_lock_exclusive(int fd, int nonblocking);
-#define flock(fd, flags) dm_win_lock_exclusive(fd, (flags) & LOCK_NB)
+#define flock(fd, flags) (((flags) & LOCK_UN) ? dm_win_unlock(fd) : dm_win_lock_exclusive(fd, (flags) & LOCK_NB))
 #else
 #define SS_MTIME_SEC(s) ((s).st_mtimespec.tv_sec)
 #define SS_MTIME_NSEC(s) ((s).st_mtimespec.tv_nsec)

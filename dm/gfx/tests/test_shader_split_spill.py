@@ -25,11 +25,12 @@ def fake_scan(job):   # scan_file's result shape: an even job is a file of 3 sha
 
 
 def windows_worker(spill_dir):   # pool initializer: this worker can't send a message over LIMIT (Windows' WriteFile refusal is ERROR_INVALID_PARAMETER, errno 22)
-    send = multiprocessing.connection.Connection._send_bytes
+    connection = getattr(multiprocessing.connection, 'PipeConnection', multiprocessing.connection.Connection)
+    send = connection._send_bytes
     def refuse_large(self, buf):
         if len(buf) > LIMIT: raise OSError(22, 'The parameter is incorrect')
         return send(self, buf)
-    multiprocessing.connection.Connection._send_bytes = refuse_large
+    connection._send_bytes = refuse_large
     split.scan_file, split.SPILL = fake_scan, LIMIT // 2
     split._pool_init(None, {}, {}, (), spool_dir=spill_dir)
 

@@ -90,6 +90,9 @@ HLE_FORCE("glslcCompile", "run-time GLSL compile (the game's own GLSLC compiles 
     return ok;
 }
 
+// main.c enters this native callback server only on non-JIT hosts. The x64
+// runtime capture hook above dispatches through dm_x64_call1 instead.
+#ifndef DM_X64
 static int serve_read_all(int fd, void *p, size_t n) {
     for (uint8_t *q = p; n; ) { ssize_t k = read(fd, q, n); if (k <= 0) return 0; q += k; n -= (size_t)k; }
     return 1;
@@ -172,3 +175,4 @@ void dm_glslc_serve_maybe(void) {
     fflush(stderr);
     _exit(bad ? 1 : 0);
 }
+#endif // !DM_X64
