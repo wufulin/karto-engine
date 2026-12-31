@@ -259,6 +259,12 @@ static void replay_sleep(void) {
         assert(svc_thread(0x0B, r));
         assert(now_ns() - start >= ns - 20000);   // sleep_precise permits up to 20 us early
         assert(guest_ns() == tick);
+
+        // Host hooks also sleep without a SleepThread SVC or another present.
+        start = now_ns();
+        dm_guest_sleep_ns(ns);
+        assert(now_ns() - start >= ns - 20000);
+        assert(guest_ns() == tick);
     }
 }
 static void replay_timeout(void) {
@@ -348,6 +354,7 @@ static void clock_freeze_wait(void) {
     assert(atomic_load(&focus_clock.done) && atomic_load(&focus_svc.done));
 }
 int main(int argc, char **argv) {
+    setvbuf(stdout, NULL, _IOLBF, 0);   // Identify the blocked case even when CI captures stdout.
     alarm(10);
     assert(!setenv("DM_DETCLOCK", "16666667", 1));
     svc_thread_main_init();
@@ -355,6 +362,7 @@ int main(int argc, char **argv) {
     void (*tests[])(void) = {framing, endpoints, signal_then_clear, close_and_reuse, handle_array_snapshot, cancellation_and_release, closed_thread_wait, query_close, core_mask, closed_unstarted, replay_sleep, replay_timeout, clock_freeze_wait};
     for (unsigned i = 0; i < sizeof tests / sizeof *tests; i++) {
         if (argc > 1 && strcmp(argv[1], names[i])) continue;
+        printf("RUN: %s\n", names[i]);
         tests[i](); printf("PASS: %s\n", names[i]);
         int handles, live, objects; thr_counts(&handles, &live, &objects);
         assert(handles == 1 && live == 1 && objects == 1);
