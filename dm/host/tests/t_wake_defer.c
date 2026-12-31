@@ -1,5 +1,5 @@
 // A thread woken or started by a higher-priority thread pinned to its core runs only once that thread gives the core up (wake_defer, hle_thread.c), through real thread SVCs.
-// The test's main thread (priority 44, core 0) wakes a worker, keeps running for 20 ms (a host sleep, which does not give the core up), writes, then gives the core up in one of
+// The test's main thread (priority 44, core 0) wakes a worker, waits for it to defer or run (without giving up the guest core), writes, then gives the core up in one of
 // several ways; the worker records what it saw. Super Mario Odyssey's FileLoadThread pushes a request's "loaded" message and then writes its state, and the waiters must not
 // overtake that write. Cases where Horizon's rule does not hold the worker (equal priority, another core, a worker or a waker that can run on another core, a host-created worker),
 // and the rule turned off, must let the worker see the value from before the write
@@ -75,7 +75,10 @@ static int defer_case(int k, int how, int variant) {
     atomic_store(&shared, 1);
     uint64_t t0 = now_ns();
     wake_worker();
-    usleep(how == G_NEVER ? 200000 : 20000);   // main runs on: host time is not a guest wait
+    // A fixed host sleep can overshoot the 50 ms bound on a busy runner. Wait for the
+    // worker to reach wake_defer or observe the shared value, without a guest wait.
+    if (how == G_NEVER) usleep(200000);
+    else while (!atomic_load(&g_deferred) && atomic_load(&seen) < 0) sched_yield();
     atomic_store(&shared, 2);
     give_core(how);
     pthread_join(w, NULL);

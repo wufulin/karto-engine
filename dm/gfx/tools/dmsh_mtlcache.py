@@ -16,7 +16,7 @@ STAMPS = 'metallib/filled.json'   # the earlier builds' folders already read
 
 FORMAT = b'dmsh_mtlcache 2'   # earlier prefill could misclassify an unsampled library from another compiler
 OUTPUT = re.compile(r'[0-9a-f]{16}_b\.metal')   # a shader's MSL in dmsh_build.py's outputs: <key>_b.metal
-_clonefile = getattr(ctypes.CDLL(None, use_errno=True), 'clonefile', None)   # APFS copy-on-write copy (no data written); elsewhere a plain copy
+_clonefile = ctypes.CDLL(None, use_errno=True).clonefile if sys.platform == 'darwin' else None   # APFS copy-on-write copy (no data written); elsewhere a plain copy
 
 
 def cut_from_unit(stem, names):
