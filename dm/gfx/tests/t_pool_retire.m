@@ -28,11 +28,12 @@ int main(void) { @autoreleasepool {
     mtl_init();
     uint8_t *m = pages();
 
+    // Drain the lookup's temporary references before observing the pool through g_w.
     // Between submissions: ordinary pools start unmaterialized until looked up; once materialized, the buffer goes without another submission
     settle();
     mtl_pool_add(m, LEN); hold(m);
     CHECK(!alive(), "an ordinary pool starts with no eager Metal buffer before first lookup");
-    { void *mb = NULL; uint64_t mo = 0, gpu = 0; CHECK(mtl_gpu_addr((uint64_t)(uintptr_t)m, 256, &mb, &mo, &gpu), "first lookup materializes the pool's buffer"); }
+    @autoreleasepool { void *mb = NULL; uint64_t mo = 0, gpu = 0; CHECK(mtl_gpu_addr((uint64_t)(uintptr_t)m, 256, &mb, &mo, &gpu), "first lookup materializes the pool's buffer"); }
     hold(m);
     CHECK(alive(), "the pool has its buffer");
     uint64_t f0 = g_fence;
@@ -44,7 +45,7 @@ int main(void) { @autoreleasepool {
     settle();
     mtl_pool_add(m, LEN);
     mtl_sub_begin();
-    { void *mb = NULL; uint64_t mo = 0, gpu = 0; CHECK(mtl_gpu_addr((uint64_t)(uintptr_t)m, 256, &mb, &mo, &gpu), "the open submission looks the pool up"); }
+    @autoreleasepool { void *mb = NULL; uint64_t mo = 0, gpu = 0; CHECK(mtl_gpu_addr((uint64_t)(uintptr_t)m, 256, &mb, &mo, &gpu), "the open submission looks the pool up"); }
     hold(m);
     mtl_pool_del(m);
     usleep(50000);
@@ -57,7 +58,7 @@ int main(void) { @autoreleasepool {
     settle();
     mtl_pool_add(m, LEN);
     mtl_sub_begin();
-    { void *mb = NULL; uint64_t mo = 0, gpu = 0; CHECK(mtl_gpu_addr((uint64_t)(uintptr_t)m, 256, &mb, &mo, &gpu), "the open submission looks the pool up"); }
+    @autoreleasepool { void *mb = NULL; uint64_t mo = 0, gpu = 0; CHECK(mtl_gpu_addr((uint64_t)(uintptr_t)m, 256, &mb, &mo, &gpu), "the open submission looks the pool up"); }
     hold(m);
     uint64_t fo = g_fence + 1;   // the open submission's fence
     CHECK(atomic_load(&g_sub_open) == fo, "the open flag holds the open submission's fence");
@@ -78,7 +79,7 @@ int main(void) { @autoreleasepool {
     settle();
     mtl_pool_add(m, LEN);
     mtl_sub_begin();
-    { void *mb = NULL; uint64_t mo = 0, gpu = 0; mtl_gpu_addr((uint64_t)(uintptr_t)m, 256, &mb, &mo, &gpu); }
+    @autoreleasepool { void *mb = NULL; uint64_t mo = 0, gpu = 0; mtl_gpu_addr((uint64_t)(uintptr_t)m, 256, &mb, &mo, &gpu); }
     hold(m);
     f = mtl_sub_commit();
     mtl_pool_del(m);

@@ -183,8 +183,8 @@ static int run(void) { @autoreleasepool {
     h_nvnCommandBufferAddCommandMemory(&commands,(NVNmemoryPool *)&pool,0,65536);
     mtl_queue_activate(910001);
 
-    // GPU addresses may be null during a metadata-only query. No fake input
-    // buffers are necessary to ask how much storage a three-vertex BLAS needs.
+    // A metadata-only query has no guest GPU addresses. Its scratch size must
+    // still cover the indexed triangle built below on both Metal backends.
     nvn_as_geometry triangles={.type=1,.triangles={.vertex_count=3,.vertex_format=NVN_FORMAT_RGB32F,.vertex_stride=12,
                                                 .index_count=3,.index_type=2,.flags=1}};
     nvn_as_build blas=storage(&triangles,NVN_AS_ALLOW_UPDATE|NVN_AS_ALLOW_COMPACTION);
