@@ -160,7 +160,7 @@ General host changes first needed here; each applies to every game:
     - Not listened to.
   - **Red line:** the same one per launch (`shape_anim_compute`'s unbound storage slot).
   - **No crash.**
-  - **Against the Mac:** Link at Marin's door in Mabe Village, the Mac's screenshot (left, this repository's [picture](../../../docs/images/zelda-links-awakening.jpg)) and the Retroid Pocket 5's (right).
+  - **Against the Mac:** Link at Marin's door in Mabe Village, the Mac's screenshot (left, this repository's [picture](https://github.com/enjoyerofslop/droidplay-core/blob/f9c4792d9a86ba67381562739c069f40d037943f/docs/images/zelda-links-awakening.jpg)) and the Retroid Pocket 5's (right).
     - Mean colour over the house, fence and path: 0.402, 0.518, 0.215 on the Mac and 0.413, 0.529, 0.220 here, against 0.17, 0.25, 0.13 before #340.
     - The sun shadows of the fence posts, the cucco and Link are the same.
     - The phone's frame is a little softer, from the handheld 1280x720 picture shown full screen.

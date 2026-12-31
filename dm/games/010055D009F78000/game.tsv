@@ -40,5 +40,6 @@ app_pool	0xCD500000
 # ---- Shader split (shader_split.py) ----
 shader_groups	/DATA1.bin=data /patch4/=patch4 /patch3/=patch3 /patch2/=patch2 /patch1/=patch1 /nx/=nx /glslc_capture/=runtime
 shader_note	Fire Emblem: Three Houses shaders
+glslc_captures	2a9ea6d3d5ae610b.glslc 3d07b3d824becd8f.glslc 49197078862a68f6.glslc 4a2d5379d0889c31.glslc 56a7634212cf220a.glslc 7f525a85fd985570.glslc 9f0d80fe5a66f694.glslc dfc3301fc84a84bb.glslc fa745eb2ecb9920e.glslc
 # KTGL compiles 9 built-in GLSL shaders at boot with the game's own GLSLC (subsdk0; sources in main): the NSP script captures them once on the Mac with DM_GLSLC_CAPTURE=<version dir>/glslc_capture
 # (hle_glslc.c), as for any game whose main holds GLSL sources and imports glslcCompile

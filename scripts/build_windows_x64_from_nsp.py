@@ -336,7 +336,7 @@ def map_locale_to_dm_lang(tag: str | None) -> str:
         return "pt-BR"
     if norm.startswith("pt"):
         return "pt"
-    if norm.startswith("es-419") or norm.startswith("es-mx") or norm.startswith("es-ar"):
+    if norm.startswith(("es-419", "es-mx", "es-ar")):
         return "es-419"
     if norm.startswith("es"):
         return "es"
@@ -787,4 +787,4 @@ if __name__ == "__main__":
         raise SystemExit(main())
     except Exception as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
-        raise SystemExit(1)
+        raise SystemExit(1) from exc

@@ -265,8 +265,12 @@ def find_dmsh_xlate(logs, env):
 
 
 # On non-macOS hosts (Windows/Linux), override build_ipa_from_nsp.py's macOS-only native find_nx_extract with our dotnet builder.
+def android_nx_extract(repo, env):
+    return build_nx_extract(None, data_dir() / 'logs', env)
+
+
 if sys.platform != 'darwin':
-    bi.find_nx_extract = lambda repo, env: build_nx_extract(None, data_dir() / 'logs', env)
+    bi.find_nx_extract = android_nx_extract
 
 
 def build_host(sdk, game_id, work, logs, env):   # → (the game's host, the loader, the NDK); VK_DRIVER_LIBS beside them
@@ -2312,7 +2316,6 @@ def _main(argv, cleanup):
         if bad:   # files of another build under a registered version's tag: packed like any other version
             derived = f'not the builds game profile {g.id} registers: {"; ".join(bad)}'; sv = [pkg_ver]
             say(f'{derived}: packing {pkg_ver} from a profile derived from it')
-        reg = g   # the profile as registered (refine_after_rewrite checks a derived build's keys against it)
         if derived:   # where a provisional profile goes (<id>_build/profile), and game.py (the host's CMake, the shader tools) takes it first (DM_GAMES_FIRST)
             pdir = work / 'profile'
             disp = bi.derive_profile(g, pdir / g.id, pkg_ver, game, g.words('modules'), app)

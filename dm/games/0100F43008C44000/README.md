@@ -141,3 +141,48 @@ General host changes first needed here; each applies to every game:
 - `c85de3713170e519` ORs bit fields into output 0 and has not been seen with an integer attachment (no row).
 - The development notes list "the render condition the host does not evaluate" among the Mac route's red lines; evaluating it changed nothing here.
 - `game.tsv`'s header says "Plays on the Mac"; AGENTS.md and the development notes say it is playable on the iPhone.
+
+## Android
+
+First run on Android, 2026-11-12. The cartridge's base game 1.0.0 (v0, the Switch 1 edition), from DroidPlay Core `main` at `021fc6b6`.
+
+- **The build:** a profile derived from 2.0.2's.
+  - The split found 23,209 shaders (2.0.2 has 28,606). It read the Trinity packs with the game's own Oodle in the Mac host of a Mac build of the same 1.0.0 beside it (`mac_decoder`), so no phone was needed.
+  - All 23,209 translated to SPIR-V (4 min 50 s), none failed.
+  - **Not a game app:** the 2.49 GiB of SPIR-V passes what an APK can carry (1.94 GiB), so `--game-apk` refuses it. It was installed through DroidPlay, with an APK that carried only the test's hosts; the phones' own APKs went back after.
+- **Ayn Odin 2** (SM8550, Adreno 740 with Qualcomm's driver 0x802a4000), driven over adb with `DM_CTL`:
+  - **What was played:** a new game through the language (English), the appearance, the name (`DM_KBD=Taylor`: the host answers the game's keyboard, as on the Mac), Ready, and the opening (Prism Tower, the train's arrival). Then play on the Gare de Lumiose platform: walking both ways along it, the train door's "leave through the ticket gate" hint, the menu's save tutorial, and a save with R ("You saved your progress!").
+  - **Continue:** after a cold start, the title's A puts Taylor back on the platform.
+  - **Not reached:** the ticket gate out of the station, so not the first battle.
+  - **Frame rate:** 30 fps (the Switch's rate and the target), 27.2–30.4 in 30 s windows; GPU 3–9 ms in the opening and 13.5 ms on the platform.
+  - **Sound:** a stereo `AudioOut`, no underrun. The `DM_AUDIO_DUMP` has the music and voices (RMS about 260–4,300). Not listened to by a person.
+  - **Picture:** the opening, character creation and the platform match a Mac run of the same 1.0.0 build over the profile's route: the platform with the boy and his Pokémon, and the fence over the tracks, with the same lighting and shadows.
+    - Two `[RED]` lines: `render targets without an image` and the conditional-rendering note.
+  - **Memory:** 1.9–2.1 GB PSS (0.46 GB graphics). Not killed.
+- **Google Pixel 9 Pro XL** (Mali-G715, Android 17), the same route into the station:
+  - **Resolved: the platform was drawn nearly black:** only dim outlines of Taylor, the boy and the Pokémon, against the lit platform on the Odin 2 and the Mac. Arm's driver drops a primitive whose layer from a vertex shader is 8 or more, so of the 32×32×32 colour-grading LUT (`b29f08619f379a83`, one instance per slice, the layer = instance + 1) only slices 1-7 were drawn, and the tone mapper took the rest as black. The replay now makes such a draw once per 8 layers ([A vertex shader's layer from 8 on, on Arm's Mali](../../../docs/reference/rendering.md#a-vertex-shaders-layer-from-8-on-on-arms-mali-android)); see the 2.0.2 check below.
+  - **Frame rate:** 20 fps, GPU 25 ms.
+  - **Memory:** 3.18 GB PSS, 1.57 GB of it graphics (Mali has no BC, so the textures are decoded on the CPU). The memory cgroup peaked at 1.83 GB, far under Android 17's 8 GiB limit, and nothing killed it.
+  - **Sound:** 178 underruns in 135 reports at that frame rate.
+  - The same two red lines.
+- **A downloaded save** offered for deeper testing turned out to be a Pokémon Legends: Arceus save, so it wasn't used.
+- **Playable – major issues** (2026-11-13): this run shows everything that tier asks: played by hand over adb from a new game, at least half the target frame rate, a save made on Android loaded by Continue after a cold start, and sound checked. The first battle is asked only by Playable – minor issues.
+- **Not yet Playable – minor issues:** the stretch has to reach the first battle, and the battles are real-time, so it likely needs a person.
+- **Update 2.0.2 (v393216, the registered build), the same day:** packed from the cartridge with the update beside it, from `main` at `52941f97`.
+  - **The build:** the registered profile, no derived one. The split found 28,603 shaders through the Mac host's Oodle, as above. 5,587 new ones translated (23,016 were 1.0.0's already), none failed. Installed through DroidPlay again.
+  - **Ayn Odin 2:** the 1.0.0 save made on Android loads on 2.0.2, onto the Gare de Lumiose platform.
+    - **Frame rate:** 30 fps in every 30 s window (29.9–30.1), GPU 8.7–11.3 ms.
+    - **Sound:** no underrun. **Memory:** 1.8 GB PSS.
+    - The same two red lines.
+    - **Save:** a save made with R on 2.0.2 loads by Continue after a cold start.
+  - **Pixel 9 Pro XL:** the same save loads, and the platform is still drawn nearly black at 20 fps (GPU 24–26 ms), so 2.0.2 doesn't change Mali's picture. 2.7 GB PSS; memory cgroup peak 1.87 GB, no Android 17 kill.
+  - **Pixel 9 Pro XL, the LUT fix (2026-11-13, 2.0.2, `main` at `2fd8209e` with the fix):** a new game through the profile's Mac keys (`DM_KBD=Taylor`, `DM_KEYS`) onto the platform, a save there with R, then Continue after each cold start.
+    - **The pass dump without the fix:** the G-buffer and the lit HDR scene (`ead6e2a32540b19a`'s B10G11R11 target) were right; the LUT pass (`b29f08619f379a83` / `5b931243ad28aeeb`, 32 instances into a 32-layer pass of the 3D A2B10G10R10 texture) left slices 0 and 8-31 zero, and the tone-mapping pass (`b7cbf4f0d6ae4c9d`, which reads the LUT) wrote an RGBA8 picture of mean 0.6 of 255.
+    - **With the fix:** slices 1-31 drawn, the blue ramp across them as expected (slice 0 stays unwritten, as on the Odin 2's Adreno, which drops the layer past the last too); the platform, the train and the sky are lit as on the Odin 2, and Taylor walks along the platform. 20–21 fps (frame p50 47–50 ms, GPU p50 22–25 ms), the same as with `DM_VK_VS_LAYERS=0` on the same build (frame p50 49–51 ms, GPU p50 24–25 ms), which draws the dark platform again. 2.8 GB PSS. The same two red lines.
+    - **Not checked:** play by hand, sound at this frame rate, and anything past the platform.
+  - **Not reached on either version:** the ticket gate out of the station. The agent's walks kept circling the platform as the camera turned, and the map isn't open yet at that point. So the city, the first battle and the night are still untested.
+- **Not tried:** past the station, and the other devices.
+- **The phone's Oodle decode** (a build on Windows or Linux; droidplay-core#403, #415): checked on a Mac with `DM_UE_DECODE=phone` and no Mac build beside the NSP folder, from `main` at `2e802839` (2.0.2).
+  - The record run listed 162,769 streams in the Trinity packs (16 GB decoded). The Ayn Odin 2 decoded them in 64 jobs of at most 256 MB, in 29 min 28 s.
+  - The split then read every pack from the cache: 28,603 shaders, as with the Mac host's Oodle.
+  - A phone whose screen was off waited for a window until the build gave up, which is what both reports show: [A phone's Oodle job waited for a window with the screen off](../../../docs/reference/shaders.md#a-phones-oodle-job-waited-for-a-window-with-the-screen-off). With the fix, a Retroid Pocket 5 decoded the same streams with its screen off, byte for byte the same.

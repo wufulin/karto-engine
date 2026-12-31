@@ -1,7 +1,7 @@
 """AnvilNext .forge archives (dm/gfx/tools/anvil_forge.py) and their place in shader_split.py: the LZO1X decoder on hand-made streams of every instruction kind and on damaged ones, a
-synthetic version 27 file read back, its BNSH found through anvil_jobs / anvil_shaders, synthetic version 25 and 31 files (the Ezio Collection's layout) whose Oodle chunks go to the decoder
+synthetic version 27 file read back, its BNSH found through forge_jobs / forge_shaders, synthetic version 25 and 31 files (the Ezio Collection's layout) whose Oodle chunks go to the decoder
 given (a stand-in here: the game's own Oodle runs only in its host), their bare control sections and code areas found by anvil_raw, the Oodle forges counted for the NSP scripts
-(profile_guess.oodle_forges), and the profile's shader_separate pairing every vertex shader. No game files needed."""
+(profile_guess.decoder_archives), and the profile's shader_separate pairing every vertex shader. No game files needed."""
 import functools
 import os
 import struct
@@ -147,11 +147,15 @@ class Forge(unittest.TestCase):
         with tempfile.TemporaryDirectory() as t:
             p = os.path.join(t, 'DataNX_Test.forge'); Path(p).write_bytes(forge27(ENTS))
             other = os.path.join(t, 'Other.forge'); Path(other).write_bytes(b'scimitar\0' + struct.pack('<I', 26) + bytes(0x40))   # a version the reader doesn't know: not taken
-            jobs, taken = ss.anvil_jobs([(p, 'DataNX_Test.forge'), (other, 'Other.forge')])
-            self.assertEqual(taken, {p})
+            jobs, taken = ss.forge_jobs([(p, 'DataNX_Test.forge'), (other, 'Other.forge')])
+            self.assertEqual(taken, {p, other})
+            self.assertTrue(any(path == other and meta[1] is None for path, _, meta in jobs))
+            jobs = [job for job in jobs if job[0] == p]
             found = []
-            for path, rel, (kind, ents) in jobs: self.assertEqual(kind, ss.ANVIL); ss.anvil_shaders(path, rel, ents, found)
-            self.assertEqual(sorted((w, st) for w, st, _, _ in found), [('/DataNX_Test.forge#MAT_Test#BNSH@0x0#var0', 'ps'), ('/DataNX_Test.forge#MAT_Test#BNSH@0x0#var0', 'vs')])
+            for path, rel, (kind, version, ents) in jobs: self.assertEqual(kind, ss.ANVIL_FORGE); ss.forge_shaders(path, rel, version, ents, found)
+            self.assertEqual(sorted(st for _, st, _, _ in found), ['ps', 'vs'])
+            for where, *_ in found:
+                self.assertRegex(where, r'^/DataNX_Test\.forge#SCIMITAR:[0-9a-f]+:MAT_Test/block\d+#BNSH@0x0#var0$')
             self.assertEqual({(ctl, code) for _, _, ctl, code in found}, {fz.VS, fz.PS})
 
 
@@ -243,13 +247,13 @@ class Oodle(unittest.TestCase):
     def test_split_reads_the_bare_shaders(self):
         with tempfile.TemporaryDirectory() as t:
             p = os.path.join(t, 'DataNX_Test.forge'); Path(p).write_bytes(forge31(ENTS31))
-            jobs, taken = ss.anvil_jobs([(p, 'DataNX_Test.forge')])
+            jobs, taken = ss.forge_jobs([(p, 'DataNX_Test.forge')])
             self.assertEqual(taken, {p})
             found = []
             with mock.patch.object(ss, 'oodle', undo):   # the game's decoder in the Mac host (or the phone's cache) in a real split
-                for path, rel, (kind, ents) in jobs: self.assertEqual(kind, ss.ANVIL); ss.anvil_shaders(path, rel, ents, found)
+                for path, rel, (kind, version, ents) in jobs: self.assertEqual(kind, ss.ANVIL_FORGE); ss.forge_shaders(path, rel, version, ents, found)
             vs = 0x40; ps = STRAY + 4 + 0x7c0 + 1
-            self.assertEqual(sorted((w, st) for w, st, _, _ in found), [(f'/DataNX_Test.forge#AC2_Test#RAW@{ps:#x}', 'ps'), (f'/DataNX_Test.forge#AC2_Test#RAW@{vs:#x}', 'vs')])
+            self.assertEqual(sorted((w, st) for w, st, _, _ in found), [(f'/DataNX_Test.forge#SCIMITAR:AC2_Test@{ps:#x}', 'ps'), (f'/DataNX_Test.forge#SCIMITAR:AC2_Test@{vs:#x}', 'vs')])
             self.assertEqual({(ctl, code) for _, _, ctl, code in found}, {fz.VS, fz.PS})
         self.assertEqual(ss.anvil_raw(SHADERS[:-9 - len(fz.PS[1]) // 2], 'x'), [('x#RAW@0x40', 'vs', *fz.VS)])   # a code area cut short: not a shader
 
@@ -268,21 +272,30 @@ class Oodle(unittest.TestCase):
             for name, b in (('a/DataNX.forge', forge31(ENTS31)), ('b/DataNX.forge', forge31(ENTS31, 25)), ('c/DataNX.forge', forge27(ENTS)), ('d/Bad.forge', forge31(ENTS31)[:0x500]),
                             ('e/Other.forge', b'scimitar\0' + struct.pack('<I', 26) + bytes(0x40)), ('f/DataNX.bin', forge31(ENTS31))):
                 Path(t, name).parent.mkdir(); Path(t, name).write_bytes(b)
-            self.assertEqual(pg.oodle_forges(t), 2)   # not the LZO1X one, a cut one, an unknown version or another extension
-        on, why = pg.shader_sources({'nvnBootstrapLoader'}, 0, [], 0, 0, oodle_forge=2)['oodle_packs']
-        self.assertTrue(on); self.assertIn('2 AnvilNext .forge archive(s) of Oodle blocks', why)
+            with self.assertRaises(ValueError):
+                af.oodle(Path(t, 'd/Bad.forge').read_bytes())
+            # Preflight reads only headers. The split validates the index, so a
+            # truncated table must become a reported error, never a decode job.
+            self.assertEqual(pg.decoder_archives([t])['anvil_forges'], 3)
+            jobs, _ = ss.forge_jobs([(str(p), p.name) for p in Path(t).glob('*/*')])
+            failed = {Path(p).name for p, _, (_, ver, _) in jobs if ver is None}
+            self.assertEqual(failed, {'Bad.forge', 'Other.forge'})
+            self.assertEqual({ver for _, _, (_, ver, _) in jobs if ver not in (None, 27)}, {25, 31})
+        on, why = pg.shader_sources({'nvnBootstrapLoader'}, 0, [], 0, 0, anvil_forges=2)['oodle_packs']
+        self.assertTrue(on); self.assertIn('2 Anvil forge(s)', why)
         self.assertFalse(pg.shader_sources({'nvnBootstrapLoader'}, 0, [], 0, 0)['oodle_packs'][0])
 
 
 class Separate(unittest.TestCase):
     def test_every_vertex_shader_gets_the_cover(self):
         keys = {'v1': ('/a.forge#M#BNSH@0x0#var0', 'vs', b'', b'v1'), 'v2': ('main#BNSH@0x40#var0', 'vs', b'', b'v2'),
-                'p1': ('/a.forge#N#BNSH@0x0#var0', 'ps', b'', b'p1'), 'p2': ('/a.forge#O#BNSH@0x0#var0', 'ps', b'', b'p2')}
+                'p1': ('/a.forge#N#BNSH@0x0#var0', 'ps', b'', bytes(0x30) + b'p1'), 'p2': ('/a.forge#O#BNSH@0x0#var0', 'ps', b'', bytes(0x30) + b'p2')}
         reads = {b'p1': {3}, b'p2': {0, 1}}
-        with mock.patch.object(ss, 'ps_inputs', lambda code: reads[code]):
-            with mock.patch.object(ss, 'SEPARATE', False): self.assertEqual(ss.separable_pairs(keys), (set(), []))   # BNSH pair their own stages
+        import dmsh_meshstage
+        with mock.patch.object(dmsh_meshstage, 'pixel_reads', lambda code: reads[code]):
+            with mock.patch.object(ss, 'SEPARATE', False): self.assertEqual(ss.separable_pairs(keys, {('v1', 'p1'), ('v2', 'p2')}), (set(), []))   # BNSH pair their own stages
             with mock.patch.object(ss, 'SEPARATE', True):
-                pairs, cover = ss.separable_pairs(keys)
+                pairs, cover = ss.separable_pairs(keys, {('v1', 'p1'), ('v2', 'p2')})
         self.assertEqual(cover, ['p2', 'p1']); self.assertEqual(pairs, {(v, p) for v in ('v1', 'v2') for p in ('p1', 'p2')})
 
 

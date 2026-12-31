@@ -1654,8 +1654,6 @@ static void mtl_init_once(void) {
         return;
     }
     // Devices without hardware BC texture compression (e.g. iPhone 15 A16) are supported globally via GPU BC1-3 -> ASTC 4x4 transcoding and GPU/CPU BC decompression (no_bc / bc_astc / bc_unpack).
-    [g_q addResidencySet:g_res];
-    [g_q4 addResidencySet:g_res];
     { void crash_set_wait_dump(void (*fn)(void)); void mtl_wait_state_dump(void); crash_set_wait_dump(mtl_wait_state_dump); }
     g_alloc_n = 3;
     for (int i = 0; i < 3; i++) {

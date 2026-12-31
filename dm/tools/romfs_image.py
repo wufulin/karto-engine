@@ -410,7 +410,6 @@ def _collect_nvn_pair(folder_path, image_path, prefix, skip_suffix=()):
     """Reads a b-<chain> folder and/or b-<chain>.img using shader_lib.py's precedence, expanding into {prefix/name: source_spec}."""
     out = {}
     has_folder = folder_path is not None and os.path.isdir(folder_path)
-    has_image = image_path is not None and os.path.isfile(image_path)
     folder_files = {}
     if has_folder:
         with os.scandir(folder_path) as it:
@@ -422,7 +421,7 @@ def _collect_nvn_pair(folder_path, image_path, prefix, skip_suffix=()):
                 if e.name.endswith('.img'):
                     raise ValueError(f'nested .img is forbidden inside MSL trailer: {e.path}')
                 folder_files[e.name] = e.path
-    if has_image and (not has_folder or 'inputs.tsv' not in folder_files):
+    if image_path is not None and os.path.isfile(image_path) and (not has_folder or 'inputs.tsv' not in folder_files):
         img_size = os.path.getsize(image_path)
         with open(image_path, 'rb') as sf:
             listing = _validate_and_list_slice(sf, 0, img_size, image_path)
@@ -455,6 +454,7 @@ def _collect_msl_sources(msl_src, gfx_api=None, chain=None, multi_program=False,
     if not os.path.exists(src):
         raise FileNotFoundError(f'MSL source does not exist: {src}')
     files = {}
+    requested_api = GFX_API_NAMES.get(gfx_api) if isinstance(gfx_api, int) else gfx_api
     seen_apis = set()
     seen_chains = set()
     inferred_multi = False
@@ -540,7 +540,7 @@ def _collect_msl_sources(msl_src, gfx_api=None, chain=None, multi_program=False,
                     if e.is_dir(follow_symlinks=False):
                         if e.name in ('vk', 'gl'):
                             api_here = 'vulkan' if e.name == 'vk' else 'gl'
-                            if gfx_api and GFX_API_NAMES.get(GFX_API_CODES.get(gfx_api, gfx_api)) != api_here:
+                            if gfx_api and requested_api != api_here:
                                 continue
                             files.update(_collect_flat_dir(e.path, f'{prog_prefix}{e.name}', skip_suffix))
                             seen_apis.add(api_here)
@@ -560,7 +560,7 @@ def _collect_msl_sources(msl_src, gfx_api=None, chain=None, multi_program=False,
                         else:
                             direct_files.append(e)
                 for lib_name in sorted(nvn_names):
-                    if gfx_api and GFX_API_NAMES.get(GFX_API_CODES.get(gfx_api, gfx_api)) != 'nvn':
+                    if gfx_api and requested_api != 'nvn':
                         continue
                     fdir = os.path.join(root_dir, lib_name)
                     fimg = fdir + '.img'
@@ -569,12 +569,11 @@ def _collect_msl_sources(msl_src, gfx_api=None, chain=None, multi_program=False,
                                                    f'{prog_prefix}{lib_name}', skip_suffix))
                     seen_apis.add('nvn'); seen_chains.add(lib_name)
                 if direct_files and not files:
-                    eff_api = GFX_API_NAMES.get(GFX_API_CODES.get(gfx_api, gfx_api)) if gfx_api else None
-                    if eff_api == 'nvn' and chain:
+                    if requested_api == 'nvn' and chain:
                         sub_prefix = f'{prog_prefix}{chain}'; seen_apis.add('nvn'); seen_chains.add(chain)
-                    elif eff_api == 'vulkan':
+                    elif requested_api == 'vulkan':
                         sub_prefix = f'{prog_prefix}vk'; seen_apis.add('vulkan')
-                    elif eff_api == 'gl':
+                    elif requested_api == 'gl':
                         sub_prefix = f'{prog_prefix}gl'; seen_apis.add('gl')
                     else:
                         raise ValueError(f'cannot infer target subdirectory for loose shader files in {root_dir}')

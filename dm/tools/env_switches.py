@@ -23,6 +23,10 @@ READ = r'(?:getenv\(|environ(?:\.get\(|\[))\s*["\'](' + NAME + r')["\']'   # a l
 # bundle-internal paths, launcher/execve IPC, and offline build/packer/capture/tool keys.
 # All diagnostic/test rows, all non-player DM_NVN_* rows, and any unknown DM_* key are blocked automatically.
 PLAYER_ENV_BLOCK = frozenset({
+    # Android controls, tool paths and host experiments not exposed by the iOS player.
+    'DM_AUDIO_PACE', 'DM_DUMP_DIR', 'DM_MOVIE_AAC_SPILL', 'DM_OODLE_CACHE', 'DM_OODLE_RECORD',
+    'DM_PAD_ABXY', 'DM_PAD_INSET', 'DM_PAD_RAISE', 'DM_PAD_SCALE', 'DM_PIPELINE_CACHE',
+    'DM_SPLIT_FROM_MAP', 'DM_SPLIT_TARGETED', 'DM_TARGET', 'DM_UE_DYNRES_BUDGET', 'DM_WAKE_DEFER',
     # Bundle-internal & launcher/execve IPC
     'DM_APP_DM',
     'DM_CONTROL_NACP',
@@ -160,10 +164,11 @@ def player_env_allowed(table_text):
         f = line.split('\t')
         if len(f) != 3 or not f[0].startswith('DM_'): continue
         name, cls = f[0], f[1]
+        if name in PLAYER_ENV_BLOCK or name.startswith(('DM_AAUDIO_', 'DM_SPV_', 'DM_VK_')): continue
         if cls == 'player':
             pass
         elif cls in ('path', 'switch'):
-            if name in PLAYER_ENV_BLOCK or name.startswith(('DM_RESOURCE_', 'DM_NVN_')): continue
+            if name.startswith(('DM_RESOURCE_', 'DM_NVN_')): continue
         else:
             continue
         if name.endswith('_<n>'):

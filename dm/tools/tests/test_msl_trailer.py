@@ -3,7 +3,6 @@ romfs.py bounded views, hidden symbol visibility, zero-copy page-aligned mmap, D
 FD teardown across game switches, and NVN / VK / GL / lifecycle caller integration."""
 import importlib.util
 import json
-import os
 from pathlib import Path
 import shutil
 import subprocess

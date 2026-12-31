@@ -47,7 +47,8 @@ class Json(unittest.TestCase):
         rows = json.loads(r.stdout)
         self.assertTrue(rows and all(set(x) == {'name', 'ok', 'detail', 'fix'} for x in rows))
         names = {x['name'] for x in rows}
-        for want in ('Android SDK', 'adb', 'JDK keytool', '.NET SDK 10', 'Python module lz4'): self.assertIn(want, names)
+        native = sys.platform == 'darwin' and (REPO / ba.bi.NX_EXTRACT).is_file() and (REPO / 'dm/gfx/tools/dmsh_xlate_bin/dmsh_xlate').is_file()
+        for want in ('Android SDK', 'adb', 'JDK keytool', 'native nx_extract + dmsh_xlate' if native else '.NET SDK 10', 'Python module lz4'): self.assertIn(want, names)
         self.assertTrue(all(x['fix'] == '' for x in rows if x['ok']))
 
     def test_games_table(self):
@@ -159,17 +160,18 @@ class Windows(unittest.TestCase):
         self.assertEqual(lock, 'no lock')
 
     def test_packages_are_read_with_this_scripts_nx_extract(self):   # build_ipa_from_nsp.py's package_reader builds its own, which looked for nx_extract, not Windows' nx_extract.exe
-        with mock.patch.object(ba, 'build_nx_extract', return_value='nx') as built:
-            self.assertEqual(ba.bi.build_nx_extract(REPO, Path('work'), Path('logs'), {}), 'nx')
-        built.assert_called_once_with(Path('work'), Path('logs'), {})
+        with mock.patch.object(ba, 'build_nx_extract', return_value='nx') as built, mock.patch.object(ba, 'data_dir', return_value=Path('data')):
+            self.assertEqual(ba.android_nx_extract(REPO, {}), 'nx')
+        built.assert_called_once_with(None, Path('data/logs'), {})
+        if sys.platform != 'darwin': self.assertIs(ba.bi.find_nx_extract, ba.android_nx_extract)
 
     def test_nx_extract_is_built_once_and_reused(self):   # the desktop app reads every game with --info, each read used to run a dotnet build
         tmp = Path(tempfile.mkdtemp()); self.addCleanup(shutil.rmtree, tmp); builds = []
         name = 'nx_extract.exe' if os.name == 'nt' else 'nx_extract'
         def dotnet(cmd, log, env=None, **k):
             builds.append(cmd); out = Path(cmd[cmd.index('-o') + 1]); out.mkdir(parents=True, exist_ok=True); (out / name).write_bytes(b'nx')
-        with mock.patch.object(ba, 'data_dir', lambda: tmp / 'data'), mock.patch.object(ba.bi, 'run', dotnet):
-            first = ba.build_nx_extract(tmp / 'a', tmp / 'logs', {}); again = ba.bi.build_nx_extract(REPO, tmp / 'b', tmp / 'logs', {})
+        with mock.patch.object(ba, 'data_dir', lambda: tmp / 'data'), mock.patch.object(ba.bi, 'run', dotnet), mock.patch.object(ba.sys, 'platform', 'win32'):
+            first = ba.build_nx_extract(tmp / 'a', tmp / 'logs', {}); again = ba.android_nx_extract(REPO, {})
         self.assertEqual(len(builds), 1); self.assertEqual(first, again); self.assertTrue(first.is_file())
         self.assertTrue(first.parent.name.startswith('nx_extract-') and first.parent.parent == tmp / 'data' / 'tools')
         self.assertEqual(sorted(p.name for p in first.parent.iterdir()), [name])   # the build's output alone, not its obj/
@@ -324,7 +326,7 @@ public class PackCheck { public static void main(String[] a) throws Exception {
         self.assertFalse((stage / 'spv').exists()); self.assertIn(ba.SPV_ZIP, listed); self.assertLess(len(listed), 100)   # the APK's entries: a handful, not 65,600
         with zipfile.ZipFile(stage / ba.SPV_ZIP) as z:
             infos = z.infolist()
-            self.assertEqual(len(infos), 65_600); self.assertTrue(all(i.compress_type == zipfile.ZIP_STORED for i in infos))
+            self.assertEqual(len(infos), 65_600); self.assertTrue(all(i.compress_type == zipfile.ZIP_DEFLATED for i in infos))
             self.assertEqual(z.read('0000000000000003.z.spv'), (3).to_bytes(4, 'little'))
 
     def test_too_many_files_is_named(self):   # the files the APK must carry, past the entry limit even with the shaders packed
