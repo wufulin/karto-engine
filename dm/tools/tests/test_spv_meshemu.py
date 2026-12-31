@@ -58,13 +58,15 @@ OpStore %p1 %cv
 OpStore %px %sum''')
 
 
-def kernel(info, direct=False):
+def kernel(info, direct=False, v14=False):
     lay, size = ms_.memory(info)
     src = (KERNEL_DIRECT if direct else KERNEL).replace('%WORDS%', str(size // 4)).replace('%AT%', str(lay[3] >> 2))
     src = src.replace('%OUT1%', str(lay[2] + 128)).replace('%OUT%', str(lay[2])).replace('%IN1%', str(lay[1] + 4)).replace('%IN%', str(lay[1]))
+    if v14:
+        src = src.replace('"main" %lane', '"main" %lane %mem %ssbo').replace('BufferBlock', 'Block').replace(' Uniform %', ' StorageBuffer %').replace('%psb Uniform', '%psb StorageBuffer')
     with tempfile.TemporaryDirectory() as d:
         Path(d, 'k.spvasm').write_text(src)
-        subprocess.run([SPV_AS, '--target-env', 'vulkan1.1', str(Path(d, 'k.spvasm')), '-o', str(Path(d, 'k.spv'))], check=True)
+        subprocess.run([SPV_AS, '--target-env', 'spv1.4' if v14 else 'vulkan1.1', str(Path(d, 'k.spvasm')), '-o', str(Path(d, 'k.spv'))], check=True)
         return Path(d, 'k.spv').read_bytes(), lay
 
 
@@ -112,6 +114,16 @@ class SpvMeshEmu(unittest.TestCase):
             if x[0] == sm.OP_FUNCTION: fn = x[2]
             elif x[0] == OP_ACCESSCHAIN and x[3] == v and fn != ent: n += 1
         return n
+
+    def test_spirv14_storage_buffers(self):
+        info = mesh_info(True, False)
+        data, lay = kernel(info, v14=True)
+        self.valid(data, 'vulkan1.2')
+        out, keep = me.compute(data, info, lay)[:2]
+        hdr, ins = sa.process(out, 'cs', None, keep)[:2]
+        ins = self.valid(sa.emit(hdr, ins), 'vulkan1.2')
+        buffers = {x[2] for x in ins if x[0] == sm.OP_VARIABLE and x[3] == me.SC_STORAGEBUFFER}
+        self.assertTrue(keep and set(keep) <= buffers)
 
     def test_mesh_compute(self):
         for task in (False, True):

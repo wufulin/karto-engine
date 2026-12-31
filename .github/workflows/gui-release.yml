@@ -38,6 +38,7 @@ defaults:
 
 jobs:
   release-dmg:
+    if: github.event_name != 'push' || !contains(github.event.head_commit.message, '[skip release]')
     name: Build and release macOS GUI (.dmg)
     runs-on: xcode-27
     timeout-minutes: 20

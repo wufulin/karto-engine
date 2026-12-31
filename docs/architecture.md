@@ -19,3 +19,11 @@ In dm/host/hle_thread.c, SleepThread and host hooks use a monotonic host deadlin
 On x64, closing a thread before StartThread returns from the exit hook without a guest run loop. The host finalizes the JIT context through dm/windows_x64/x64_jit.cpp and returns from thread_main without touching the released thread object.
 
 The x64 build emits the ARM32 fallback definitions in dm/windows_x64/plat_windows.c once to avoid duplicate COFF symbols. It retains the JIT capture hook in dm/host/hle_glslc.c. The offline GLSLC server requires native guest callbacks and follows the non-x64 startup branch in dm/host/main.c.
+
+# Android guest memory and Vulkan shaders
+
+On Android, `dm/host/hle_svc.c` tries the SDK 0 and low-address reservations first. If neither succeeds, a fragmented address space may still fit a smaller alias region. Without an explicit `DM_ALIAS_SIZE`, the host tries the requested size, then 64, 34 and 16 GiB within the requested range, down to the profile's nonzero `mem_alias` floor. Each attempt above the floor probes and releases an extra 16 GiB of contiguous address space. The floor itself needs no headroom. This fallback does not guarantee a mapping below 2^39. Run `make -C dm/host/tests memory-android memory-39bit` to check the tiers, overrides and Monolith region sizes.
+
+The Vulkan mesh wrapper reuses existing invocation and workgroup built-ins. For SPIR-V 1.4 and later the compute emulation uses Block with StorageBuffer, and the spill and subgroup rewrites list their new globals in OpEntryPoint. Older compute modules retain their previous buffer and interface rules. The four corresponding `test_spv_*` suites in `dm/tools/tests` validate synthetic modules without a device.
+
+A push to main whose head commit contains `[skip release]` skips the automatic GUI DMG release. Manual dispatch and pull request checks are unchanged.

@@ -168,13 +168,14 @@ static size_t spv_tgspill(const uint32_t *w, size_t n, uint32_t binding, uint32_
         // dropped: the Workgroup arrays, their names and decorations
         if (op == 59 && len >= 4 && w[i + 2] < t.bound && t.fl[w[i + 2]] == 1) { i += len; continue; }
         if ((op == 5 || op == 6 || op == 71 || op == 72) && len >= 2 && w[i + 1] < t.bound && t.fl[w[i + 1]] == 1) { i += len; continue; }
-        if (op == 15 && i == i_ep) {   // the entry point's interface takes the new Input built-ins, without the arrays (SPIR-V 1.4 lists every global)
+        if (op == 15 && i == i_ep) {   // the entry point's interface takes the new Input built-ins (and StorageBuffer/Private globals in SPIR-V 1.4+), without the arrays
             size_t h = k; TGS_E(0);
             uint32_t q0 = 3; while (q0 < len && (w[i + q0] >> 24)) q0++;   // past the name: its last word ends in a zero byte
             q0++;
             for (uint32_t q = 1; q < len; q++) { uint32_t x = w[i + q]; if (q >= q0 && x < t.bound && t.fl[x] == 1) continue; TGS_E(x); }
             if (!vwid) TGS_E(nwid);
             if (!vnwg) TGS_E(nnwg);
+            if (w[1] >= 0x00010400u) { TGS_E(spill); TGS_E(base); }
             out[h] = (uint32_t)(k - h) << 16 | 15;
             i += len; continue;
         }

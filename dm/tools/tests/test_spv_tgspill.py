@@ -112,14 +112,14 @@ class SpvTgSpill(unittest.TestCase):
     @classmethod
     def tearDownClass(cls): shutil.rmtree(cls.tmp, ignore_errors=True)
 
-    def asm(self, text, name):
+    def asm(self, text, name, env='vulkan1.1'):
         (self.tmp / f'{name}.spvasm').write_text(text)
-        subprocess.run([self.spv_as, '--target-env', 'vulkan1.1', self.tmp / f'{name}.spvasm', '-o', self.tmp / f'{name}.spv'], check=True)
+        subprocess.run([self.spv_as, '--target-env', env, self.tmp / f'{name}.spvasm', '-o', self.tmp / f'{name}.spv'], check=True)
         return (self.tmp / f'{name}.spv').read_bytes()
 
-    def valid(self, data, name):
+    def valid(self, data, name, env='vulkan1.1'):
         (self.tmp / f'{name}.out.spv').write_bytes(data)
-        r = subprocess.run([self.spv_val, '--target-env', 'vulkan1.1', self.tmp / f'{name}.out.spv'], capture_output=True, text=True)
+        r = subprocess.run([self.spv_val, '--target-env', env, self.tmp / f'{name}.out.spv'], capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
     def sc(self, data): return (ctypes.c_uint32 * (4 * words(data)[3]))()
@@ -130,6 +130,14 @@ class SpvTgSpill(unittest.TestCase):
         n = len(data) // 4; w = (ctypes.c_uint32 * n).from_buffer_copy(data); cap = 4 * n + 1024; o = (ctypes.c_uint32 * cap)()
         k = self.lib.run(w, n, binding, self.sc(data), o, cap)
         return bytes(o)[:4 * k] if k else None
+
+    def test_spirv14_entry_point_globals(self):
+        src = CS.replace('%wid %lid', '%wid %lid %sh %sh2 %o')
+        data = self.asm(src, 'v14', 'vulkan1.1spv1.4')
+        self.valid(data, 'v14_in', 'vulkan1.1spv1.4')
+        out = self.run_on(data)
+        self.assertIsNotNone(out)
+        self.valid(out, 'v14_out', 'vulkan1.1spv1.4')
 
     def test_a_task_or_mesh_shaders_compute_form_spills(self):
         # spv_meshemu.py's compute form of a task / mesh kernel (a GPU without VK_EXT_mesh_shader runs it, gfx_vk_meshemu.inc) keeps the kernel's stage memory a
