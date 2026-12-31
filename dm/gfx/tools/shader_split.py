@@ -9534,8 +9534,7 @@ def main():
     for romfs in sib_roms:
         name = os.path.basename(os.path.normpath(romfs))
         tag = 'program/' + (name.removesuffix('.img') if is_image(romfs) else name)
-        version_files = list(source_files(romfs, tag))
-        files.extend(version_files)
+        files += source_files(romfs, tag)
     if os.environ.get('DM_SPLIT_FROM_MAP'): files = from_map(files, os.environ['DM_SPLIT_FROM_MAP'])   # before the archives' jobs, which are made from this list
     zdicts = {k: v for r in romfs_v + dlc_v for k, v in zs_dicts(r).items()}   # Tears of the Kingdom's zstd dictionaries (zs_dicts)
     mfiles = mod_files(mod_v) if mod_v else []
