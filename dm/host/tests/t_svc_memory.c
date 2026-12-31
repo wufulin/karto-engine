@@ -1261,6 +1261,68 @@ static void mem_39bit_reservation(void) {
     mmap_size_limit = 0;
 }
 #endif
+static void android_39bit_va_stepdown(void) {
+    // Policy predicate: step down only when DM_ALIAS_SIZE is unset and base_alias > profile mem_alias.
+    const size_t sw2_min = UINT64_C(0x118000000);   // 4.375 GiB (standard Switch 2 profile floor)
+    const size_t xc2_min = UINT64_C(0x880000000);   // 34 GiB (XC2 SW2 dual-container profile floor)
+    assert(android_alias_stepdown_allowed(NULL, SWITCH2_ALIAS, sw2_min) == 1);
+    assert(android_alias_stepdown_allowed("", SWITCH2_ALIAS, xc2_min) == 1);
+    assert(android_alias_stepdown_allowed("0x400000000", SWITCH2_ALIAS, sw2_min) == 0);
+    assert(android_alias_stepdown_allowed(NULL, sw2_min, sw2_min) == 0);
+    assert(android_alias_stepdown_allowed(NULL, sw2_min, xc2_min) == 0);
+    assert(android_alias_stepdown_allowed(NULL, SWITCH2_ALIAS, 0) == 0);
+
+    // Switch 2 Android layout: 256 MiB front + 9 GiB app pool = 9.25 GiB stack_offset, 2 GiB stack, 32 MiB align pad.
+    const size_t sw2_off = UINT64_C(0x10000000) + UINT64_C(0x240000000);
+    const size_t pad = UINT64_C(0x2000000) - (size_t)memory_getpagesize();
+    size_t got_st = 0, got_al = 0;
+
+    // 1. Generous VA (180 GiB contiguous free on 39-bit / 48-bit kernel): keeps native 128 GiB Switch 2 alias (+16 GiB headroom).
+    mmap_size_limit = (size_t)180 << 30;
+    uint8_t *p = reserve_guest_as_android(sw2_off, DM_SWITCH_STACK, SWITCH2_ALIAS, sw2_min, pad, 1, &got_st, &got_al);
+    assert(p != MAP_FAILED && got_st == DM_SWITCH_STACK && got_al == SWITCH2_ALIAS);
+    assert(!munmap(p, sw2_off + got_st + got_al + pad));
+
+    // 2. Fragmented 39-bit VA (110 GiB max contiguous): steps 128 GiB -> 64 GiB (keeps +16 GiB headroom).
+    mmap_size_limit = (size_t)110 << 30;
+    p = reserve_guest_as_android(sw2_off, DM_SWITCH_STACK, SWITCH2_ALIAS, sw2_min, pad, 1, &got_st, &got_al);
+    assert(p != MAP_FAILED && got_st == DM_SWITCH_STACK && got_al == SWITCH_ALIAS);
+    assert(!munmap(p, sw2_off + got_st + got_al + pad));
+
+    // 3. Tighter 39-bit VA (72 GiB max contiguous): steps 128 GiB -> 34 GiB (still fits XC2 SW2 dual-container Monolith > 9 GiB each).
+    mmap_size_limit = (size_t)72 << 30;
+    p = reserve_guest_as_android(sw2_off, DM_SWITCH_STACK, SWITCH2_ALIAS, sw2_min, pad, 1, &got_st, &got_al);
+    assert(p != MAP_FAILED && got_st == DM_SWITCH_STACK && got_al == xc2_min);
+    assert(!munmap(p, sw2_off + got_st + got_al + pad));
+
+    // 4. Heavily fragmented 39-bit VA (48 GiB max contiguous):
+    //    - Standard Switch 2 / XC3 / XCX SW2 (min 4.375 GiB): steps down to 16 GiB (+16 GiB headroom).
+    //    - XC2 SW2 (min 34 GiB): respects profile floor at 34 GiB directly (no extra headroom required at floor).
+    mmap_size_limit = (size_t)48 << 30;
+    p = reserve_guest_as_android(sw2_off, DM_SWITCH_STACK, SWITCH2_ALIAS, sw2_min, pad, 1, &got_st, &got_al);
+    assert(p != MAP_FAILED && got_st == DM_SWITCH_STACK && got_al == IOS_PROBE_ALIAS);
+    assert(!munmap(p, sw2_off + got_st + got_al + pad));
+    p = reserve_guest_as_android(sw2_off, DM_SWITCH_STACK, SWITCH2_ALIAS, xc2_min, pad, 1, &got_st, &got_al);
+    assert(p != MAP_FAILED && got_st == DM_SWITCH_STACK && got_al == xc2_min);
+    assert(!munmap(p, sw2_off + got_st + got_al + pad));
+
+    // 5. Extreme fragmentation (20 GiB max contiguous): steps down cleanly to profile's 4.375 GiB floor.
+    mmap_size_limit = (size_t)20 << 30;
+    p = reserve_guest_as_android(sw2_off, DM_SWITCH_STACK, SWITCH2_ALIAS, sw2_min, pad, 1, &got_st, &got_al);
+    assert(p != MAP_FAILED && got_st == DM_SWITCH_STACK && got_al == sw2_min);
+    assert(!munmap(p, sw2_off + got_st + got_al + pad));
+
+    // 6. Explicit DM_ALIAS_SIZE (allow_stepdown=0): never silently shrinks below requested size.
+    mmap_size_limit = (size_t)72 << 30;
+    p = reserve_guest_as_android(sw2_off, DM_SWITCH_STACK, SWITCH2_ALIAS, sw2_min, pad, 0, &got_st, &got_al);
+    assert(p == MAP_FAILED && got_st == DM_SWITCH_STACK && got_al == SWITCH2_ALIAS && errno == ENOMEM);
+
+    // 7. Impossible ceiling (1 GiB): returns MAP_FAILED with profile floor recorded and ENOMEM.
+    mmap_size_limit = (size_t)1 << 30;
+    p = reserve_guest_as_android(sw2_off, DM_SWITCH_STACK, SWITCH2_ALIAS, sw2_min, pad, 1, &got_st, &got_al);
+    assert(p == MAP_FAILED && got_st == DM_SWITCH_STACK && got_al == sw2_min && errno == ENOMEM);
+    mmap_size_limit = 0;
+}
 static void snowdrop_pools_gate(void) {
     // Exercise OBS_SNOWDROP_POOLS and OBS_SNOWDROP_PAGES across Mac (64 GB), entitled iOS (16 GB),
     // unentitled iOS (4.375 GB), DM_KEEP_ALIAS_CUTS=1 (region_check), and fail-safe field validation.
@@ -1355,7 +1417,26 @@ static void monolith_region_gate(void) {
     assert(regs[0] == MONOLITH_REGION_ORIG);
     g_rgn = saved_rgn; g_nrgn = 0; g_rgn_cap = saved_rgn_cap;
 
-    // 2. Entitled iOS 16 GB probed alias (XC3 / XCX SW2, 1 container): gets 15.6875 GB (0x3ec000000),
+    // 2. Android 39-bit stepped 64 GB alias: 1 container keeps native 60 GB; 2 containers split evenly
+    //    (31.84375 GB each), both far above the 9 GB Switch 2 app pool and 4 GB first arena.
+    g_alias_cap = SWITCH_ALIAS;
+    atomic_store(&g_monolith_calls, 0); atomic_store(&g_monolith_reserved, 0); g_nrgn = 0;
+    monolith_region(regs, 1);
+    assert(regs[0] == MONOLITH_REGION_ORIG);
+
+    atomic_store(&g_monolith_calls, 0); atomic_store(&g_monolith_reserved, 0); g_nrgn = 0;
+    monolith_region(regs, 2);
+    uint64_t a1 = regs[0];
+    assert(a1 == UINT64_C(0x7f6000000) && a1 > UINT64_C(0x240000000));
+    r1.off = 0x3e00000; r1.size = a1;
+    g_rgn = &r1; g_nrgn = 1; g_rgn_cap = 1;
+    monolith_region(regs, 2);
+    uint64_t a2 = regs[0];
+    assert(a2 == UINT64_C(0x7f6000000) && a2 > UINT64_C(0x240000000));
+    assert(0x3e00000 + a1 + a2 + 0x10000000 <= g_alias_cap);
+    g_rgn = saved_rgn; g_nrgn = 0; g_rgn_cap = saved_rgn_cap;
+
+    // 3. Entitled iOS / Android-stepped 16 GB alias (XC3 / XCX SW2, 1 container): gets 15.6875 GB (0x3ec000000),
     // leaving 256+ MB for the 64 MB extra region and keeping the 4 GB first arena + 9 GB physical probe viable.
     g_alias_cap = IOS_PROBE_ALIAS;
     atomic_store(&g_monolith_calls, 0); atomic_store(&g_monolith_reserved, 0); g_nrgn = 0;
@@ -1507,6 +1588,8 @@ int main(int argc, char **argv) {
         assert(resize(0x1600000) == LIMIT);   // past the pool less the used memory reported
         assert(resize(0x1a00000) == OOM);     // past the heap region
         assert(resize(0) == 0);
+        android_39bit_va_stepdown();
+        monolith_region_gate();
         return 0;
     }
 #endif
@@ -1703,6 +1786,7 @@ int main(int argc, char **argv) {
 #if !TARGET_OS_IPHONE && !__has_feature(address_sanitizer)
     mem_39bit_reservation();
 #endif
+    android_39bit_va_stepdown();
     printf("memory SVCs passed (ounce=%d, map limit=%d, host page=%d, guest files %d)\n", dm_sdk_ounce(), mem_map_limit_on(), memory_getpagesize(), g_gf_n);
     return 0;
 }

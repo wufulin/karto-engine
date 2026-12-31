@@ -135,12 +135,15 @@ static size_t spv_wg32(const uint32_t *w, size_t n, uint32_t size, const uint8_t
             if (li2) PUT(4u << 16 | 59, pIu, li2, 1u);
             if (mused) { PUT(4u << 16 | 32, pPu, 6u, tu); PUT(4u << 16 | 32, pPv, 6u, tv4); for (int q = 0; q < 5; q++) if (mv[q]) PUT(4u << 16 | 59, pPv, mv[q], 6u); }
         }
-        if (op == 15 && len >= 3 && x[2] == E) {   // the entry point's interface gets the new inputs
-            uint32_t add = (sgv ? 1 : 0) + (li2 ? 1 : 0);
+        if (op == 15 && len >= 3 && x[2] == E) {   // the entry point's interface gets the new inputs (and Workgroup/Private globals in SPIR-V 1.4+)
+            int v14 = w[1] >= 0x00010400u;
+            uint32_t add = (sgv ? 1u : 0u) + (li2 ? 1u : 0u) + (v14 ? 1u : 0u);
+            if (v14) for (int q = 0; q < 5; q++) if (mv[q]) add++;
             if (k + len + add > cap) { full = 1; continue; }
             o[k++] = (len + add) << 16 | 15; for (uint32_t q = 1; q < len; q++) o[k++] = x[q];
             if (sgv) o[k++] = sgv;
             if (li2) o[k++] = li2;
+            if (v14) { o[k++] = sh; for (int q = 0; q < 5; q++) if (mv[q]) o[k++] = mv[q]; }
             continue;
         }
         if (op == 54 && len == 5 && x[2] == E) inentry = 1;

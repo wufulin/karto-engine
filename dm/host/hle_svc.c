@@ -527,12 +527,20 @@ static void *regions_thread(void *arg);
 // the profile's mem_stack and mem_alias so unentitled and smaller-VA devices keep their existing layout and headroom.
 #define IOS_PROBE_ALIAS    UINT64_C(0x400000000)   // 16 GiB alias target when iOS provides large VA
 #define IOS_PROBE_HEADROOM UINT64_C(0x400000000)   // 16 GiB contiguous VA headroom verified beside the guest block
+// On 39-bit Android kernels (512 GiB VA shared with ART, Scudo, ASLR, Vulkan drivers and NSO modules), a Switch 2
+// profile's default 128 GiB alias reservation (~139.3 GiB contiguous block) can fail with ENOMEM or starve Vulkan
+// driver VA. When DM_ALIAS_SIZE is unset and the target alias exceeds the profile's tested mem_alias floor, step down
+// cleanly across Switch 2 / Monolith-friendly tiers while requiring 16 GiB of contiguous VA headroom above the floor.
+#define ANDROID_VA_HEADROOM UINT64_C(0x400000000)  // 16 GiB contiguous VA headroom verified beside stepped tiers
 
 static int ios_alias_expand_allowed(const char *alias_env, uint64_t sys_resource, size_t base_alias) {
     return !(alias_env && *alias_env) && sys_resource != 0 && base_alias > 0x10000000 && base_alias < IOS_PROBE_ALIAS;
 }
 static int ios_stack_expand_allowed(const char *stack_env, size_t base_stack) {
     return !(stack_env && *stack_env) && base_stack < DM_SWITCH_STACK;
+}
+static int android_alias_stepdown_allowed(const char *alias_env, size_t base_alias, size_t min_alias) {
+    return !(alias_env && *alias_env) && min_alias > 0 && base_alias > min_alias;
 }
 
 static uint8_t *reserve_guest_as(size_t stack_offset, size_t base_stack, size_t base_alias, size_t padding,
@@ -612,6 +620,59 @@ static uint8_t *reserve_below_2_39(size_t front, size_t padding, size_t want, si
 }
 #endif
 
+static uint8_t *reserve_guest_as_android(size_t stack_offset, size_t base_stack, size_t base_alias, size_t min_alias,
+                                         size_t padding, int allow_stepdown, size_t *stack_out, size_t *alias_out) {
+    *stack_out = base_stack;
+    if (!allow_stepdown || !min_alias || base_alias <= min_alias) {
+        if (stack_offset > SIZE_MAX - base_stack ||
+            base_alias > SIZE_MAX - (stack_offset + base_stack) ||
+            padding > SIZE_MAX - (stack_offset + base_stack + base_alias))
+            die("guest address-space reservation is too large");
+        *alias_out = base_alias;
+        return mmap(NULL, stack_offset + base_stack + base_alias + padding, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    }
+    const size_t tiers[] = {
+        base_alias,
+        (size_t)UINT64_C(0x1000000000),  // 64 GiB (Switch 1 native / Monolith 1x60 GiB or 2x31.8 GiB)
+        (size_t)UINT64_C(0x880000000),   // 34 GiB (Monolith dual-container floor: 2x16.84 GiB > 9 GiB app pool)
+        (size_t)UINT64_C(0x400000000),   // 16 GiB (Monolith single-container floor: 15.69 GiB > 9 GiB app pool)
+        min_alias,
+    };
+    size_t last_tried = 0;
+    int last_err = ENOMEM;
+    for (size_t i = 0; i < sizeof tiers / sizeof tiers[0]; i++) {
+        size_t cand = tiers[i];
+        if (cand > base_alias || cand < min_alias || cand == last_tried) continue;
+        last_tried = cand;
+        if (stack_offset > SIZE_MAX - base_stack ||
+            cand > SIZE_MAX - (stack_offset + base_stack) ||
+            padding > SIZE_MAX - (stack_offset + base_stack + cand))
+            continue;
+        size_t need = stack_offset + base_stack + cand + padding;
+        if (cand > min_alias) {
+            if (ANDROID_VA_HEADROOM > SIZE_MAX - need) continue;
+            void *probe = mmap(NULL, need + ANDROID_VA_HEADROOM, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+            if (probe != MAP_FAILED) {
+                if (munmap((uint8_t *)probe + need, ANDROID_VA_HEADROOM))
+                    die("trim Android VA probe headroom (errno %d)", errno);
+                *alias_out = cand;
+                return probe;
+            }
+            last_err = errno;
+        } else {
+            void *probe = mmap(NULL, need, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+            if (probe != MAP_FAILED) {
+                *alias_out = cand;
+                return probe;
+            }
+            last_err = errno;
+        }
+    }
+    *alias_out = min_alias;
+    errno = last_err;
+    return MAP_FAILED;
+}
+
 static void mem_init_once(void) {
     size_t pg = (size_t)getpagesize();
     if (g_is_arm32) {
@@ -669,7 +730,7 @@ static void mem_init_once(void) {
 #if TARGET_OS_IPHONE
     int expand_stack = ios_stack_expand_allowed(getenv("DM_STACK_SIZE"), base_stack);
     int expand_alias = ios_alias_expand_allowed(getenv("DM_ALIAS_SIZE"), DM_GAME_SYS_RESOURCE, base_alias);
-#else
+#elif !defined(DM_ANDROID)
     int expand_stack = 0, expand_alias = 0;
 #endif
     g_as = MAP_FAILED;
@@ -698,7 +759,14 @@ static void mem_init_once(void) {
         else below_39 = 1, LOG("[mem] mem_39bit: the heap, stacks and a %.2f GB alias region (of %.2f GB) stay below 2^39, which the game's pointers need", alias / 1073741824.0, base_alias / 1073741824.0);
     }
 #endif
-    if (g_as == MAP_FAILED) g_as = reserve_guest_as(stack_offset, base_stack, base_alias, padding, expand_stack, expand_alias, &stack, &alias);
+    if (g_as == MAP_FAILED) {
+#ifdef DM_ANDROID
+        int stepdown_alias = android_alias_stepdown_allowed(getenv("DM_ALIAS_SIZE"), base_alias, DM_GAME_MEM_ALIAS);
+        g_as = reserve_guest_as_android(stack_offset, base_stack, base_alias, DM_GAME_MEM_ALIAS, padding, stepdown_alias, &stack, &alias);
+#else
+        g_as = reserve_guest_as(stack_offset, base_stack, base_alias, padding, expand_stack, expand_alias, &stack, &alias);
+#endif
+    }
     size_t alias_offset = stack_offset + stack;
     g_reserve = alias_offset + alias;
     if (g_as == MAP_FAILED) {
@@ -745,7 +813,10 @@ static void mem_init_once(void) {
         g_as, (unsigned long long)g_reserve, g_heap, (unsigned long long)g_heap_cap,
         g_alias, (unsigned long long)g_alias_cap, g_alias_cap / 1073741824.0,
         g_stack, (unsigned long long)g_stack_cap, g_stack_cap / 1073741824.0);
-    if (alias != base_alias && !below_39)
+    if (alias < base_alias && !below_39)
+        LOG("[mem] Android alias region stepped down %.2f GB -> %.2f GB (block %.2f GB; 39-bit VA headroom, DM_ALIAS_SIZE overrides)",
+            base_alias / 1073741824.0, alias / 1073741824.0, g_reserve / 1073741824.0);
+    else if (alias > base_alias && !below_39)
         LOG("[mem] iOS alias region expanded %.2f GB -> %.2f GB (block %.2f GB; DM_ALIAS_SIZE overrides)",
             base_alias / 1073741824.0, alias / 1073741824.0, g_reserve / 1073741824.0);
     if (stack != base_stack && !below_39)

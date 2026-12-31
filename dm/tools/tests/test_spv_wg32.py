@@ -305,16 +305,23 @@ class SpvWg32(unittest.TestCase):
         self.assertEqual(list(o[cap:]), [GUARD] * 64, 'written past the words it asked for')
         return bytes(o)[:4 * k], what.value, made.value, part.value
 
-    def val(self, data, name):
+    def val(self, data, name, env='vulkan1.1'):
         p = self.tmp / name; p.write_bytes(data)
-        r = subprocess.run([self.spv_val, '--target-env', 'vulkan1.1', p], capture_output=True, text=True)
+        r = subprocess.run([self.spv_val, '--target-env', env, p], capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
-    def asm(self, text, name):
+    def asm(self, text, name, env='vulkan1.1'):
         p = self.tmp / f'{name}.spvasm'; p.write_text(text)
-        subprocess.run([self.spv_as, '--target-env', 'vulkan1.1', p, '-o', self.tmp / f'{name}.spv'], check=True)
-        data = (self.tmp / f'{name}.spv').read_bytes(); self.val(data, f'{name}_in.spv')
+        subprocess.run([self.spv_as, '--target-env', env, p, '-o', self.tmp / f'{name}.spv'], check=True)
+        data = (self.tmp / f'{name}.spv').read_bytes(); self.val(data, f'{name}_in.spv', env)
         return data
+
+    def test_spirv14_entry_point_globals(self):
+        src = KERNEL.replace('%lt %li %wg', '%lt %li %wg %buf %shm')
+        data = self.asm(src, 'v14', 'vulkan1.1spv1.4')
+        out = self.run_on(data)[0]
+        self.assertIsNotNone(out)
+        self.val(out, 'v14_out', 'vulkan1.1spv1.4')
 
     def test_kernel(self):
         data = self.asm(KERNEL, 'k')

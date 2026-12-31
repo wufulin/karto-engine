@@ -96,13 +96,16 @@ def facts(info, pack=1, direct=0):   # res.json mesh_emu: what the host sizes bu
 
 
 def _buffer(m, binding, nonwritable=False):
-    """A uint[] storage buffer of the emulation (Uniform + BufferBlock, as the translator declares its own) at MESH_SET, binding → (variable, Uniform uint pointer)"""
+    """A uint[] storage buffer of the emulation (StorageBuffer + Block for SPIR-V 1.4+, Uniform + BufferBlock otherwise) at MESH_SET, binding → (variable, pointer to uint)"""
     u = m.type(OP_TYPEINT, 32, 0); rt = m.new(); st = m.new()
     m.glob += [[OP_TYPERUNTIMEARRAY, rt, u], [OP_TYPESTRUCT, st, rt]]
-    m.annot += [[OP_DECORATE, rt, DEC_ARRAYSTRIDE, 4], [OP_DECORATE, st, DEC_BUFFERBLOCK], [OP_MEMBERDECORATE, st, 0, DEC_OFFSET, 0]]
+    use_sb = m.hdr[1] >= sm.VERSION_1_4
+    sc = SC_STORAGEBUFFER if use_sb else SC_UNIFORM
+    dec = DEC_BLOCK if use_sb else DEC_BUFFERBLOCK
+    m.annot += [[OP_DECORATE, rt, DEC_ARRAYSTRIDE, 4], [OP_DECORATE, st, dec], [OP_MEMBERDECORATE, st, 0, DEC_OFFSET, 0]]
     if nonwritable: m.annot.append([OP_MEMBERDECORATE, st, 0, DEC_NONWRITABLE])
-    v = m.var(st, SC_UNIFORM, [DEC_DESCRIPTORSET, MESH_SET], [DEC_BINDING, binding])
-    return v, m.type(OP_TYPEPOINTER, SC_UNIFORM, u)
+    v = m.var(st, sc, [DEC_DESCRIPTORSET, MESH_SET], [DEC_BINDING, binding])
+    return v, m.type(OP_TYPEPOINTER, sc, u)
 
 
 def _builtin(m, ins, bi, ty):

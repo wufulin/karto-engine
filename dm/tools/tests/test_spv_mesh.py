@@ -89,9 +89,9 @@ def mesh_info(task, prim, verts=3, psiz=False):
 
 @unittest.skipUnless(SPV_AS and SPV_VAL, 'spirv-as / spirv-val not found (the NDK shader-tools or PATH)')
 class SpvMesh(unittest.TestCase):
-    def kernel(self, info):
+    def kernel(self, info, kernel=KERNEL):
         lay, size = ms_.memory(info)
-        src = KERNEL.replace('%WORDS%', str(size // 4)).replace('%AT%', str(lay[3] >> 2))   # the primitive count's word
+        src = kernel.replace('%WORDS%', str(size // 4)).replace('%AT%', str(lay[3] >> 2))   # the primitive count's word
         with tempfile.TemporaryDirectory() as d:
             Path(d, 'k.spvasm').write_text(src)
             subprocess.run([SPV_AS, '--target-env', 'vulkan1.1', str(Path(d, 'k.spvasm')), '-o', str(Path(d, 'k.spv'))], check=True)
@@ -104,6 +104,17 @@ class SpvMesh(unittest.TestCase):
             r = subprocess.run([SPV_VAL, '--target-env', 'vulkan1.3', str(p)], capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         return ins
+
+    def test_reuses_kernel_builtins(self):
+        src = KERNEL.replace('"main" %lane', '"main" %lane %li %wg').replace(
+            'OpDecorate %lane', 'OpDecorate %li BuiltIn LocalInvocationIndex\nOpDecorate %wg BuiltIn WorkgroupId\nOpDecorate %lane').replace(
+            '%lane = OpVariable', '%v3 = OpTypeVector %u32 3\n%pv3 = OpTypePointer Input %v3\n%wg = OpVariable %pv3 Input\n%li = OpVariable %pin Input\n%lane = OpVariable')
+        info = mesh_info(True, False)
+        data, lay = self.kernel(info, src)
+        ins = self.valid(spv_mesh.wrap(data, info, lay)[0], 'ms')
+        builtins = [x[3] for x in ins if x[0] == spv_mesh.OP_DECORATE and x[2] == spv_mesh.DEC_BUILTIN]
+        for bi in (spv_mesh.BI_LOCALINDEX, spv_mesh.BI_WORKGROUPID):
+            self.assertEqual(builtins.count(bi), 1)
 
     def test_mesh_shaders(self):
         for task in (False, True):

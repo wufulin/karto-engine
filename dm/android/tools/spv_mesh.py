@@ -196,7 +196,10 @@ def wrap(data, info, lay, gl=False, max_groups=MAX_GROUPS):
     void = m.type(OP_TYPEVOID); fty = m.type(OP_TYPEFUNCTION, void)
     pwu = m.type(OP_TYPEPOINTER, SC_WORKGROUP, u)
     v3u = m.type(OP_TYPEVECTOR, u, 3); v4f = m.type(OP_TYPEVECTOR, f, 4)
-    lid_v = m.var(u, SC_INPUT, [DEC_BUILTIN, BI_LOCALINDEX]); wg_v = m.var(v3u, SC_INPUT, [DEC_BUILTIN, BI_WORKGROUPID])
+    def _builtin(bi, ty):
+        v = next((x[1] for x in ins if x[0] == OP_DECORATE and x[2] == DEC_BUILTIN and x[3] == bi), None)
+        return v if v is not None else m.var(ty, SC_INPUT, [DEC_BUILTIN, bi])
+    lid_v = _builtin(BI_LOCALINDEX, u); wg_v = _builtin(BI_WORKGROUPID, v3u)
     thr, pay = info['threads'], info['payload'] + 3 >> 2
     wg, inp, out, prim = lay[0] >> 2, lay[1] >> 2, lay[2] >> 2, lay[3]
     task = kind == 'ts' or info.get('task')
