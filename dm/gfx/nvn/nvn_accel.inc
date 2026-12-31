@@ -453,7 +453,10 @@ static MTLAccelerationStructureDescriptor *as_descriptor(const nvn_as_build *b, 
                 if(t->index_type>2) MDIE("[RED] invalid AS index type %u",t->index_type);
                 itype=t->index_type==2?MTLIndexTypeUInt32:MTLIndexTypeUInt16;
                 ir.length=(uint64_t)t->index_count*(t->index_type==2?4:2);
-                if(execute) {
+                // Metal sizes a nil index buffer as non-indexed geometry, even with indexType set.
+                // A size query has no guest addresses yet. Only the build reads the actual indices.
+                if(!execute) { ir.buffer=dummy_buf(); ir.gpu=ir.buffer.gpuAddress; }
+                else {
                     as_buf input=as_buf_range(t->indices,(uint64_t)t->index_count*(1u<<t->index_type));
                     if(t->index_type) ir=input;
                     else { id<MTLBuffer> out,params;size_t oo=arena_alloc((size_t)t->index_count*2,&out),po=arena_alloc(4,&params);memcpy((uint8_t *)params.contents+po,&t->index_count,4);
