@@ -2722,7 +2722,7 @@ def glslc_wanted(g):   # the capture files the profile's shader map was built fr
         # Profiles without generated tables can still declare required captures.
         names = set(g.words('glslc_captures', ''))
         if any(not re.fullmatch(r'[0-9a-f]{16}\.glslc', n) for n in names):
-            raise BuildError(f'{g.id}: glslc_captures requires 16-digit lowercase hexadecimal .glslc filenames')
+            raise BuildError(f'{g.id}: glslc_captures requires 16-digit lowercase hexadecimal .glslc filenames') from None
         return names or None
     return set(re.findall(r'/glslc_capture/([0-9a-f]{16}\.glslc)#', t)) or None
 
