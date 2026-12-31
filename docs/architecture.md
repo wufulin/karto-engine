@@ -11,3 +11,9 @@ On NVIDIA GeForce RTX 4060 Laptop GPU with driver 555.97 on Windows, dm/android/
 ## Packaging process lifetime and compatibility
 
 On Windows, dm/tools/proc_group.py assigns the launcher to a Job Object after Popen. A reader thread forwards output through a queue so the supervisor can enforce the drain timeout and terminate lingering job members. A descendant created before assignment can escape supervision. POSIX signal-based pause and resume remain unavailable on Windows. See dm/tools/tests/test_group_pipe.py for the exit, cancellation and inherited-pipe cases.
+
+## Relative waits and thread shutdown
+
+In dm/host/hle_thread.c, SleepThread and host hooks use a monotonic host deadline for relative sleeps. Under DM_DETCLOCK the guest clock can stay at one tick until the next present. A worker needed for that present must be able to wake independently. The order of a timeout and a competing signal can vary between replays. The replay cases in dm/host/tests/t_sync_wait.c exercise both paths with guest time pinned.
+
+On x64, closing a thread before StartThread returns from the exit hook without a guest run loop. The host finalizes the JIT context through dm/windows_x64/x64_jit.cpp and returns from thread_main without touching the released thread object.

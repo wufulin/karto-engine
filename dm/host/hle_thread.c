@@ -565,7 +565,15 @@ static void *thread_main(void *p) {
     // CloseHandle before StartThread ends the thread here (closed_unstarted): as on Horizon, closing the last handle of a thread that never ran destroys it.
     // Without this the pthread and its 1 MB stack waited for ever, and the object kept a slot of the thread limit (thr_limit_used counts it as not exited)
     g_lock(); int run = thr_await_start(t); g_unlock();
-    if (!run) thread_exit(t);   // never reaches guest code; StartThread before the close still runs it
+    if (!run) {
+        thread_exit(t);
+#ifdef DM_X64
+        // The x64 exit hook returns. No guest run loop will finalize this context,
+        // and thread_exit may already have freed t.
+        dm_x64_thread_fini();
+#endif
+        return NULL;
+    }
     { char nb[48], hn[64]; snprintf(hn, sizeof hn, "%#x %s", t->handle, thr_name(t, nb, sizeof nb)); pthread_setname_np(hn); }   // the guest's name (set before StartThread) for sample / Instruments
     t->host_sp = (uintptr_t)__builtin_frame_address(0) & ~(uintptr_t)15;   // below it only this frame, which is never returned to
 #ifdef DM_X64
