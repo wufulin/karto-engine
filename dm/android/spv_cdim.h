@@ -50,4 +50,4 @@ static int spv_c0_reads_el(const uint32_t *w, size_t n, uint32_t binding, uint32
     return 0;
 }
 static int spv_cdim_read(const uint32_t *w, size_t n, uint32_t binding, uint32_t *sc) { return spv_c0_reads_el(w, n, binding, SPV_CDIM_EL_NVN2, SPV_CDIM_EL, sc); }
-static int spv_cbinst_read(const uint32_t *w, size_t n, uint32_t binding, uint32_t *sc) { return spv_c0_reads_el(w, n, binding, SPV_CBINST_EL, SPV_CBINST_EL, sc); }
+static inline int spv_cbinst_read(const uint32_t *w, size_t n, uint32_t binding, uint32_t *sc) { return spv_c0_reads_el(w, n, binding, SPV_CBINST_EL, SPV_CBINST_EL, sc); }

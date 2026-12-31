@@ -348,7 +348,7 @@ class RunTimeShaders(unittest.TestCase):
         self.said = []
         for p in (mock.patch.object(ba.bi, 'PROG', mock.MagicMock()), mock.patch.object(ba, 'say', self.said.append), mock.patch.object(ba, 'data_dir', lambda: self.tmp / 'data'),
                   mock.patch.dict(ba.os.environ, {'NXNATIVE_JOURNAL': '0'}), mock.patch.object(ba.bi, '_importable', return_value=True),
-                  mock.patch.object(ba, 'sdk_dir', return_value=self.tmp / 'sdk'), mock.patch.object(ba.bi, 'configure_dotnet')):
+                  mock.patch.object(ba, 'sdk_dir', return_value=self.tmp / 'sdk'), mock.patch.object(ba, 'configure_dotnet')):
             p.start(); self.addCleanup(p.stop)
 
     def captures(self, d, names, size=0x48):   # whole GLSLC outputs (glslc_done): the magic, and their own length at +0x44
@@ -359,7 +359,7 @@ class RunTimeShaders(unittest.TestCase):
     def main(self, *args, plat='linux', tid=None, fam=None):   # → what main raised; the folder's game is Three Houses 1.5.0 (v327680), or tid's
         fam = fam or {'base': self.nsp / 'base.nsp', 'updates': [(327680, self.nsp / 'update.nsp')], 'dlc': []}
         with mock.patch.object(ba, 'scan', return_value=(self.nsp, int(tid or self.TID, 16), fam, None)), \
-             mock.patch.object(ba.bi, 'decompress_nsz', side_effect=lambda d, a, f, k, e: f) as self.nsz, \
+             mock.patch.object(ba.bi.NszDecompressor, 'ensure', side_effect=lambda *paths, **kw: paths) as self.nsz, \
              mock.patch.object(ba, 'build_nx_extract', side_effect=Reached) as self.nx, mock.patch.object(ba.sys, 'platform', plat):
             with self.assertRaises((ba.BuildError, Reached)) as cm: ba.main([str(self.nsp), '-k', str(self.keys), '--progress', 'off', *args])
         return cm.exception
@@ -463,7 +463,7 @@ class RunTimeShaders(unittest.TestCase):
              mock.patch.object(self.pg, 'build_sources', return_value=src), mock.patch.object(ba.bi.rfs, 'source', side_effect=lambda p: p), \
              mock.patch.object(ba.bi, 'rewrite', side_effect=Reached):
             fam = {'base': self.nsp / 'base.nsp', 'updates': [], 'dlc': []}
-            with mock.patch.object(ba, 'scan', return_value=(self.nsp, int(self.PROV, 16), fam, None)), mock.patch.object(ba.bi, 'decompress_nsz', side_effect=lambda d, a, f, k, e: f), \
+            with mock.patch.object(ba, 'scan', return_value=(self.nsp, int(self.PROV, 16), fam, None)), mock.patch.object(ba.bi.NszDecompressor, 'ensure', side_effect=lambda *paths, **kw: paths), \
                  mock.patch.object(ba, 'build_nx_extract', return_value='nx'):
                 with self.assertRaises(Reached): ba.main([str(self.nsp), '-k', str(self.keys), '--progress', 'off', '--no-push', *args])
         return [s for s in self.said if 'while it runs' in s], [c for c in ba.bi.PROG.event.call_args_list if c.args[0] == 'run_time_shaders']
@@ -491,6 +491,8 @@ class RunTimeShaders(unittest.TestCase):
 class SplitProfile(Profile):   # the parts of game.py's profile that split_shaders reads
     def modules_in(self, d): return []
     def get(self, name, default=''): return default
+    def words(self, name, default=''): return default.split()
+    def values(self, name): return []
 
 
 class SplitOodleCache(unittest.TestCase):
@@ -511,6 +513,7 @@ class SplitOodleCache(unittest.TestCase):
             for c in map(Path, cmd):
                 if c.name.endswith('.tsv'): c.parent.mkdir(parents=True, exist_ok=True); c.write_text('name\tvalue\n')
                 elif c.name == 'pkg': c.mkdir(parents=True, exist_ok=True); (c / 'a.shader').write_bytes(b'x')
+            Path(cmd[5]).with_name('tables').joinpath('geo_pairs.tsv').write_text('# none\n')
             Path(log).write_text('shaders: 2 (3 files)\n')
         for p in (mock.patch.object(ba.bi, 'run', side_effect=run), mock.patch.object(ba.bi, 'PROG', mock.MagicMock()),
                   mock.patch.object(ba.bi, 'say'), mock.patch.object(ba, 'say')):

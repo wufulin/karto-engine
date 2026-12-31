@@ -43,3 +43,8 @@ shader_note	Crash Bandicoot™ N. Sane Trilogy shaders
 # ---- After the rewrite ----
 # used memory for the rewritten modules (92 MB, over the default 64 MB), which main's heap request counts
 mem_used	0x5c00000
+
+# ---- Frame rate ----
+# The game asks for two refreshes per frame. CClock::update advances the game by the elapsed system ticks.
+present_interval	display
+fps_target	60

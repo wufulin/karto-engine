@@ -14,7 +14,9 @@
 
 - `main` — Karto's unified four-platform engine tree (MIT), integrating Karto's brand isolation, standalone JDK-free Android APK packaging, iOS shared shell (`DMMSLTR1` + GPU BC1–3→ASTC 4×4), and Windows 11 x64 `dynarmic` JIT host (`dm/windows_x64/`).
 - `upstream-droidplay` — Read-only tracking branch for [`enjoyerofslop/droidplay-core`](https://github.com/enjoyerofslop/droidplay-core) (pinned at `f9c4792d9a86`).
-- Future `upstream-nxnative` — Read-only tracking branch for [`seedds/nxnative`](https://github.com/seedds/nxnative) (MIT), merged in verified batches per Karto [Decision D-016](https://github.com/wufulin/Karto/blob/main/docs/05-decision-log.md) and [`08-karto-engine-spec.md`](https://github.com/wufulin/Karto/blob/main/docs/08-karto-engine-spec.md).
+- `upstream-nxnative` — Read-only tracking branch for [`seedds/nxnative`](https://github.com/seedds/nxnative) (MIT), merged in verified batches per Karto [Decision D-016](https://github.com/wufulin/Karto/blob/main/docs/05-decision-log.md) and [`08-karto-engine-spec.md`](https://github.com/wufulin/Karto/blob/main/docs/08-karto-engine-spec.md).
+
+本次同步的 nxnative 快照为 [0581ea2](https://github.com/seedds/nxnative/commit/0581ea2aba9021ebea1e74535f518c45d31ee5ab)，基线为 `61b000a`。下次三方合并请使用此快照，详见[四端同步说明](docs/development.md)。
 
 ## License & Upstream Attribution
 

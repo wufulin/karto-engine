@@ -14,7 +14,7 @@ import tempfile
 import unittest
 
 REPO = Path(__file__).resolve().parents[3]
-ENTRIES, ENTRY, HINT_SHIFT = 8192, 32, 21   # dmsh_abi.h DMSH_GMEM_MAP_ENTRIES, _ENTRY, DMSH_GMEM_HINT_SHIFT
+ENTRIES, ENTRY, HINT_SHIFT = 16384, 32, 21   # dmsh_abi.h DMSH_GMEM_MAP_ENTRIES, _ENTRY, DMSH_GMEM_HINT_SHIFT
 PAGE, PAGE_BITS = 4096, 18   # gmem_table.h GMEM_PAGE_SHIFT, GMEM_PAGE_BITS
 MB2 = 1 << HINT_SHIFT
 
@@ -58,7 +58,7 @@ class GmemTable(unittest.TestCase):
         self.lib.find_many(t, a, out, len(addrs), int(paged))
         return list(out)
 
-    def page_word(self, t, page): return struct.unpack_from('<I', bytes(t), ENTRIES * ENTRY + 4 * (page % (1 << PAGE_BITS)))[0]
+    def page_word(self, t, page): return struct.unpack_from('<I', bytes(t), ENTRIES * ENTRY + 12 * 4 + 4 * (page % (1 << PAGE_BITS)))[0]
 
     def expect(self, segs, addrs, used):   # the entry holding each address, as a plain search over the ranges finds it (0: none)
         starts = [lo for lo, _ in segs[:used - 1]]; want = []
@@ -83,7 +83,7 @@ class GmemTable(unittest.TestCase):
         for k, (lo, hi) in enumerate(segs, 1): self.assertEqual(struct.unpack_from('<2Q', raw, k * ENTRY), (lo, hi))
         self.assertEqual(struct.unpack_from('<Q', raw, 3 * ENTRY)[0], 2**64 - 1)   # an unused entry starts at ~0
         c = 0x5f00400000 >> HINT_SHIFT   # the second range's first whole chunk: hinted, tagged with the chunk
-        self.assertEqual(struct.unpack_from('<I', raw, (c % ENTRIES) * ENTRY + 24)[0], c << 13 | 2)
+        self.assertEqual(struct.unpack_from('<I', raw, (c % ENTRIES) * ENTRY + 24)[0], c << 14 | 2)
 
     def test_lookups(self):
         # gaps, adjacent ranges, a range of many chunks, ranges shorter than a chunk, one above 4 GiB that starts mid-chunk, one past 2^40 (no hints there)
@@ -94,7 +94,7 @@ class GmemTable(unittest.TestCase):
         self.assertEqual(self.find(t, addrs), self.expect(segs, addrs, used))
 
     def test_colliding_hints(self):
-        # chunks c and c + 8192 share a hint slot: the later range's hint replaces the earlier's, whose addresses must still be found through the search
+        # chunks c and c + 16384 share a hint slot: the later range's hint replaces the earlier's, whose addresses must still be found through the search
         c = 0x2f800
         segs = [(c * MB2, (c + 2) * MB2), ((c + ENTRIES) * MB2, (c + ENTRIES + 2) * MB2)]
         t, used, _ = self.build(segs)
@@ -126,11 +126,11 @@ class GmemTable(unittest.TestCase):
         segs = [(0x5f00001000, 0x5f00003000), (0x5f00003000, 0x5f00003800), (0x5f00200000, 0x5f00600000), (0x5f00601000, 0x5f00800400)]
         t, used, _ = self.build(segs, paged=True)
         p = lambda a: a // PAGE
-        self.assertEqual(self.page_word(t, p(0x5f00001000)) & 8191, 1)
-        self.assertEqual(self.page_word(t, p(0x5f00002000)) >> 13, p(0x5f00002000) >> PAGE_BITS)   # tagged with the page's high bits
+        self.assertEqual(self.page_word(t, p(0x5f00001000)) & 16383, 1)
+        self.assertEqual(self.page_word(t, p(0x5f00002000)) >> 14, p(0x5f00002000) >> PAGE_BITS)   # tagged with the page's high bits
         self.assertEqual(self.page_word(t, p(0x5f00003000)), 0)   # piece 2 holds only half of its page
         self.assertEqual(self.page_word(t, p(0x5f00300000)), 0)   # piece 3's chunks are hinted
-        self.assertEqual(self.page_word(t, p(0x5f00601000)) & 8191, 4); self.assertEqual(self.page_word(t, p(0x5f007ff000)) & 8191, 4)
+        self.assertEqual(self.page_word(t, p(0x5f00601000)) & 16383, 4); self.assertEqual(self.page_word(t, p(0x5f007ff000)) & 16383, 4)
         self.assertEqual(self.page_word(t, p(0x5f00800000)), 0)   # cut by the end
         self.assertEqual(self.mapped, 2 + 0x1ff); self.assertEqual(self.lost, 0)
         addrs = self.probe(segs)
@@ -142,7 +142,7 @@ class GmemTable(unittest.TestCase):
         segs = [(a, a + 0x1000), (b, b + 0x1000), (c, c + 0x1000)]
         t, used, _ = self.build(segs, paged=True)
         self.assertEqual((self.mapped, self.lost), (1, 1))
-        self.assertEqual(self.page_word(t, a // PAGE) & 8191, 1)
+        self.assertEqual(self.page_word(t, a // PAGE) & 16383, 1)
         addrs = self.probe(segs)
         self.assertEqual(self.find(t, addrs, paged=True), self.expect(segs, addrs, used))
 

@@ -16,7 +16,7 @@ from test_spv_readonly import NDK, HOST, EXE, REPO   # noqa: E402
 from test_spv_gmcache import helper, words, ops, ENV   # noqa: E402
 
 FORM, ROOM = 1, 2   # spv_gmpage.h's reasons
-PAGE_WORD, PAGE_BITS = 65536, 18   # gmem_table.h GMEM_PAGE_WORD, GMEM_PAGE_BITS
+PAGE_WORD, PAGE_BITS = 131084, 18   # gmem_table.h GMEM_PAGE_WORD, GMEM_PAGE_BITS
 
 
 @unittest.skipIf(NDK is None, 'no Android NDK')

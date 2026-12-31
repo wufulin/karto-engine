@@ -11,6 +11,8 @@
 #include <sys/stat.h>
 #include "front.h"
 #include "ShellGlue.h"
+#include <dlfcn.h>
+#include <game_profile.h>
 
 int dm_main(int argc, char **argv);   // dm/host/main.c compiled with -Dmain=dm_main
 UIViewController *front_ios_root(void);
@@ -26,6 +28,11 @@ static int g_boot_ok;
 __attribute__((used, visibility("default")))
 const char *dm_glue_start_game(const char *const *argv, int argc, const void *game_image) {
     if (argc < 2 || !game_image) return "The game's start arguments are incomplete.";
+    Dl_info image;
+    if (!dladdr(game_image, &image)) return "Cannot locate the game framework.";
+    NSString *root = [NSString stringWithUTF8String:image.dli_fname].stringByDeletingLastPathComponent;
+    NSString *profile = [root stringByAppendingPathComponent:@"dm/game_profile.tsv"];
+    if (!dm_game_load_file(profile.fileSystemRepresentation)) return "Cannot load the game profile.";
     front_hud_env();
     dm_set_game_image_header(game_image);
     g_argc = argc;
@@ -77,6 +84,8 @@ void front_ios_boot(void) {
     pthread_detach(t);
 }
 
+// The shared shell controls the per-layer HUD. It has no standalone launcher preferences.
+bool front_ios_hud_enabled_from_saved_choice(void) { return false; }
 int front_ios_boot_ok(void) { return g_boot_ok; }
 const char *front_ios_boot_message(void) { return NULL; }
 const char *front_ios_device_check(void) { return NULL; }

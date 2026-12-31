@@ -1,4 +1,4 @@
-# The Legend of Zelda: Ocarina of Time (Switch 2, update v131072)
+# The Legend of Zelda: Ocarina of Time (Switch 2: the v131072 NUP's update 1.1.1, and the 1.1.3 NUP)
 # Nintendo EPD's engine (sead / agl / gsys, Phive; project Owl, the Tears of the Kingdom engine's file layout), SDK 22.2.8 built for the Switch 2 (Ounce), NVN2 (Ampere shaders); modules main + subsdk0 (movie) + sdk.
 # Packed from a NUP container (scripts/pack_nup.py). Shaders: Shader/*.Nin_Ounce_NVN2.bfsha.zs (BNSH with Ampere code).
 
@@ -14,6 +14,9 @@ pad_layout	full
 
 # ---- Versions ----
 build	v131072	1.1.1	main=e0f3ccfaf50065ae4ea01eb5aeb13b1a	subsdk0=b0110087a7b339ef74588d3bd0b4dd5d	sdk=1643a838814f9c10c696f930ed681e7f
+# v0 is the 1.1.3 NUP: one base package holding the whole updated game (its header says v262144), and a NUP's base package is v0 whatever its header says.
+# 1.1.3 rebuilt main only; its subsdk0 and sdk are v131072's. The v131072 NUP's own base (1.0.0, main 33fa6c2c) packs as v0 too when chosen alone, and is not registered
+build	v0	1.1.3	main=b28817987aebb30dd74f48b5868d0847	subsdk0=b0110087a7b339ef74588d3bd0b4dd5d	sdk=1643a838814f9c10c696f930ed681e7f
 package	v131072
 shader_versions	v131072
 
@@ -27,7 +30,6 @@ zip_store	.zs:.bwav:.webm:.metallib
 # 256 MiB in front + 8 GiB heap + 256 MiB stacks + 8 GiB alias region. At 4 GiB the Chamber of Sages transition runs out of room for a 50.03 MiB address region (#3103).
 mem_reserve	0x420000000
 mem_alias	0x200000000
-mem_map_limit	on
 mem_stack	0x10000000
 app_pool	0x240000000
 sys_resource	0x3000000
@@ -45,7 +47,4 @@ fps_target	60
 # The forest's ground cover and tree canopies: seven mesh pairs (a depth prepass and a colour mesh each) the player may leave out on Android (the launcher's Fewer plants, DM_VK_MESH_LEAVE_OUT=1; gfx_vk_mesh.inc): about 3 ms of a phone's GPU frame, bare trees. The list is nebadasSwifty's (Banana Native #167, MIT)
 mesh_leave_out	eed1add7c89f5d34 73dc0b90c4082e43 17c8ab6419068d4b ecead5cd0569091f 604134a5262ff670 fed302d791a4ba43 4c7d6be5a7717c8d 0c1ffecd02018fb0 25c4a740753e7d7a 101ecb327aafe9b1 5b737961ae3e1b10 eebdb9347d09b344 d98076e4148db34f 839241636fce850a
 gpu_timestamps	segment
-draw_barriers	game
-# As Tears of the Kingdom: the terrain's height, blend and hole maps are written by the CPU into textures after they are created. Without these keys they stay zero: holes in the ground and the wrong materials
-tex_flush_upload	on
-tex_dirty_upload	on
+# As Tears of the Kingdom: the terrain's height, blend and hole maps are written by the CPU into textures after they are created. Without tex_dirty_upload they stay zero: holes in the ground and the wrong materials

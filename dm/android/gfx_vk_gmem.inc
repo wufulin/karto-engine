@@ -52,7 +52,8 @@ static inline void AHardwareBuffer_release(AHardwareBuffer *b) { (void)b; }
 #define MADV_POPULATE_READ 22
 #endif
 #include "gmem_table.h"   // the table's layout and the translator's lookup, free of Vulkan (dm/tools/tests/test_gmem_table.py)
-enum { GM_TAB_BYTES = GMEM_PAGED_BYTES, GM_LOG_BYTES = DMSH_GMEM_MAP_ENTRIES / 8, GM_SEEN = 256 };
+#include "../gfx/nvn/nvn_gmem_map.h"
+enum { GM_LOG_BYTES = DMSH_GMEM_MAP_ENTRIES / 8, GM_SEEN = 256 };
 // A piece's buffer is bound in place as whatever the game's buffer at that address is read as (gfx_vk_gmem_inplace.inc; a dispatch's write read as a vertex stream or a buffer
 // texture through fwd_hit), so it takes every buffer usage
 #define GM_USAGE (VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT_KHR | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | \
@@ -410,7 +411,8 @@ static int gm_seg_giveback(const gm_seg *s) {
         memcpy(a, t, len); munmap(t, len); }
 #endif
     if (s->ahb) { vkDestroyBuffer(g_vk.dev, s->b, NULL); vkFreeMemory(g_vk.dev, s->m, NULL); AHardwareBuffer_release(s->ahb); }   // the mapping is ours: the pages replaced it first
-    gm_np_free(s->slot); free(s->rd);
+    pthread_mutex_lock(&g_gm_mu); gm_np_free(s->slot); pthread_mutex_unlock(&g_gm_mu);
+    free(s->rd);
     g_gm_given++;
     return 1;
 }
@@ -449,20 +451,39 @@ static void gm_unplace(const void *mem) {
 // nvn_mtl.m gmem_map lays it out (dmsh_abi.h DMSH_GMEM_MAP_*). Built again when a piece comes or goes; the one it replaces is destroyed once the chunk recorded now completes
 // The tables replaced go to a short list and are filled again once the chunk that may have read them last has completed: Kokiri Forest builds about 500 a minute as pools
 // are placed, and each new one's vkAllocateMemory was 8.6% of the replay thread on the Fold
-typedef struct { VkBuffer b; VkDeviceMemory m; uint8_t *p; uint64_t gen, seq; } gm_tab;   // seq: kept until that chunk completed
+typedef struct { VkBuffer b; VkDeviceMemory m; uint8_t *p; uint64_t gen, seq, gpu, bytes; uint32_t slot; } gm_tab;   // seq: kept until that chunk completed
 static void gm_selftest(void);   // DM_VK_RAW_GMEM_TEST (gfx_vk_gmem_check.inc)
-static gm_tab g_gt, g_gt_free[8]; static int g_ngt_free; static uint64_t g_gm_tab_new; static uint64_t g_gm_rd_seq;   // g_gm_rd_seq: gfx_vk_gmem_inplace.inc
-static int gm_tab_new(gm_tab *t) {   // a new table buffer, host-visible and mapped
-    VkBufferCreateInfo bc = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = GM_TAB_BYTES, .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT};
+static gm_tab g_gt, *g_gt_free; static int g_ngt_free, g_cgt_free; static uint64_t g_gm_tab_new; static uint64_t g_gm_rd_seq;   // g_gm_rd_seq: gfx_vk_gmem_inplace.inc
+static int gm_tab_new(gm_tab *t, size_t bytes) {   // a new table buffer, host-visible and mapped
+    VkBufferCreateInfo bc = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = bytes, .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT_KHR};
     if (vkCreateBuffer(g_vk.dev, &bc, NULL, &t->b) != VK_SUCCESS) return 0;
     VkMemoryRequirements mr; vkGetBufferMemoryRequirements(g_vk.dev, t->b, &mr);
     uint32_t mt = vkb_mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
     if (mt == UINT32_MAX) mt = vkb_mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-    VkMemoryAllocateInfo ma = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = mr.size, .memoryTypeIndex = mt};
-    if (mt == UINT32_MAX || vkAllocateMemory(g_vk.dev, &ma, NULL, &t->m) != VK_SUCCESS) { vkDestroyBuffer(g_vk.dev, t->b, NULL); t->b = VK_NULL_HANDLE; return 0; }
-    vkBindBufferMemory(g_vk.dev, t->b, t->m, 0);
-    if (vkMapMemory(g_vk.dev, t->m, 0, VK_WHOLE_SIZE, 0, (void **)&t->p) != VK_SUCCESS) { vkFreeMemory(g_vk.dev, t->m, NULL); vkDestroyBuffer(g_vk.dev, t->b, NULL); t->b = VK_NULL_HANDLE; return 0; }
+    VkMemoryAllocateFlagsInfo flags = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT_KHR};
+    VkMemoryAllocateInfo ma = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = &flags, .allocationSize = mr.size, .memoryTypeIndex = mt};
+    if (mt == UINT32_MAX || vkAllocateMemory(g_vk.dev, &ma, NULL, &t->m) != VK_SUCCESS) goto fail;
+    if (vkBindBufferMemory(g_vk.dev, t->b, t->m, 0) != VK_SUCCESS ||
+        vkMapMemory(g_vk.dev, t->m, 0, VK_WHOLE_SIZE, 0, (void **)&t->p) != VK_SUCCESS) goto fail;
+    t->bytes = bytes;
+    if (g_gm_np) {
+        // The descriptor rewrite treats the high word of every pointer as a slot,
+        // including L2 and the zero bank. Keep the slot until this table retires.
+        pthread_mutex_lock(&g_gm_mu);
+        t->slot = gm_np_slot(t->b, bytes);
+        pthread_mutex_unlock(&g_gm_mu);
+        if (!t->slot) goto fail;
+        t->gpu = (uint64_t)t->slot << 32;
+    } else {
+        VkBufferDeviceAddressInfoKHR ai = {.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO_KHR, .buffer = t->b};
+        t->gpu = g_gm_bda(g_vk.dev, &ai);
+        if (!t->gpu) goto fail;
+    }
     g_gm_tab_new++; return 1;
+fail:
+    vkDestroyBuffer(g_vk.dev, t->b, NULL);
+    if (t->m) vkFreeMemory(g_vk.dev, t->m, NULL);
+    return 0;
 }
 static int gm_sink_ranges(uint64_t (**seg)[3], int *cap, int n); static int gm_sink_is(const uint64_t e[3]); static _Atomic uint64_t g_sink_hits;   // gfx_vk_gmem_lazy.inc
 // How much of the placed memory the helper's 2 MiB chunk hints reach (gmem_table.h): a hint covers a whole 2 MiB guest chunk inside one range, so a piece smaller than that, or
@@ -482,22 +503,60 @@ static int gm_table(void) {
     uint64_t gen = atomic_load(&g_gm_gen);
     if (g_gt.b && g_gt.gen == gen) return 1;
     gm_tab t = {0};
-    pthread_mutex_lock(&g_cmu); uint64_t done = g_seq_done; pthread_mutex_unlock(&g_cmu);
-    for (int i = 0; i < g_ngt_free; i++) if (g_gt_free[i].seq <= done) { t = g_gt_free[i]; g_gt_free[i] = g_gt_free[--g_ngt_free]; break; }
-    if (!t.b && !gm_tab_new(&t)) return 0;
     static uint64_t (*seg)[3]; static int cseg; int n = 0, over = 0;   // the pieces as the table's ranges, then laid out (gmem_table.h)
     pthread_mutex_lock(&g_gm_mu);
-    t.gen = atomic_load(&g_gm_gen);
+    gen = atomic_load(&g_gm_gen);
     if (g_ngm > cseg) { cseg = g_ngm + 256; seg = realloc(seg, (size_t)cseg * sizeof *seg); if (!seg) die("raw global memory: the table's ranges"); }
     for (int i = 0; i < g_ngm; i++) { if (g_gm_np && !g_gm[i].slot) continue;   // without physical pointers: the slot in the high word, the offset in the low one (gfx_vk_gmem_noptr.inc)
         seg[n][0] = g_gm[i].lo; seg[n][1] = g_gm[i].hi; seg[n++][2] = g_gm_np ? ((uint64_t)g_gm[i].slot << 32) - g_gm[i].lo : g_gm[i].gpu - g_gm[i].lo; }
     pthread_mutex_unlock(&g_gm_mu);
     { int n0 = n; n = gm_sink_ranges(&seg, &cseg, n); if (n > n0) qsort(seg, (size_t)n, sizeof *seg, gm_seg_cmp); }   // DM_VK_RAW_GMEM_SINK (gfx_vk_gmem_lazy.inc)
-    n = gmem_table_fill(t.p, (const uint64_t (*)[3])seg, n, &over);
+    // The translator reads a fixed header after the entries. Keep the Vulkan
+    // page hints after that header and point the shared planner past both.
+    static uint8_t entries[GMEM_TAB_BYTES];
+    static nvn_gmem_range_t ranges[DMSH_GMEM_MAP_ENTRIES];
+    n = gmem_table_fill(entries, (const uint64_t (*)[3])seg, n, &over);
+    for (int i = 0; i < n - 1; i++)
+        ranges[i] = (nvn_gmem_range_t){seg[i][0], seg[i][1], seg[i][2], (uint32_t)i + 1};
+    nvn_gmem_plan_t plan;
+    nvn_gmem_plan(ranges, n - 1, GMEM_PAGED_BYTES / 4, &plan);
+    size_t words = GMEM_PAGED_BYTES / 4 + plan.total_words, rlen = 0;
+    uint32_t *rad = NULL, radix = 0;
+    if (plan.need_radix) {
+        radix = (uint32_t)words;
+        rad = nvn_gmem_radix_build(entries, n, radix, &rlen);
+        if (!rad) return 0;
+    }
+    size_t zero = ((words + rlen) * 4 + 15) & ~(size_t)15;
+    size_t bytes = zero + NVN_GMEM_ZERO_BANK_BYTES;
+    pthread_mutex_lock(&g_cmu); uint64_t done = g_seq_done; pthread_mutex_unlock(&g_cmu);
+    for (int i = g_ngt_free - 1; i >= 0; i--) {
+        if (g_gt_free[i].seq > done) continue;
+        gm_tab old = g_gt_free[i]; g_gt_free[i] = g_gt_free[--g_ngt_free];
+        if (old.bytes >= bytes && !t.b) { t = old; continue; }
+        if (old.bytes >= bytes && g_ngt_free < 8) { g_gt_free[g_ngt_free++] = old; continue; }
+        pthread_mutex_lock(&g_gm_mu); gm_np_free(old.slot); pthread_mutex_unlock(&g_gm_mu);
+        vkDestroyBuffer(g_vk.dev, old.b, NULL);
+        vkFreeMemory(g_vk.dev, old.m, NULL);
+    }
+    if (!t.b && !gm_tab_new(&t, bytes)) { free(rad); return 0; }
+    t.gen = gen;
+    memcpy(t.p, entries, sizeof entries);
+    memset(t.p + zero, 0, NVN_GMEM_ZERO_BANK_BYTES);
+    uint32_t *buf = (uint32_t *)(void *)t.p;
+    nvn_gmem_fill(&plan, ranges, n - 1, t.gpu + zero, t.gpu + 4ull * plan.l2_word_off,
+                  radix, buf + DMSH_GMEM_HDR_WORD, buf + plan.l1_word_off);
+    if (rad) { memcpy(buf + radix, rad, rlen * 4); free(rad); }
     int pages = 0, lost = 0; if (gmpage_on()) pages = gmem_table_pages(t.p, n, &lost);   // the page map after it (spv_gmpage.h)
     if (over) RED_ONCE(163, "raw global memory: %d more placed pieces than the %d entries of the pool table: addresses in them are not reached", over, DMSH_GMEM_MAP_ENTRIES - 1);
     if (g_gt.b) { g_gt.seq = C ? C->seq : g_seq;   // the chunk recorded now may read it
-        if (g_ngt_free < 8) g_gt_free[g_ngt_free++] = g_gt; else { dead_add(5, (uint64_t)g_gt.b); dead_add(4, (uint64_t)g_gt.m); } }
+        if (g_ngt_free == g_cgt_free) {
+            g_cgt_free += 8;
+            g_gt_free = realloc(g_gt_free, (size_t)g_cgt_free * sizeof *g_gt_free);
+            if (!g_gt_free) die("raw global memory: retired tables");
+        }
+        g_gt_free[g_ngt_free++] = g_gt;
+    }
     g_gt = t; g_gm_tabs++;
     { static int said; if (!said++) { LOG("[vk] raw global memory: pool table of %d placed pieces, built again whenever a pool is placed or given back", n - 1); gm_selftest(); } }
     gm_hint_stat(seg, n - 1);
@@ -508,7 +567,7 @@ static int gm_table(void) {
 // A raw-memory binding of shader s (cb_offset 0 the table, DMSH_GMEM_LOG_CB_OFFSET the write log): the buffer, offset and range to bind
 static int gm_bind(int cb_off, VkBuffer *b, VkDeviceSize *off, VkDeviceSize *range) {
     if (!gm_table()) return 0;
-    if (cb_off != DMSH_GMEM_LOG_CB_OFFSET) { *b = g_gt.b; *off = 0; *range = GM_TAB_BYTES; g_gm_draws++; g_gm_rd_seq = C->seq; return 1; }
+    if (cb_off != DMSH_GMEM_LOG_CB_OFFSET) { *b = g_gt.b; *off = 0; *range = g_gt.bytes; g_gm_draws++; g_gm_rd_seq = C->seq; return 1; }
     uint8_t *d = ar_alloc(GM_LOG_BYTES, b, off); if (!d) return 0;
     memset(d, 0, GM_LOG_BYTES); *range = GM_LOG_BYTES;
     if (C->ngml == C->cgml) { C->cgml = C->cgml ? 2 * C->cgml : 16; C->gml = realloc(C->gml, (size_t)C->cgml * sizeof *C->gml); if (!C->gml) die("raw global memory: the write log list"); }

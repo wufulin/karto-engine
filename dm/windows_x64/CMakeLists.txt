@@ -24,18 +24,18 @@ set(ANDROID_DIR ${DM}/android)
 set(GEN ${CMAKE_CURRENT_BINARY_DIR}/gen)
 file(MAKE_DIRECTORY ${GEN}/${GAME} ${GEN}/x64 ${GEN}/shaders)
 
-# 1. Game profile header (dm/games/game.py header)
-set(GAME_H ${GEN}/${GAME}/game_profile.h)
+# 1. Game profile header (dm/games/game.py embedded)
+set(GAME_H ${GEN}/${GAME}/game_profile.inc)
 set(GAME_ENV ${CMAKE_COMMAND} -E env PYTHONUTF8=1)
 if(DM_GAMES_DIR)
   set(GAME_ENV ${CMAKE_COMMAND} -E env PYTHONUTF8=1 DM_GAMES_DIR=${DM_GAMES_DIR})
 endif()
 add_custom_target(game_profile ALL
-  COMMAND ${GAME_ENV} ${Python3_EXECUTABLE} ${DM}/games/game.py header ${GAME} ${GAME_H}
+  COMMAND ${GAME_ENV} ${Python3_EXECUTABLE} ${DM}/games/game.py embedded ${GAME} ${GAME_H}
   BYPRODUCTS ${GAME_H} COMMENT "game profile ${GAME}")
-execute_process(COMMAND ${GAME_ENV} ${Python3_EXECUTABLE} ${DM}/games/game.py header ${GAME} ${GAME_H} RESULT_VARIABLE rc)
+execute_process(COMMAND ${GAME_ENV} ${Python3_EXECUTABLE} ${DM}/games/game.py embedded ${GAME} ${GAME_H} RESULT_VARIABLE rc)
 if(NOT rc EQUAL 0)
-  message(FATAL_ERROR "game.py header ${GAME} failed")
+  message(FATAL_ERROR "game.py embedded ${GAME} failed")
 endif()
 
 # 2. Build stamp header
@@ -55,6 +55,7 @@ add_custom_command(OUTPUT ${NVN_ADAPT_C}
 
 # 4. Shared host & graphics sources (identical wildcard as dm/android/CMakeLists.txt)
 file(GLOB HOST_C ${DM}/host/*.c)
+list(REMOVE_ITEM HOST_C ${DM}/host/hle_arm32.c)
 list(REMOVE_ITEM HOST_C
   ${DM}/host/hle_movie_avc.c
   ${DM}/host/hle_movie_av1.c
@@ -63,6 +64,7 @@ list(REMOVE_ITEM HOST_C
   ${DM}/host/hle_net_resolve.c
   ${DM}/host/hle_ldn.c)
 file(GLOB GFX_C ${DM}/gfx/*.c ${DM}/gfx/nvn/*.c ${DM}/gfx/tex/*.c)
+list(REMOVE_ITEM GFX_C ${DM}/gfx/nvn/nvn_arch_trim.c)
 list(FILTER GFX_C EXCLUDE REGEX "/nvn_bcdec\\.c$")
 file(GLOB_RECURSE VPX_C ${DM}/third_party/libvpx/*.c)
 list(FILTER VPX_C EXCLUDE REGEX "/arm/|arm_cpudetect\\.c$")
@@ -140,7 +142,7 @@ target_compile_options(dmcore_c PRIVATE
   -Wno-format -Wno-deprecated-declarations -Wno-gnu-folding-constant
   -Wno-multichar -Wno-four-char-constants -Wno-unknown-pragmas -Wno-missing-braces
   -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast)
-target_compile_definitions(dmcore_c PRIVATE DM_X64=1 DM_WINDOWS_X64=1 _WIN32_WINNT=0x0A00)
+target_compile_definitions(dmcore_c PRIVATE DM_X64=1 DM_EMBED_PROFILE=1 DM_WINDOWS_X64=1 _WIN32_WINNT=0x0A00)
 
 # C++20 dynarmic JIT bridge
 add_library(dmcore_jit OBJECT ${CMAKE_CURRENT_SOURCE_DIR}/x64_jit.cpp)

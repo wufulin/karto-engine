@@ -41,7 +41,7 @@ static void gm_selftest(void) {
     if (!why) {
         uint32_t *req = (uint32_t *)io.p; memset(io.p, 0, 64 * 32);
         for (int i = 0; i < 64; i++) { int k = i < n ? i : 0; req[4 * i] = (uint32_t)addr[k]; req[4 * i + 1] = (uint32_t)((uint64_t)addr[k] >> 32); req[4 * i + 2] = ent[k]; }
-        VkDescriptorBufferInfo bt = {g_gt.b, 0, GM_TAB_BYTES}, bio = {io.b, 0, 64 * 32};
+        VkDescriptorBufferInfo bt = {g_gt.b, 0, g_gt.bytes}, bio = {io.b, 0, 64 * 32};
         VkWriteDescriptorSet w[2] = {{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, ds, 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, NULL, &bt, NULL}, {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, ds, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, NULL, &bio, NULL}};
         vkUpdateDescriptorSets(g_vk.dev, 2, w, 0, NULL);
         VkCommandBufferBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};

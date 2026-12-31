@@ -18,18 +18,18 @@ set(DM ${CMAKE_CURRENT_SOURCE_DIR}/..)
 set(GEN ${CMAKE_CURRENT_BINARY_DIR}/gen)
 file(MAKE_DIRECTORY ${GEN}/${GAME} ${GEN}/asm)
 
-# The profile header (dm/games/game.py header), regenerated at every configure and build; game.py writes it only when it changes
-set(GAME_H ${GEN}/${GAME}/game_profile.h)
+# The profile header (dm/games/game.py embedded), regenerated at every configure and build; game.py writes it only when it changes
+set(GAME_H ${GEN}/${GAME}/game_profile.inc)
 set(GAME_ENV)
 if(DM_GAMES_DIR)
   set(GAME_ENV ${CMAKE_COMMAND} -E env DM_GAMES_DIR=${DM_GAMES_DIR})
 endif()
 add_custom_target(game_profile ALL
-  COMMAND ${GAME_ENV} ${Python3_EXECUTABLE} ${DM}/games/game.py header ${GAME} ${GAME_H}
+  COMMAND ${GAME_ENV} ${Python3_EXECUTABLE} ${DM}/games/game.py embedded ${GAME} ${GAME_H}
   BYPRODUCTS ${GAME_H} COMMENT "game profile ${GAME}")
-execute_process(COMMAND ${GAME_ENV} ${Python3_EXECUTABLE} ${DM}/games/game.py header ${GAME} ${GAME_H} RESULT_VARIABLE rc)
+execute_process(COMMAND ${GAME_ENV} ${Python3_EXECUTABLE} ${DM}/games/game.py embedded ${GAME} ${GAME_H} RESULT_VARIABLE rc)
 if(NOT rc EQUAL 0)
-  message(FATAL_ERROR "game.py header ${GAME} failed")
+  message(FATAL_ERROR "game.py embedded ${GAME} failed")
 endif()
 
 # The commit and version the host is built from, for its build: line at start (build_stamp.c, main.c): asked at every build (git in a checkout; VERSION and
@@ -67,11 +67,13 @@ endforeach()
 
 # Host sources: every dm/host/*.c, as the Mac Makefile's wildcard, less the ones Android replaces
 file(GLOB HOST_C ${DM}/host/*.c)
+list(REMOVE_ITEM HOST_C ${DM}/host/hle_arm32.c)
 list(REMOVE_ITEM HOST_C ${DM}/host/hle_movie_avc.c ${DM}/host/hle_movie_av1.c)   # VideoToolbox / dav1d: media_android.c and av1_android.c (MediaCodec)
 # Not on Android yet, stubbed in apple_stubs.c: the cheat engine (blocks and dispatch queues) and Darwin network backend/DNS-SD resolver
 list(REMOVE_ITEM HOST_C ${DM}/host/hle_cheats.c ${DM}/host/hle_net_backend.c ${DM}/host/hle_net_resolve.c)
 # Graphics: the NVN interface layer and texture code (the Metal replay layer, the Vulkan and GL layers are Objective-C on Metal: backend_*.c stand in)
 file(GLOB GFX_C ${DM}/gfx/*.c ${DM}/gfx/nvn/*.c ${DM}/gfx/tex/*.c)
+list(REMOVE_ITEM GFX_C ${DM}/gfx/nvn/nvn_arch_trim.c)
 list(FILTER GFX_C EXCLUDE REGEX "/nvn_bcdec\\.c$")
 file(GLOB_RECURSE VPX_C ${DM}/third_party/libvpx/*.c)
 file(GLOB_RECURSE OPUS_C ${DM}/third_party/opus/*.c)
@@ -118,7 +120,7 @@ target_compile_options(dmcore PRIVATE
   $<$<COMPILE_LANGUAGE:C>:-include dm_android.h -std=gnu11 -O1 -g -Wall -Wno-unused-function -Wno-unused-variable -Wno-unused-but-set-variable
   -Wno-format -Wno-deprecated-declarations -Wno-gnu-folding-constant -Wno-multichar -Wno-four-char-constants -Wno-unknown-pragmas -Wno-missing-braces>
   -ffixed-x18 -fvisibility=hidden -fPIC -march=armv8.2-a+lse)
-target_compile_definitions(dmcore PRIVATE DM_ANDROID=1)
+target_compile_definitions(dmcore PRIVATE DM_ANDROID=1 DM_EMBED_PROFILE=1)
 
 # no libvulkan.so: vk_driver.c opens it, or DM_VK_DRIVER's driver in its place
 set(DM_LIBS vpx opus log android nativewindow aaudio mediandk m dl)   # nativewindow: AHardwareBuffer (raw global memory's pools without placed maps, gfx_vk_gmem.inc)

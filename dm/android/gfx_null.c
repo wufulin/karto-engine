@@ -183,7 +183,7 @@ void mtl_ub_present(double iv) { (void)iv; }
 void mtl_pkg_stats(uint64_t *a, uint64_t *b) { *a = *b = 0; }
 uint64_t mtl_pkg_edge_skips(void) { return 0; }
 uint64_t mtl_pkg_copy_absorbs(void) { return 0; }   // Metal's packaged-texture copies taken as written (nvn_mtl.m pkg_copy_absorb): none here
-uint64_t mtl_pkg_miss(void) { return 0; }
+int mtl_pkg_miss(uint64_t *missed) { (void)missed; return 0; }
 uint64_t mtl_upload_ns_take(void) { return 0; }
 uint64_t mtl_upload_gpu_ns_take(void) { return 0; }
 void mtl_create_stats(uint64_t *a, uint64_t *b) { *a = *b = 0; }
@@ -306,3 +306,26 @@ void dm_gfx_restop(void) {}
 void *objc_autoreleasePoolPush(void) { return NULL; }
 void objc_autoreleasePoolPop(void *pool) { (void)pool; }
 int mtl_addr_known(uint64_t addr, uint64_t len) { return mtl_addr(addr, len, NULL, NULL); }
+
+#include "replay_shared.inc"
+int mtl_pool_span(uint64_t addr, uint64_t *lo, uint64_t *hi) {
+    int found = 0;
+    pthread_mutex_lock(&g_pool_mu);
+    for (int i = 0; i < g_npool; i++) {
+        if (addr >= (uintptr_t)g_pools[i].lo && addr < (uintptr_t)g_pools[i].hi) {
+            *lo = (uintptr_t)g_pools[i].lo; *hi = (uintptr_t)g_pools[i].hi; found = 1; break;
+        }
+    }
+    pthread_mutex_unlock(&g_pool_mu);
+    return found;
+}
+void mtl_pool_unaddress(const void *mem, uint64_t size) {}
+void mtl_alias_drop_range(const void *pool, const void *base, uint64_t off, uint64_t size) {}
+void mtl_unreg_tex_range(int base, int count) {}
+void mtl_unreg_samp_range(int base, int count) {}
+void mtl_tex_pool_move(int from, int to, int n) {}
+uint64_t mtl_active_fence(void) { return mtl_last_fence(); }
+int mtl_gpu_write_pending_range(uint64_t lo, uint64_t len) { return 0; }
+uint64_t mtl_gpu_write_fence_since(uint64_t lo, uint64_t len, uint64_t since) { return 0; }
+void mtl_gpu_write_wait_fence(uint64_t fence) {}
+void mtl_gpu_write_wait_tex(const tex_t *t) {}

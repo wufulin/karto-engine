@@ -1275,10 +1275,18 @@ static treg_t *g_treg; static int g_ntreg; static samp_par *g_sreg; static uint8
 static uint64_t *g_sreg_ver, g_sreg_gen;   // when each sampler ID was last registered (the pool set takes those registered since: gfx_vk_pool.inc pool_sync)
 static VkSampler (*g_scache)[2];   // each sampler ID's VkSampler (no shadow / shadow) once made for its registration, emptied when it is registered again (stage_set, DM_VK_TEX_ONCE)
 static pthread_mutex_t g_reg_mu = PTHREAD_MUTEX_INITIALIZER;
+static void ensure_tex_slots(int count) {   // under g_reg_mu
+    if (count <= g_ntreg) return;
+    int n = count + 1023;
+    g_treg = realloc(g_treg, (size_t)n * sizeof *g_treg);
+    if (!g_treg) die("Vulkan texture registry allocation failed");
+    memset(g_treg + g_ntreg, 0, (size_t)(n - g_ntreg) * sizeof *g_treg);
+    g_ntreg = n;
+}
 static void reg_tex(int id, const tex_t *t, const view_t *v) {
     if (id < 0) return;
     pthread_mutex_lock(&g_reg_mu);
-    if (id >= g_ntreg) { int n = id + 1024; g_treg = realloc(g_treg, n * sizeof *g_treg); memset(g_treg + g_ntreg, 0, (n - g_ntreg) * sizeof *g_treg); g_ntreg = n; }
+    ensure_tex_slots(id + 1);
     treg_t *r = &g_treg[id]; if (t) { r->t = *t; r->ok = 1; } else r->ok = 0;
     r->has_v = v != NULL; if (v) r->v = *v;
     pthread_mutex_unlock(&g_reg_mu);
@@ -5596,4 +5604,33 @@ static void clear_ds_pass(const p_clear_ds *cd, VkImageAspectFlags a) {
     vkCmdBindPipeline(C->cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p); vkCmdSetViewport(C->cb, 0, 1, &vp); vkCmdSetScissor(C->cb, 0, 1, &r);
     vkCmdSetStencilReference(C->cb, VK_STENCIL_FACE_FRONT_AND_BACK, (uint32_t)cd->stencil);
     vkCmdPushConstants(C->cb, g_clr_pl, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, pc); vkCmdDraw(C->cb, 3, 1, 0, 0);
+}
+
+void mtl_unreg_tex_range(int base, int count) {
+    pthread_mutex_lock(&g_reg_mu);
+    if (base < g_ntreg) {
+        if (count > g_ntreg - base) count = g_ntreg - base;
+        memset(g_treg + base, 0, (size_t)count * sizeof *g_treg);
+    }
+    pthread_mutex_unlock(&g_reg_mu);
+}
+void mtl_unreg_samp_range(int base, int count) {
+    pthread_mutex_lock(&g_reg_mu);
+    for (int i = base; i < g_nsreg && i - base < count; i++) {
+        g_sreg_ok[i] = 0;
+        g_sreg_ver[i] = ++g_sreg_gen;
+        if (g_scache) g_scache[i][0] = g_scache[i][1] = VK_NULL_HANDLE;
+    }
+    pthread_mutex_unlock(&g_reg_mu);
+}
+void mtl_tex_pool_move(int from, int to, int n) {
+    // nvn_dpool_base reserves a disjoint destination. Only registered IDs have storage.
+    pthread_mutex_lock(&g_reg_mu);
+    if (n > g_ntreg - from) n = g_ntreg - from;
+    if (n > 0) {
+        ensure_tex_slots(to + n);
+        memcpy(g_treg + to, g_treg + from, (size_t)n * sizeof *g_treg);
+        memset(g_treg + from, 0, (size_t)n * sizeof *g_treg);
+    }
+    pthread_mutex_unlock(&g_reg_mu);
 }

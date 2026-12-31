@@ -2020,7 +2020,7 @@ def games_table():   # {title ID: {engine, graphics, build, sdk}} from dm/games/
     out = {}
     for line in (REPO / 'dm/games/README.md').read_text(encoding='utf-8').splitlines():
         c = [x.strip() for x in line.strip().strip('|').split('|')]
-        if len(c) == 6 and re.fullmatch(r'`[0-9A-F]{16}`', c[1]):
+        if len(c) == 7 and re.fullmatch(r'`[0-9A-F]{16}`', c[1]):
             out[c[1].strip('`')] = {'build': c[2], 'sdk': c[3], 'engine': c[4], 'graphics': c[5]}
     return out
 
@@ -2039,16 +2039,16 @@ def title_id(text):   # --title-id / TITLE_ID → the title ID as a number, or N
     return int(t, 16)
 
 
-def scan(src, keys, env, nsz=True, want=None):
+def scan(src, keys, env, want=None):
     """The game in src as build_ipa_from_nsp.py's main finds it: (folder, title ID, fam, kind). src is a folder of NSPs / XCIs (kind None), a dump folder ('folder')
     or a NUP container ('nup': a .nup file, or the one .nup in the folder); the folder is where <title ID>_build goes. A NUP and a dump are not encrypted: no keys.
     want: the game to pack when the folder holds several (--title-id / TITLE_ID), as build_ipa_from_nsp.py's: a cartridge with more than one game (Batman: Arkham
     Trilogy) stopped with the scan's "more than one game" error, which names an option this script didn't have"""
-    nup = bi.nup_file(src)
+    nup = bi.nup_files(src)
     folder = src.parent if src.is_file() else src
     if nup:
         app, fam = bi.scan_nup(nup, want)
-        say(f'a NUP: {nup.name}, {app:016X}, {len(fam["updates"])} update(s), {len(fam["dlc"])} DLC')
+        say(f'NUP: {fam["nup"].name}, {app:016X}, {len(fam["updates"])} update(s), {len(fam["dlc"])} DLC')
         if fam['base'] is None: say(bi.pack_nup.NO_BASE)
         return folder, app, fam, 'nup'
     if bi.seed_folder(folder):
@@ -2063,12 +2063,11 @@ def scan(src, keys, env, nsz=True, want=None):
     with bi.package_reader(REPO, keys, env) as packages:
         app, fam = bi.scan_nsps(folder, packages.contents, want)
         packages.check_keys(fam)
-    if nsz: fam = bi.decompress_nsz(folder, app, fam, keys, env)
     return folder, app, fam, None
 
 
 def game_files(fam, kind):   # what the game was read from, for the desktop app: the NSPs, the NUP, or a dump's version folders
-    if kind == 'nup': p = Path(fam['nup'].path); return [{'name': p.name, 'bytes': p.stat().st_size}]
+    if kind == 'nup': return [{'name': n.path.name, 'bytes': n.path.stat().st_size} for n in fam['nup'].nups]
     if kind == 'folder': return [{'name': p.name, 'bytes': bi.tree_size(p)[1]} for p in [fam['base'], *[p for _, p in fam['updates']]] if p]
     return [{'name': p.name, 'bytes': p.stat().st_size} for p in [fam['base'], *[p for _, p in fam['updates']], *[p for _, _, p in fam['dlc']]] if p]
 
@@ -2077,7 +2076,7 @@ def info(src, keys=None, want=None):
     sys.path.insert(0, str(REPO / 'dm/games')); import game as gamemod
     sys.path.insert(0, str(REPO / 'dm/tools')); import nacp
     env = dict(os.environ); configure_dotnet(env)
-    nsp_dir, app, fam, kind = scan(src, keys, env, nsz=False, want=want)
+    nsp_dir, app, fam, kind = scan(src, keys, env, want=want)
     tid = f'{app:016X}'; g = gamemod.by_title(app); prov = False
     if g is None: g = provisional_profile(gamemod, nsp_dir, app); prov = g is not None   # an experimental build's: its art, versions and host show like a profiled game's
     out = {'title_id': tid, 'folder': str(nsp_dir), 'profile': bool(g), 'provisional': prov, 'name': g.get('name', '') if g else '', 'table': games_table().get(tid),
@@ -2104,6 +2103,11 @@ def info(src, keys=None, want=None):
 
 # ---------------- main ----------------
 def main(argv):
+    with contextlib.ExitStack() as cleanup:
+        return _main(argv, cleanup)
+
+
+def _main(argv, cleanup):
     ap = argparse.ArgumentParser(description='Pack a Switch game you own for Android (the DroidPlay app + the game files on the phone)')
     ap.add_argument('nsp_dir', nargs='?'); ap.add_argument('-k', '--keys', help='your prod.keys')
     ap.add_argument('-p', '--package', help='the version to pack (v0 = the base game; default: the newest in the folder)')
@@ -2213,20 +2217,24 @@ def main(argv):
     sys.path.insert(0, str(REPO / 'dm/tools')); import nacp; bi.nacp = nacp
     sdk = sdk_dir(a.sdk)
     env = dict(os.environ); configure_dotnet(env)
-    nsp_dir, app, fam, kind = scan(src, keys, env, nsz=False, want=title_id(a.title_id))   # NSZ files are decompressed once the profile is known: a game this computer can't build stops first
-    def unpack(fam): return bi.decompress_nsz(nsp_dir, app, fam, keys, env) if kind is None else fam   # nothing left to do for a fam decompressed already
+    nsp_dir, app, fam, kind = scan(src, keys, env, want=title_id(a.title_id))   # NSZ files are decompressed once the profile is known: a game this computer can't build stops first
+    nsz = None
+    if kind is None:
+        nsz = bi.NszDecompressor(nsp_dir / f'{app:016X}_build', keys, env)
+        cleanup.callback(nsz.close)
+    elif kind == 'nup':
+        cleanup.callback(fam['nup'].close)
     g = gamemod.by_title(app)
     if g is None:   # no game profile: surveyed and packed from a provisional profile outside the repository, as build_ipa_from_nsp.py does (the game may not boot)
         pdir = nsp_dir / f'{app:016X}_build' / 'profile'
         if (pdir / f'{app:016X}' / 'game.tsv').exists(): say(f'no game profile for {app:016X}: reusing the provisional profile from the last run (delete it to survey again)')
         else:   # the first experimental build only packs; once its provisional profile exists, it is built and installed like a profiled game's (to try it on a phone)
             if not a.no_push: raise BuildError(f'no game profile for {app:016X}: a game without one is first packed with --no-push (a survey, a provisional profile and an APK that may not boot)')
-            fam = unpack(fam)   # the survey reads the packages
             # the code modules first: a game Android can't build stops now, not after the survey's RomFS manifest and the extraction (FM24 Touch: 9 minutes, droidplay-core#476)
-            code = bi.code_probe(nsp_dir, app, fam, keys, REPO, env)
+            code = bi.code_probe(nsp_dir, app, fam, keys, REPO, env, nsz=nsz)
             gfx = code_graphics(code)
             if gfx: raise BuildError(unsupported_graphics(gfx, nacp.name(code / 'control.nacp') or f'{app:016X}'))
-            facts = bi.survey(nsp_dir, app, fam, keys, REPO, sys.executable, env)
+            facts = bi.survey(nsp_dir, app, fam, keys, REPO, sys.executable, env, nsz=nsz)
             facts['survey'] = str(nsp_dir / f'{app:016X}_survey' / 'survey.md')
             bi.write_profile(pdir / f'{app:016X}', app, facts)
         g = provisional_profile(gamemod, nsp_dir, app); env['DM_GAMES_DIR'] = os.environ['DM_GAMES_DIR']
@@ -2250,8 +2258,7 @@ def main(argv):
     want = None if prov else bi.glslc_wanted(g)   # the shaders it compiles while it runs that the registered tables name (run_time_missing)
     if want and not derived and not (a.push_only or a.update_shaders) and run_time_missing(g, want, g.words('shader_versions') or [pkg_ver], ex, nsp_dir, env):
         raise BuildError(run_time_stop(g, want, g.get('name', '') or g.id))   # before the NSZ decompression and the extraction (Three Houses: 47 s and more, then the split's table difference)
-    fam = unpack(fam)
-    have = bi.nsp_versions(fam)
+    if nsz: nsz.set_work(work)
     global _work; _work = work
     ex.mkdir(parents=True, exist_ok=True); (work / 'tmp').mkdir(exist_ok=True)
     env.update(DM_GAME=g.id, DM_ROOT=str(work), WORK=str(work / 'tmp'), DM_TARGET='android', PYTHONUTF8='1')   # the tools' text files in UTF-8 on Windows too (its default is the ANSI code page)
@@ -2295,7 +2302,7 @@ def main(argv):
             if kind == 'nup': return bi.extract_nup(ex, v, u or b, b, app, fam['nup'])
             if kind == 'seed': return bi.extract_seed(ex, v, u or b)
             if kind == 'folder': return bi.extract_dump(ex, v, u or b, app)
-            return bi.extract(nx, keys, ex, v, b, u, logs, app, REPO)
+            return bi.extract(nx, keys, ex, v, b, u, logs, app, REPO, nsz=nsz)
         game = extract(pkg_ver)
         src, name = bi.pg.build_sources(game / 'ExeFS', bi.rfs.source(game), g.words('modules') or ['main']), nacp.name(game / 'control.nacp') or g.get('name', '') or g.id
         mac_oodle = mac_decoder(nsp_dir, work, g, pkg_ver, game, env) if src['oodle_packs'][0] else None   # not only with sv: a build mismatch below sets it
@@ -2320,7 +2327,7 @@ def main(argv):
         if prov or derived: bi.provisional_prep(sys.executable, REPO, env, logs, g)
         # the DLC in the folder, as for iOS: <id>_build/aoc/<index>.img, which push_game copies to the game's aoc/ and the host mounts and reports as owned (DM_AOC_DIR).
         # It was not extracted for Android: The Binding of Isaac's Repentance (DLC 010021C000B6B001) started as Afterbirth+
-        aoc = bi.extract_aoc(nx, keys, REPO, work, app, fam, logs)
+        aoc = bi.extract_aoc(nx, keys, REPO, work, app, fam, logs, nsz=nsz)
         if kind != 'seed' and (a.save_seed is not None or os.environ.get('KARTO_BUILD_SEEDS_DIR', '').strip()):
             sys.path.insert(0, str(REPO / 'dm/tools'))
             import build_seed   # pyright: ignore[reportMissingImports]

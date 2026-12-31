@@ -108,8 +108,10 @@ class SplitShaders(unittest.TestCase):
 
     def split(self, cmd, log, env=None, cwd=None, on_line=None, ok=(), fatal=True):
         env = env or {}; only = 'DM_SPLIT_FROM_MAP' in env; self.calls.append(env.get('DM_SPLIT_FROM_MAP'))
-        out = Path(cmd[4]); out.mkdir(parents=True); (out / 'vs_x.bin').write_bytes(b'record')
-        for n, t in zip(self.NAMES, cmd[5:]): Path(t).write_text('# split\n' + (self.targeted_tables if only else self.full_tables)[n])
+        self.assertEqual(cmd[2], '--json-paths')
+        out = Path(cmd[5]); out.mkdir(parents=True); (out / 'vs_x.bin').write_bytes(b'record')
+        for n, t in zip(self.NAMES, cmd[6:]): Path(t).write_text('# split\n' + (self.targeted_tables if only else self.full_tables)[n])
+        out.with_name('tables').joinpath('geo_pairs.tsv').write_text('# none\n')
         Path(log).write_text('shaders: 1 (vertex 1)\n')
         if only and self.targeted_exit:
             assert not fatal, 'a failed split of the named files must not end the stage'
@@ -118,7 +120,7 @@ class SplitShaders(unittest.TestCase):
 
     def go(self, targeted=True, provisional=False, dlc_roms=(), env=None):
         return nsp.split_shaders(sys.executable, self.repo, [self.ex / 'RomFS'], [self.ex / 'ExeFS/main'], self.pkg, env or {}, self.logs, game.Game(self.src),
-                                 provisional, None, dlc_roms, None, None, targeted)
+                                 provisional, None, dlc_roms, None, None, targeted=targeted)
 
     def test_a_matching_split_of_the_named_files_is_kept(self):
         self.targeted_tables['shader_pairs.tsv'] = '# fewer pairs: a file that only repeats shaders is named nowhere\n'

@@ -29,7 +29,8 @@ targets:
       - path: Sources/GameMenu.swift
       - path: Sources/LauncherSettings.swift
       - path: Sources/CloudSaves.m
-      - path: Sources/SaveSync.m
+      - path: Sources/PrewarmUpload.swift
+      - path: Sources/DmHostingController.swift
       - path: Gen/framework/dm
         type: folder
         buildPhase: resources
@@ -59,7 +60,7 @@ targets:
       GCC_C_LANGUAGE_STANDARD: gnu11
       SWIFT_VERSION: "5.0"
       HEADER_SEARCH_PATHS: $(inherited) "$(SRCROOT)/Sources" "$(SRCROOT)/framework"
-      OTHER_SWIFT_FLAGS: $(inherited) -import-objc-header $(SRCROOT)/Sources/DmGameMenu.h
+      OTHER_SWIFT_FLAGS: $(inherited) -import-objc-header $(SRCROOT)/Sources/DmIOS-Bridging-Header.h
       # -mcpu=apple-m1 keeps LSE atomics without I8MM so A16/M1 devices never SIGILL;
       # -D_mh_execute_header=_mh_dylib_header redirects getsectiondata() lookups to this framework's own Mach-O header.
       OTHER_CFLAGS: $(inherited) -mcpu=apple-m1 -D_mh_execute_header=_mh_dylib_header

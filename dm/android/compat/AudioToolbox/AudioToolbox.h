@@ -49,3 +49,5 @@ OSStatus AudioConverterSetProperty(AudioConverterRef c, AudioConverterPropertyID
 OSStatus AudioConverterFillComplexBuffer(AudioConverterRef c, AudioConverterComplexInputDataProc fn, void *ctx, UInt32 *packets, AudioBufferList *out, AudioStreamPacketDescription *desc);
 OSStatus AudioConverterReset(AudioConverterRef c);
 OSStatus AudioConverterDispose(AudioConverterRef c);
+
+enum { kAudioFormatMPEG4AAC_HE = 'aach' };

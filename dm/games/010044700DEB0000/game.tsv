@@ -15,6 +15,7 @@ ipa	AssassinsCreedTheRebelCollection.ipa
 app_category	public.app-category.games
 
 # ---- Versions ----
+
 build	v0	1.0.0	main=85f5d5ab6187f60289071e09d41163e2	sdk=3ae34e689d7a35f13cbf42bfd672af8b
 package	v0
 shader_versions	v0
@@ -50,3 +51,7 @@ shader_note	Assassin's Creed: The Rebel Collection shaders
 # ---- After the rewrite ----
 # used memory for the current rewritten modules, at least the default 64 MB
 mem_used	0x6e00000
+
+# Gameplay follows elapsed time. The original interval of two caps it at 30.
+fps_target	60
+present_interval	display
