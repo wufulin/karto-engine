@@ -61,7 +61,9 @@ static int defer_case(int k, int how, int variant) {
     pthread_cond_init(&worker.cv, NULL); pthread_cond_init(&worker.pcv, NULL);
     worker.started = k != K_START; worker.prio = variant == V_EQUAL ? 44 : 46; worker.core = variant == V_CORE ? 1 : 0; worker.mask = variant == V_WORKER_MASK ? 7 : 1ull << worker.core;
     worker.host_owned = variant == V_HOST;
-    thr_t *self = pthread_getspecific(g_keythr); uint64_t self_mask = self->mask;
+    thr_t *self = pthread_getspecific(g_keythr);
+    assert(self);
+    uint64_t self_mask = self->mask;
     if (variant == V_WAKER_MASK) self->mask = 5;
     if (variant == V_OFF) g_wake_defer = 0;
     pthread_mutex_lock(&G); worker.handle = h_new(O_THREAD, &worker); worker.all = g_all; g_all = &worker; pthread_mutex_unlock(&G);

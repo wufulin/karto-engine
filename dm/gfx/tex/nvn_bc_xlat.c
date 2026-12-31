@@ -26,9 +26,9 @@ static void astc_decode_trit_group(uint32_t T, uint32_t t[5]) {
     uint32_t C, b7 = (T >> 7) & 1u;
     if (((T >> 2) & 7u) == 7u) { C = (((T >> 5) & 7u) << 2) | (T & 3u); t[4] = 2; t[3] = 2; }
     else { C = T & 31u; if (((T >> 5) & 3u) == 3u) { t[4] = 2; t[3] = b7; } else { t[4] = b7; t[3] = (T >> 5) & 3u; } }
-    if ((C & 3u) == 3u) { t[2] = 2; t[1] = (C >> 4) & 1u; t[0] = (((C >> 3) & 1u) << 1) | (((C >> 2) & 1u) & ~((C >> 3) & 1u) & 1u); }
+    if ((C & 3u) == 3u) { t[2] = 2; t[1] = (C >> 4) & 1u; t[0] = (((C >> 3) & 1u) << 1) | (((C >> 2) & 1u) & ~((C >> 3) & 1u)); }
     else if (((C >> 2) & 3u) == 3u) { t[2] = 2; t[1] = 2; t[0] = C & 3u; }
-    else { t[2] = (C >> 4) & 1u; t[1] = (C >> 2) & 3u; t[0] = (((C >> 1) & 1u) << 1) | ((C & 1u) & ~((C >> 1) & 1u) & 1u); }
+    else { t[2] = (C >> 4) & 1u; t[1] = (C >> 2) & 3u; t[0] = (((C >> 1) & 1u) << 1) | ((C & 1u) & ~((C >> 1) & 1u)); }
 }
 
 static void astc_decode_ise_trit(const uint32_t src[4], uint32_t pos, uint32_t n, uint32_t nb, uint32_t *out) {

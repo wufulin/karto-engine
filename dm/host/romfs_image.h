@@ -92,7 +92,7 @@ static inline int romfs_check_bounds_and_trailer_at(int fd, int64_t base, uint64
     for (uint16_t i = 0; i < f.chain_len; i++) {
         if (f.chain[i] == '\0') { errno = EINVAL; return 0; }
     }
-    for (uint16_t i = f.chain_len; i < sizeof f.chain; i++) {
+    for (size_t i = f.chain_len; i < sizeof f.chain; i++) {
         if (f.chain[i] != '\0') { errno = EINVAL; return 0; }
     }
     if (out_footer) *out_footer = f;

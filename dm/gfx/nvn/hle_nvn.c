@@ -946,7 +946,10 @@ static void ft_del(uint64_t serial) {
     uint64_t seq = nvn_jobs_newest();
     pthread_mutex_lock(&g_ft_mu);
     if (!seq) ft_del_now(serial);
-    else { if (g_nftrel == g_cftrel && !(g_ftrel = realloc(g_ftrel, (g_cftrel = g_cftrel ? 2 * g_cftrel : 256) * sizeof *g_ftrel))) die("flush_tex allocation failed"); g_ftrel[g_nftrel++] = (ft_rel){serial, seq}; }
+    else {
+        if (g_nftrel == g_cftrel) g_ftrel = grow_pool_table(g_ftrel, &g_cftrel, sizeof *g_ftrel, 256, "flush_tex");
+        g_ftrel[g_nftrel++] = (ft_rel){serial, seq};
+    }
     pthread_mutex_unlock(&g_ft_mu);
 }
 static void ft_del_drain(void) {   // the replay thread, as a submission starts
