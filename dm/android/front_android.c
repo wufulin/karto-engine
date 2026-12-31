@@ -32,7 +32,6 @@ int main(int argc, char **argv);   // main.c
 void dm_focus_set(int st);
 void dm_audio_suspend(int on);
 void dm_gfx_suspend(int on);
-extern int g_swkbd_min_chars;   // hle_swkbd.c: this input's minimum length from ShowKeyboardArg; the applet keeps OK disabled until then, and so does the box (front_mac.m)
 void guest_clock_freeze_for(int reason, int on);   // hle_os.c
 
 enum { ST_START, ST_SELFTEST, ST_PASS, ST_FAIL, ST_GAME, ST_ENDED, ST_CRASHED, ST_DEMO };
@@ -172,7 +171,7 @@ static void *guest_thread(void *p) {
         }
         const char *tt = getenv("DM_TEXT_TEST");   // env.txt: the software keyboard's box, as a game's swkbd call shows it (hle_swkbd.c), once after the demo
         if (tt && atoi(tt)) {   // with a minimum of 2 characters, as a game's ShowKeyboardArg sets one; 2 types "Zelda" and a character outside the BMP, 9 bytes of UTF-8
-            char out[64] = ""; g_swkbd_min_chars = 2; int r = front_text_input("Name", "Check of the text box", "Type a name", "Link", 10, out, sizeof out); g_swkbd_min_chars = -1;
+            char out[64] = ""; int r = front_text_input("Name", "Check of the text box", "Type a name", "Link", 2, 10, out, sizeof out);
             LOG("text box check: result %d, text \"%s\" (%d bytes)", r, out, (int)strlen(out));
         }
     }
@@ -275,9 +274,9 @@ static void *text_input_thread(void *p) {
     (*vm)->DetachCurrentThread(vm);
     return NULL;
 }
-int front_text_input(const char *title, const char *sub, const char *guide, const char *initial, int max_chars, char *out, int out_cap) {
+int front_text_input(const char *title, const char *sub, const char *guide, const char *initial, int min_chars, int max_chars, char *out, int out_cap) {
     if (!g_gp || out_cap <= 0) return -1;
-    text_req q = {title, sub, guide, initial, max_chars, g_swkbd_min_chars > 0 ? g_swkbd_min_chars : 0, out_cap, -1, out}; pthread_t th;
+    text_req q = {title, sub, guide, initial, max_chars, min_chars, out_cap, -1, out}; pthread_t th;
     // The game's thread waits here, so no vibration update comes while the box is up, and haptics_android.c would keep renewing the last level
     // (droidplay-core#449: Cult of the Lamb's naming rumble lasted as long as the box). On the Switch the keyboard applet takes the controllers, and their vibration stops
     dm_haptics_suspend(DM_HAPTICS_DIALOG, 1);
@@ -453,7 +452,7 @@ static void status_draw(void) {
         snprintf(line, sizeof line, "frames presented: %llu", (unsigned long long)atomic_load(&g_frames)); text(line, u, y, 0.9f * u, 0xFFE0E0E0); y += 1.2f * u;
         text("Loading the game...", u, y, 0.55f * u, 0xFFFFD080); y += 0.8f * u;
     }
-    if (st == ST_SELFTEST || st == ST_PASS) { text(getenv("DM_FORCE_SELFTEST") ? "Self test (from the launcher)" : "No game in Android/data/app.karto.android/files/games/" DM_GAME_ID "/", u, y, 0.55f * u, 0xFFA0A0A0); y += 0.8f * u; }
+    if (st == ST_SELFTEST || st == ST_PASS) { char missing[128]; snprintf(missing, sizeof missing, "No game in Android/data/app.karto.android/files/games/%s/", DM_GAME_ID); text(getenv("DM_FORCE_SELFTEST") ? "Self test (from the launcher)" : missing, u, y, 0.55f * u, 0xFFA0A0A0); y += 0.8f * u; }
     { int warn; const char *vn = vk_driver_note(&warn); if (vn) { text(vn, u, y, 0.55f * u, warn ? 0xFFFFD080 : 0xFFA0A0A0); y += 0.8f * u; } }   // the DM_VK_DRIVER driver, or why not
     pthread_mutex_lock(&g_txt_mu); snprintf(line, sizeof line, "%.120s", g_last); pthread_mutex_unlock(&g_txt_mu);
     text(line, u, (float)g_ext2.height - u, 0.45f * u, 0xFF909090);

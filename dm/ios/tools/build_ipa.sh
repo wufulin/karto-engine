@@ -24,7 +24,6 @@
 #   its tables and launcher settings in dm/p<N>/, its RomFS and offline HTML pages in p<N>/, its shader libraries in msl/p<N>/, and the host is built over a table of their profiles
 #   (game.py header_multi, the first program's profile lists them); main.m picks the program the last oe::ExecuteProgram recorded (Documents/program.bin). With --prepare-xcode the project's build phase copies them so (stage_resources.sh)
 set -u
-PY=${DM_PYTHON:-python3}
 FRAMEWORK_ONLY=${DM_FRAMEWORK_ONLY:-}
 if [ -n "$FRAMEWORK_ONLY" ]; then
   case "$FRAMEWORK_ONLY" in /*) ;; *) FRAMEWORK_ONLY="$PWD/$FRAMEWORK_ONLY" ;; esac
@@ -37,9 +36,9 @@ esac
 cd "$(dirname "$0")/.." || exit 1
 IOS_SOURCE=$PWD; IOS=$PWD; DM=$(cd .. && pwd)
 t() { echo "[$(date +%T)] $*"; }; die() { t "FAIL: $*"; exit 1; }
-[ -n "${GAME:-}" ] || die "GAME is not set: GAME=<base game title ID> $0; profiles: $("$PY" "$DM/games/game.py" list | awk -F'\t' '{printf "%s (%s)  ", $1, $3}')"
-export GAME; GD=$("$PY" "$DM/games/game.py" dir "$GAME") || die "no game profile $GAME"   # dm/games/<id>, or a profile in DM_GAMES_DIR (the NSP script's provisional one); the make that gen_build.py runs uses the same GAME
-gp() { "$PY" "$DM/games/game.py" "$GAME" "$1" || die "game profile $GD: $1"; }   # read a key of the game profile
+[ -n "${GAME:-}" ] || die "GAME is not set: GAME=<base game title ID> $0; profiles: $("${DM_PYTHON:-python3}" "$DM/games/game.py" list | awk -F'\t' '{printf "%s (%s)  ", $1, $3}')"
+export GAME; GD=$("${DM_PYTHON:-python3}" "$DM/games/game.py" dir "$GAME") || die "no game profile $GAME"   # dm/games/<id>, or a profile in DM_GAMES_DIR (the NSP script's provisional one); the make that gen_build.py runs uses the same GAME
+gp() { "${DM_PYTHON:-python3}" "$DM/games/game.py" "$GAME" "$1" || die "game profile $GD: $1"; }   # read a key of the game profile
 [ -f "$GD/game.tsv" ] || die "no game profile $GD/game.tsv"
 [ -n "${W:-}" ] || die "W is not set: W=<NSP folder>/$GAME-work (the game's work folder) $0"
 PKG=$(gp package)
@@ -73,12 +72,14 @@ fi
 OUT_IPA=${1:-$(dirname "$W")/$(gp ipa)}; O=$W/build/ios/pkg; DD=$O/dd
 XCODE_DD=${DM_XCODE_DERIVED_DATA:-$W/build/ios/xcode-dd}
 MARKER=$(gp romfs_marker)
+TITLE_ID=$("${DM_PYTHON:-python3}" "$DM/games/game.py" "$GAME" title_id) || die "game profile $GD: title_id"
+TITLE_ID=$(printf '%s' "$TITLE_ID" | tr 'a-f' 'A-F')
 NACP=$W/data/v0/control.nacp; [ -f "$NACP" ] || NACP=$(dirname "$ROMFS")/control.nacp
-[ -n "${DM_DISPLAY_NAME:-}" ] || DM_DISPLAY_NAME=$("$PY" "$DM/tools/nacp.py" "$NACP") || die "no game name in $NACP (re-extract with nx_extract, or set DM_DISPLAY_NAME)"
+[ -n "${DM_DISPLAY_NAME:-}" ] || DM_DISPLAY_NAME=$("${DM_PYTHON:-python3}" "$DM/tools/nacp.py" "$NACP") || die "no game name in $NACP (re-extract with nx_extract, or set DM_DISPLAY_NAME)"
 VNACP=$(dirname "$ROMFS")/control.nacp; [ -f "$VNACP" ] || VNACP=$W/data/v0/control.nacp
-[ -n "${DM_APP_VERSION:-}" ] || DM_APP_VERSION=$("$PY" "$DM/tools/nacp.py" --version "$VNACP") || { t "no display version in $VNACP: the app version is 1.0"; DM_APP_VERSION=1.0; }
+[ -n "${DM_APP_VERSION:-}" ] || DM_APP_VERSION=$("${DM_PYTHON:-python3}" "$DM/tools/nacp.py" --version "$VNACP") || { t "no display version in $VNACP: the app version is 1.0"; DM_APP_VERSION=1.0; }
 VNACP=${CONTROL:-$VNACP}   # from here on, the file that lists the game's languages for the launcher's settings
-export LC_ALL=C DM_BUNDLE_ID=${DM_BUNDLE_ID:-app.karto.iosgame.$(echo "$GAME" | tr 'A-Z' 'a-z')} DM_DISPLAY_NAME DM_APP_VERSION DM_APP_CATEGORY=$(gp app_category) DM_TEAM_ID=${DM_TEAM_ID:-0000000000}   # placeholder identity: unsigned, the install tool replaces it
+export LC_ALL=C DM_BUNDLE_ID=${DM_BUNDLE_ID:-app.karto.iosgame.$(printf '%s' "$TITLE_ID" | tr 'A-Z' 'a-z')} DM_DISPLAY_NAME DM_APP_VERSION DM_APP_CATEGORY=$(gp app_category) DM_TEAM_ID=${DM_TEAM_ID:-0000000000}   # placeholder identity: unsigned, the install tool replaces it
 if [ "${DM_SHOW_FPS:-0}" = 1 ]; then export DM_SHOW_FPS=YES; else export DM_SHOW_FPS=NO; fi
 export DM_LANG=${DM_LANG:-en-US}
 if [ "$PREPARE_XCODE" = YES ]; then
@@ -95,15 +96,23 @@ if [ "$PREPARE_XCODE" = YES ]; then
 else DM_SCHEME_NAME=DmIOS; fi
 export DM_SCHEME_NAME
 # An NVN game's libraries are the folder b-$V or the one file b-$V.img beside its name (dm/tools/shader_lib.py), read in place: whether they hold a shader, one of their files, the path to what is there
-lib_has() { "$PY" "$DM/tools/shader_lib.py" has "$1" 2> /dev/null; }
-lib_cat() { "$PY" "$DM/tools/shader_lib.py" cat "$1" "$2" 2> /dev/null; }
-lib_path() { "$PY" "$DM/tools/shader_lib.py" path "$1"; }
+lib_has() { "${DM_PYTHON:-python3}" "$DM/tools/shader_lib.py" has "$1" 2> /dev/null; }
+lib_cat() { "${DM_PYTHON:-python3}" "$DM/tools/shader_lib.py" cat "$1" "$2" 2> /dev/null; }
+lib_path() { "${DM_PYTHON:-python3}" "$DM/tools/shader_lib.py" path "$1"; }
 # The checks of one program's inputs (GAME, GD, PATCHED, ROMFS, MSL_IOS, GFXAPI, MODS, MARKER as set): every program of a game of several programs passes them
 check_program() {
 [ -f "$PATCHED/main.fixups.tsv" ] || die "no rewritten main in $PATCHED (run dm/tools/patch_nso.py first)"
-MODS=$("$PY" "$DM/games/game.py" modules "$GAME" "$PATCHED") || die "game profile $GD: modules"   # main's build row, as the host picks them: a version may lack a module another has
-for f in $MODS; do [ -f "$PATCHED/$f.patched.bin" ] && [ -f "$PATCHED/$f.fixups.tsv" ] || die "no rewritten module $PATCHED/$f (run dm/tools/patch_nso.py first)"; done
-"$PY" "$DM/tools/romfs.py" "$ROMFS" "$MARKER" || die "no RomFS at $ROMFS (missing $MARKER)"
+MODS=$("${DM_PYTHON:-python3}" "$DM/games/game.py" modules "$GAME" "$PATCHED") || die "game profile $GD: modules"   # main's build row, as the host picks them: a version may lack a module another has
+# a 64-bit module is <name>.patched.bin; a 32-bit one (dm/tools/arm32_xlate.c; '# ARCH 32' in <name>.fixups.tsv) is <name>.bin + .tr.bin + .tr.idx, embedded by gen_embed.py for loader.c map_image32
+for f in $MODS; do
+  [ -f "$PATCHED/$f.fixups.tsv" ] || die "no rewritten module $PATCHED/$f (run dm/tools/patch_nso.py first)"
+  if grep -qE '^# ARCH[[:space:]]+(0x)?32([[:space:]]|$)' "$PATCHED/$f.fixups.tsv"; then
+    [ -f "$PATCHED/$f.bin" ] && [ -f "$PATCHED/$f.tr.bin" ] && [ -f "$PATCHED/$f.tr.idx" ] || die "no translated 32-bit module $PATCHED/$f (run dm/tools/arm32_xlate.c first)"
+  else
+    [ -f "$PATCHED/$f.patched.bin" ] || die "no rewritten module $PATCHED/$f (run dm/tools/patch_nso.py first)"
+  fi
+done
+"${DM_PYTHON:-python3}" "$DM/tools/romfs.py" "$ROMFS" "$MARKER" || die "no RomFS at $ROMFS (missing $MARKER)"
 V=${V:-$(sed -n 's/^#define DMSH_CHAIN "\(.*\)"/\1/p' "$DM/gfx/nvn/dmsh_chain.h")}   # the chain version the host is compiled with, one for every game
 # A Vulkan game (Hades): the shaders are the game's SPIR-V, translated by dm/gfx/tools/vk_shaders.py into $MSL_IOS/vk; an OpenGL game (Digimon Story Cyber Sleuth): its GLSL, translated by
 # dm/gfx/tools/gl_shaders.py into $MSL_IOS/gl. GFXAPI=nvn / vulkan / gl / none says which; without it, the shader
@@ -116,7 +125,7 @@ elif [ "$GFXAPI" = gl ]; then [ -f "$MSL_IOS/gl/gl_shaders.metallib" ] || die "n
 else [ -n "$V" ] && lib_has "$MSL_IOS/b-$V" || die "no iOS shader libraries $MSL_IOS/b-$V (IOSOUT=$MSL_IOS dmsh_build.py ...)"
   # One chain version serves every game and every state of a profile's tables: the libraries' stamp (b-$V/inputs.tsv, written by a full dmsh_build.py run) must name this game and the
   # digest of its profile's current inputs, and c1_full.tsv (not in the repository: the same build makes it, and cb_extent.tsv, from its Mac outputs) must name that digest, or the host ignores it
-  IN=$(DM_GAME="$GAME" "$PY" "$DM/gfx/tools/dmsh_chain.py" --inputs) || die "dmsh_chain.py --inputs (game profile $GD)"
+  IN=$(DM_GAME="$GAME" "${DM_PYTHON:-python3}" "$DM/gfx/tools/dmsh_chain.py" --inputs) || die "dmsh_chain.py --inputs (game profile $GD)"
   STAMP=$(lib_cat "$MSL_IOS/b-$V" inputs.tsv)
   printf '%s\n' "$STAMP" | grep -qxF "$(printf 'game\t%s' "$GAME")" && printf '%s\n' "$STAMP" | grep -qxF "$(printf 'inputs\t%s' "$IN")" ||
     die "the iOS shader libraries $MSL_IOS/b-$V are not a full build from this profile's current tables (inputs $IN; their stamp: $([ -n "$STAMP" ] && printf '%s\n' "$STAMP" | grep -v '^#' | tr '\n\t' '  ' || echo none)): build them again (IOSOUT=$MSL_IOS dmsh_build.py ...)"
@@ -131,10 +140,10 @@ msl_dir() { case "$GFXAPI" in vulkan) echo vk;; gl|none) echo "$GFXAPI";; *) ech
 prog_rows() { grep -v '^#' "$PROGRAMS_TSV" | grep -v '^$'; }   # index, profile, patched, RomFS, iOS shaders, graphics API
 prog_set() {   # the globals of one row's program
   IFS=$'\t' read -r PN GAME PATCHED ROMFS MSL_IOS GFXAPI <<< "$1"; export GAME
-  GD=$("$PY" "$DM/games/game.py" dir "$GAME") || die "no game profile $GAME"; MODS=$(gp modules); MARKER=$(gp romfs_marker)
+  GD=$("${DM_PYTHON:-python3}" "$DM/games/game.py" dir "$GAME") || die "no game profile $GAME"; MODS=$(gp modules); MARKER=$(gp romfs_marker)
   MSLDIR=$(msl_dir)
 }
-prog_back() { GAME=$P0; export GAME; GD=$("$PY" "$DM/games/game.py" dir "$GAME"); PATCHED=$P0_PATCHED; ROMFS=$P0_ROMFS; MSL_IOS=$P0_MSL; GFXAPI=$P0_GFX; MODS=$(gp modules); MARKER=$(gp romfs_marker); }
+prog_back() { GAME=$P0; export GAME; GD=$("${DM_PYTHON:-python3}" "$DM/games/game.py" dir "$GAME"); PATCHED=$P0_PATCHED; ROMFS=$P0_ROMFS; MSL_IOS=$P0_MSL; GFXAPI=$P0_GFX; MODS=$(gp modules); MARKER=$(gp romfs_marker); }
 if [ -n "${PROGRAMS_TSV:-}" ]; then
   [ -f "$PROGRAMS_TSV" ] || die "no PROGRAMS_TSV $PROGRAMS_TSV"
   while IFS= read -r row; do prog_set "$row"; t "program $PN: $GAME ($(gp name)), $GFXAPI"; check_program; done < <(prog_rows)
@@ -144,20 +153,24 @@ fi
 t "app: $DM_DISPLAY_NAME $DM_APP_VERSION ($DM_BUNDLE_ID), language $DM_LANG$([ $DM_SHOW_FPS = YES ] && echo ', frame-rate counter on')"
 t "generate Gen/ (host sources, embedded modules, tables)"
 rm -rf Gen && mkdir -p Gen/dm || die "mkdir Gen"
-"$PY" tools/gen_build.py "$DM/host" Gen > Gen/dm.xcconfig || die "gen_build"
+"${DM_PYTHON:-python3}" "$DM/games/game.py" profile "$GAME" Gen/dm/game_profile.tsv || die "game_profile.tsv"
+"${DM_PYTHON:-python3}" tools/gen_build.py "$DM/host" Gen > Gen/dm.xcconfig || die "gen_build"
 if [ -n "${PROGRAMS_TSV:-}" ]; then   # each program's modules under its tag (the host is built over a table of the programs' profiles: the first program's profile lists them, game.py header_multi)
   F=; : > Gen/embed.S
   while IFS= read -r row; do prog_set "$row"
     J=(); [ -f "$(dirname "$ROMFS")/jit/jit.img" ] && J=(--jit "$(dirname "$ROMFS")/jit/jit.img")   # the nn::jit image (dm/tools/jit_capture.py), beside the RomFS
-    F="$F $("$PY" tools/gen_embed.py --tag "p$PN" ${J[@]+"${J[@]}"} "$PATCHED" "Gen/embed_p$PN.S" $MODS)" || die "gen_embed (program $PN)"
+    F="$F $("${DM_PYTHON:-python3}" tools/gen_embed.py --tag "p$PN" ${J[@]+"${J[@]}"} "$PATCHED" "Gen/embed_p$PN.S" $MODS)" || die "gen_embed (program $PN)"
     cat "Gen/embed_p$PN.S" >> Gen/embed.S && rm "Gen/embed_p$PN.S"
   done < <(prog_rows); prog_back
 else J=(); [ -f "$(dirname "$ROMFS")/jit/jit.img" ] && J=(--jit "$(dirname "$ROMFS")/jit/jit.img")
-  F=$("$PY" tools/gen_embed.py ${J[@]+"${J[@]}"} "$PATCHED" Gen/embed.S $MODS) || die "gen_embed"; fi
+  F=$("${DM_PYTHON:-python3}" tools/gen_embed.py ${J[@]+"${J[@]}"} "$PATCHED" Gen/embed.S $MODS) || die "gen_embed"; fi
 echo "OTHER_LDFLAGS = \$(inherited) \$(DM_FRAMEWORKS) $F" >> Gen/dm.xcconfig
 # One program's tables into TD: the rewriter's, the shader tables and the launcher's settings
 program_tables() {
-cp "$PATCHED"/*.fixups.tsv "$PATCHED"/*.gates.tsv "$PATCHED"/*.cuts.tsv "$PATCHED"/*.obs.tsv $TD/ || die "copy rewriter tables"
+if grep -qE '^# ARCH[[:space:]]+(0x)?32([[:space:]]|$)' "$PATCHED/main.fixups.tsv" 2> /dev/null; then   # translated 32-bit modules: the translator writes the fixups table only
+  cp "$PATCHED"/*.fixups.tsv $TD/ || die "copy rewriter tables"
+  for f in "$PATCHED"/*.gates.tsv "$PATCHED"/*.cuts.tsv "$PATCHED"/*.obs.tsv; do [ -f "$f" ] && { cp "$f" $TD/ || die "copy rewriter tables"; }; done
+else cp "$PATCHED"/*.fixups.tsv "$PATCHED"/*.gates.tsv "$PATCHED"/*.cuts.tsv "$PATCHED"/*.obs.tsv $TD/ || die "copy rewriter tables"; fi
 for f in "$PATCHED"/*.exefs.tsv; do [ -f "$f" ] && cp "$f" $TD/; done   # ExeFS code patches baked into the modules (patch_nso.py), present only when mods were baked in
 if [ -f "$PATCHED/nro.tsv" ]; then cp "$PATCHED/nro.tsv" $TD/ || die "copy the NRO table"; fi   # the NRO modules the game loads with nn::ro (hle_ro.c), embedded by gen_embed.py
 if [ "$GFXAPI" = nvn ]; then
@@ -176,7 +189,7 @@ local settings_gfx=$GFXAPI
 if [ "$GFXAPI" = none ] && [ "${PN:-0}" = 0 ] && [ -n "${PROGRAMS_TSV:-}" ]; then
   settings_gfx=$(awk -F '\t' '$6 == "nvn" { print $6; exit }' "$PROGRAMS_TSV")
 fi
-L=$(GFXAPI="${settings_gfx:-$GFXAPI}" "$PY" "$DM/games/settings.py" "$GAME" "$PATCHED" "$VNACP" $TD/launcher.json ${XP[@]+"${XP[@]}"}) || die "launcher settings (dm/games/settings.py)"; t "launcher: $L"
+L=$(GFXAPI="${settings_gfx:-$GFXAPI}" "${DM_PYTHON:-python3}" "$DM/games/settings.py" "$GAME" "$PATCHED" "$VNACP" $TD/launcher.json ${XP[@]+"${XP[@]}"}) || die "launcher settings (dm/games/settings.py)"; t "launcher: $L"
 # The game's control data, which the host answers control-property queries from (hle_fs.c control_read: fs::GetCacheStorageMax); main.m names it in DM_CONTROL_NACP
 if [ -f "$VNACP" ]; then cp "$VNACP" $TD/control.nacp || die "copy $VNACP"; else t "[RED] no control data at $VNACP: fs::GetCacheStorageMax fails in the app"; fi
 }
@@ -190,12 +203,10 @@ else TD=Gen/dm; program_tables; LJ=Gen/dm/launcher.json; fi
 # The pipeline archive made offline (dm/gfx/tools/pso_offline.py): the base of every shader pair and a pipeline per compute shader of the shader map, compiled here by metal-tt for each GPU architecture in DM_PSO_GPUS (comma-separated:
 # g18p = A19 / A19 Pro; another family's device has its own architecture, applegpu_g19p = the family after the A19 (its archive compiles with the current toolchain); none = no archive), so the device
 # does not build them on its first start (Breath of the Wild: 15,767 bases, 7-8 minutes on an iPhone 17 Pro Max).
-# Only the Metal 4 path reads it, which iOS turns on for a game whose profile sets pso_mtl4 on: when DM_PSO_GPUS is unset, DM_PSO_DEFAULT_GPU overrides the target GPU for pso_mtl4 on
-# profiles without enabling archives for pso_mtl4 off profiles, else the profile's pso_gpu key (whitespace-separated architectures, joined for pso_offline.py's --gpu), else g18p, and none for
-# games that do not set pso_mtl4 on (their app would carry it unread). It goes into the app as pso/ (main.m hands it to the host as
+# Built only when DM_PSO_GPUS names one or more GPU architectures; unset, empty or none builds no archive (the device builds the bases on its first start). It goes into the app as pso/ (main.m hands it to the host as
 # DM_PSO_BUNDLE), with the pulling vertex libraries the bases are made of. Each architecture adds about 650 MB to the app (Breath of the Wild; 220 MB in the IPA) and 4 minutes to the first build;
 # made again only when its inputs change (the libraries, the pairs, the profile's depth_mode, metal-tt)
-PSO=; GPUS=$("$PY" "$DM/games/game.py" pso-gpus "$GAME") || die "game profile $GD: pipeline archive GPUs (DM_PSO_GPUS / DM_PSO_DEFAULT_GPU)"
+PSO=; GPUS=$("${DM_PYTHON:-python3}" "$DM/games/game.py" pso-gpus) || die "game profile $GD: pipeline archive GPUs (DM_PSO_GPUS)"
 if [ "$GFXAPI" = nvn ] && [ -n "$GPUS" ] && [ "$GPUS" != none ] && [ -f "$GD/shader_pairs.tsv" ]; then
   PSO=$W/build/ios/pso/bundle
   # The prewarm lists' pipelines (the R rows' bases with a vertex layout and the M rows' task / mesh pipelines, which the archive above does not hold) go in beside it when there is a Mac
@@ -209,15 +220,15 @@ if [ "$GFXAPI" = nvn ] && [ -n "$GPUS" ] && [ "$GPUS" != none ] && [ -f "$GD/sha
   [ "$PH" != none ] || PH=
   [ -n "$PH" ] || t "prewarm pipelines: no Mac host of this game (make -C dm/host GAME=$GAME, or DM_PSO_HOST=<host>): the device builds the prewarm lists' pipelines at its first start"
   t "pipeline archive for $GPUS (metal-tt; minutes when its inputs changed)"
-  "$PY" "$DM/gfx/tools/pso_offline.py" --game "$GAME" --msl "$MSL_IOS/b-$V" --out "$PSO" --work "$W/build/ios/pso/work" --gpu "$GPUS" ${DM_PSO_IOS_MIN:+--os-min "$DM_PSO_IOS_MIN"} \
+  "${DM_PYTHON:-python3}" "$DM/gfx/tools/pso_offline.py" --game "$GAME" --msl "$MSL_IOS/b-$V" --out "$PSO" --work "$W/build/ios/pso/work" --gpu "$GPUS" ${DM_PSO_IOS_MIN:+--os-min "$DM_PSO_IOS_MIN"} \
     ${PH:+--prewarm-host "$PH"} | while IFS= read -r ln; do t "$ln"; done
   if [ "${PIPESTATUS[0]}" != 0 ]; then   # an optimization: the device builds the bases on its first start without it
     t "[RED] pipeline archive: pso_offline.py failed (its output is above); the app is built without one and the device builds its pipeline bases on its first start (DM_PSO_GPUS=none skips this step)"
     rm -rf "$PSO"; PSO=
   fi
-else [ "$GFXAPI" != nvn ] || t "no pipeline archive ($([ -n "${DM_PSO_GPUS+set}" ] && echo "DM_PSO_GPUS=${GPUS:-empty}" || { [ "$GPUS" != none ] && echo "GPUS=$GPUS" || echo "the profile does not set pso_mtl4 on; DM_PSO_GPUS=g18p builds one"; })$([ -f "$GD/shader_pairs.tsv" ] || echo ', no shader_pairs.tsv'))"; fi
+else [ "$GFXAPI" != nvn ] || t "no pipeline archive ($([ -n "${DM_PSO_GPUS+set}" ] && echo "DM_PSO_GPUS=${GPUS:-empty}" || echo "DM_PSO_GPUS unset; DM_PSO_GPUS=g18p builds one")$([ -f "$GD/shader_pairs.tsv" ] || echo ', no shader_pairs.tsv'))"; fi
 # The packed language (DMLanguage) is the Game language row's default, which settings.py makes the game's first language when it lacks DM_LANG: the screen and DM_LAUNCHER=0 then agree
-LD=$("$PY" -c 'import json, sys; print(next((s["default"] for s in json.load(open(sys.argv[1]))["settings"] if s["env"] == "DM_LANG"), ""))' $LJ) || die "launcher settings ($LJ)"
+LD=$("${DM_PYTHON:-python3}" -c 'import json, sys; print(next((s["default"] for s in json.load(open(sys.argv[1]))["settings"] if s["env"] == "DM_LANG"), ""))' $LJ) || die "launcher settings ($LJ)"
 if [ -n "$LD" ] && [ "$LD" != "$DM_LANG" ]; then t "game language: the game has no $DM_LANG; packing $LD, its first"; export DM_LANG=$LD; fi
 # Diagnostic build: DM_ENV_FILE=file → dm/env.txt in the bundle (main.m sets one environment variable per line at boot)
 if [ -n "${DM_ENV_FILE:-}" ]; then cp "$DM_ENV_FILE" Gen/dm/env.txt || die "copy DM_ENV_FILE"; t "env: $(grep -v '^#' "$DM_ENV_FILE" | tr '\n' ' ')"; fi
@@ -230,7 +241,7 @@ MSLDIR=$(msl_dir)
 # Shared-font stand-ins, one per type (make_shared_fonts.py, about 7 s: unhinted cuts of STD_FONT, by default macOS's Arial Unicode, which iOS lacks, and the button icons; needs fontTools,
 # FONT_PY names a python that has it). The shared shell provides DM_FONT_DIR globally, so DM_FRAMEWORK_ONLY skips per-game font duplication.
 if [ -z "$FRAMEWORK_ONLY" ]; then
-  mkdir -p Gen/dm/font && "${FONT_PY:-$PY}" "$DM/tools/make_shared_fonts.py" Gen/dm/font "${STD_FONT:-/System/Library/Fonts/Supplemental/Arial Unicode.ttf}" > /dev/null \
+  mkdir -p Gen/dm/font && "${FONT_PY:-${DM_PYTHON:-python3}}" "$DM/tools/make_shared_fonts.py" Gen/dm/font "${STD_FONT:-/System/Library/Fonts/Supplemental/Arial Unicode.ttf}" > /dev/null \
     || die "make_shared_fonts.py (pip install fonttools, or FONT_PY=python with fontTools; STD_FONT=a TTF)"
 fi
 # App icon: the game's own icon (icon.jpg saved from the control data by nx_extract, the English 256x256 one). DM_ICON can point at another image; by default the icon.jpg next to the RomFS is used.
@@ -238,7 +249,7 @@ fi
 # The catalog is always created (the project always lists it, see project.yml); without an icon it stays empty and DM_APPICON is not set
 ICON=${DM_ICON:-$(dirname "$ROMFS")/icon.jpg}
 mkdir -p Gen/Assets.xcassets && printf '{"info":{"author":"xcode","version":1}}\n' > Gen/Assets.xcassets/Contents.json || die "asset catalog"
-if [ -f "$ICON" ] && [ -z "$FRAMEWORK_ONLY" ]; then
+if [ -f "$ICON" ] && [ -z "${FRAMEWORK_ONLY:-}" ]; then
   AI=Gen/Assets.xcassets/AppIcon.appiconset; mkdir -p "$AI" || die "mkdir $AI"
   # sips skips an empty file with a warning and exits 0 without writing the PNG; actool then builds the app without an icon and says nothing, so the PNG itself is checked.
   # Cut a non-square image (such as box art passed as a fallback icon for a dump) to its centre square before scaling: sips -z alone stretches it, and sips applies -z before -c in one call.
@@ -251,17 +262,17 @@ if [ -f "$ICON" ] && [ -z "$FRAMEWORK_ONLY" ]; then
   printf '{"images":[{"filename":"icon.png","idiom":"universal","platform":"ios","size":"1024x1024"}],"info":{"author":"xcode","version":1}}\n' > "$AI/Contents.json"
   echo "DM_APPICON = AppIcon" >> Gen/dm.xcconfig
   t "app icon: $ICON"
-elif [ -z "$FRAMEWORK_ONLY" ]; then t "no app icon ($ICON not found): the home-screen icon stays blank"; fi
-if [ -n "$FRAMEWORK_ONLY" ]; then
+elif [ -z "${FRAMEWORK_ONLY:-}" ]; then t "no app icon ($ICON not found): the home-screen icon stays blank"; fi
+if [ -n "${FRAMEWORK_ONLY:-}" ]; then
   rm -rf Gen/framework && mkdir -p Gen/framework/dm || die "mkdir Gen/framework"
   cp -R Gen/dm/. Gen/framework/dm/ || die "copy the framework tables"
   rm -rf Gen/framework/dm/font
   cp "$GD/game.tsv" Gen/framework/profile.tsv || die "copy game profile"
   ROMFS_ID=; if [ -f "$ROMFS" ]; then
-    mkdir -p "$O" && ROMFS_ID=$("$PY" -I "$DM/tools/romfs_image.py" --identity "$ROMFS" "$GAME" "$DM_APP_VERSION" "${PKG:-}") || die "identity of $ROMFS"
+    mkdir -p "$O" && ROMFS_ID=$("${DM_PYTHON:-python3}" -I "$DM/tools/romfs_image.py" --identity "$ROMFS" "$GAME" "$DM_APP_VERSION" "${PKG:-}") || die "identity of $ROMFS"
   fi
   NRO_TABLE=$PATCHED/nro.tsv; [ -f "$NRO_TABLE" ] || NRO_TABLE=
-  "$PY" tools/gen_manifest.py Gen/framework/game.manifest.json --game "$GAME" --name "$DM_DISPLAY_NAME" \
+  "${DM_PYTHON:-python3}" tools/gen_manifest.py Gen/framework/game.manifest.json --game "$GAME" --name "$DM_DISPLAY_NAME" \
     --display-version "$DM_APP_VERSION" --package-version "${PKG:-}" --modules "$MODS" ${NRO_TABLE:+--nro-table "$NRO_TABLE"} \
     --chain "b-$V" --romfs-marker "$MARKER" --romfs-identity "$ROMFS_ID" --framework-name "$FW_NAME" --loader FH --profile "$GD/game.tsv" --built-by Karto > /dev/null || die "game manifest (gen_manifest.py)"
   t "framework: Gen/framework (modules $MODS, profile.tsv, game.manifest.json)"
@@ -280,25 +291,31 @@ fi
 if [ -n "$FRAMEWORK_ONLY" ]; then xcodegen generate -q --spec project-framework.yml > /dev/null || die "xcodegen"
 else xcodegen generate -q > /dev/null || die "xcodegen"; fi
 if [ -z "$FRAMEWORK_ONLY" ]; then
-  plutil -replace DMTitleID -string "$GAME" -- Gen/Info.plist || die "DMTitleID"
-  PREWARM_URL=${DM_PREWARM_UPLOAD_URL-}
-  if [ -z "${DM_PREWARM_UPLOAD_URL+x}" ] && [ -f "$DM/services/prewarm-inbox/endpoint.txt" ]; then
-    PREWARM_URL=$(<"$DM/services/prewarm-inbox/endpoint.txt")
-  fi
-  if [ "$GFXAPI" = nvn ] && [ -n "$PREWARM_URL" ]; then
-    plutil -replace DMPrewarmUploadURL -string "$PREWARM_URL" -- Gen/Info.plist || die "DMPrewarmUploadURL"
-  fi
-  # DMCommit / DMChain: the checkout that built the app (+dirty with uncommitted changes to tracked files) and the shader chain it carries, which the host logs at start (main.c).
-  # plutil -replace inserts or overwrites (and sets the type), so a project.yml that already defines these keys does not abort the prepare.
-  COMMIT=$(git -C "$DM" rev-parse --short=12 HEAD 2> /dev/null) && { [ -z "$(git -C "$DM" status --porcelain --untracked-files=no 2> /dev/null)" ] || COMMIT=$COMMIT+dirty; } || { [ -f "$DM/../.nxnative-commit" ] && COMMIT=$(tr -d ' \t\r\n' < "$DM/../.nxnative-commit"); }
-  [ -z "${COMMIT:-}" ] || { plutil -replace DMCommit -string "$COMMIT" -- Gen/Info.plist || die "DMCommit"; t "source: $COMMIT"; }
-  case "$MSLDIR" in b-*) plutil -replace DMChain -string "${MSLDIR#b-}" -- Gen/Info.plist || die "DMChain";; esac
-  # DM_METAL_CAPTURE=1: a development build that may write GPU frame captures (MetalCaptureEnabled; the host's DM_GPU_CAPTURE switch writes them to Documents/gpu_captures)
-  if [ "${DM_METAL_CAPTURE:-0}" = 1 ]; then plutil -replace MetalCaptureEnabled -bool true -- Gen/Info.plist || die "MetalCaptureEnabled"; t "Metal frame capture: enabled (DM_METAL_CAPTURE=1)"; fi
-  RP=; if [ -n "${PROGRAMS_TSV:-}" ]; then   # a game of several programs: each program's files, which the Xcode build phase copies under p<index> as the IPA has them (stage_resources.sh)
-    RP=Gen/resources_programs.tsv; printf '# program\tRomFS\tmarker\tiOS shaders\tshader folder (build_ipa.sh)\n' > "$RP"
-    M0=$MSLDIR; while IFS= read -r row; do prog_set "$row"; printf '%s\t%s\t%s\t%s\t%s\n' "$PN" "$ROMFS" "$MARKER" "$(lib_path "$MSL_IOS/$MSLDIR")" "$MSLDIR" >> "$RP"; done < <(prog_rows); prog_back; MSLDIR=$M0; fi
-  DM_RESOURCE_MODS=$(mod_maps | cut -d= -f2- | paste -sd: -) DM_RESOURCE_BUILD=${PKG:-} GAME=$GAME "$PY" tools/gen_resources.py "$IOS" "$ROMFS" "$MARKER" "$(lib_path "$MSL_IOS/$MSLDIR")" "$MSLDIR" "$AOC" "$XCODE_DD" "$DM/gfx/nvn/dmsh_chain.h" "$PSO" $RP || die "generate Xcode resource paths"
+plutil -replace DMTitleID -string "$TITLE_ID" -- Gen/Info.plist || die "DMTitleID"
+MIC_DIRS=("$PATCHED"); [ -z "${PROGRAMS_TSV:-}" ] || MIC_DIRS=("${XP[@]}")
+if "${DM_PYTHON:-python3}" -c 'import pathlib, sys; sys.path.insert(0, sys.argv[1]); import nso_syms; sys.exit(0 if nso_syms.audio_input_capable(p for d in sys.argv[2:] for p in pathlib.Path(d).glob("*.bin")) else 1)' \
+  "$DM/tools" "${MIC_DIRS[@]}"; then
+  plutil -replace NSMicrophoneUsageDescription -string "$DM_DISPLAY_NAME uses the microphone for in-game audio input." -- Gen/Info.plist || die "NSMicrophoneUsageDescription"
+  t "microphone: NSMicrophoneUsageDescription stamped"
+fi
+PREWARM_URL=${DM_PREWARM_UPLOAD_URL-}
+if [ -z "${DM_PREWARM_UPLOAD_URL+x}" ] && [ -f "$DM/services/prewarm-inbox/endpoint.txt" ]; then
+  PREWARM_URL=$(<"$DM/services/prewarm-inbox/endpoint.txt")
+fi
+if [ "$GFXAPI" = nvn ] && [ -n "$PREWARM_URL" ]; then
+  plutil -replace DMPrewarmUploadURL -string "$PREWARM_URL" -- Gen/Info.plist || die "DMPrewarmUploadURL"
+fi
+# DMCommit / DMChain: the checkout that built the app (+dirty with uncommitted changes to tracked files) and the shader chain it carries, which the host logs at start (main.c).
+# plutil -replace inserts or overwrites (and sets the type), so a project.yml that already defines these keys does not abort the prepare.
+COMMIT=$(git -C "$DM" rev-parse --short=12 HEAD 2> /dev/null) && { [ -z "$(git -C "$DM" status --porcelain --untracked-files=no 2> /dev/null)" ] || COMMIT=$COMMIT+dirty; } || { [ -f "$DM/../.nxnative-commit" ] && COMMIT=$(tr -d ' \t\r\n' < "$DM/../.nxnative-commit"); }
+[ -z "${COMMIT:-}" ] || { plutil -replace DMCommit -string "$COMMIT" -- Gen/Info.plist || die "DMCommit"; t "source: $COMMIT"; }
+case "$MSLDIR" in b-*) plutil -replace DMChain -string "${MSLDIR#b-}" -- Gen/Info.plist || die "DMChain";; esac
+# DM_METAL_CAPTURE=1: a development build that may write GPU frame captures (MetalCaptureEnabled; the host's DM_GPU_CAPTURE switch writes them to Documents/gpu_captures)
+if [ "${DM_METAL_CAPTURE:-0}" = 1 ]; then plutil -replace MetalCaptureEnabled -bool true -- Gen/Info.plist || die "MetalCaptureEnabled"; t "Metal frame capture: enabled (DM_METAL_CAPTURE=1)"; fi
+RP=; if [ -n "${PROGRAMS_TSV:-}" ]; then   # a game of several programs: each program's files, which the Xcode build phase copies under p<index> as the IPA has them (stage_resources.sh)
+  RP=Gen/resources_programs.tsv; printf '# program\tRomFS\tmarker\tiOS shaders\tshader folder (build_ipa.sh)\n' > "$RP"
+  M0=$MSLDIR; while IFS= read -r row; do prog_set "$row"; printf '%s\t%s\t%s\t%s\t%s\n' "$PN" "$ROMFS" "$MARKER" "$(lib_path "$MSL_IOS/$MSLDIR")" "$MSLDIR" >> "$RP"; done < <(prog_rows); prog_back; MSLDIR=$M0; fi
+DM_RESOURCE_MODS=$(mod_maps | cut -d= -f2- | paste -sd: -) DM_RESOURCE_BUILD=${PKG:-} GAME=$GAME "${DM_PYTHON:-python3}" tools/gen_resources.py "$IOS" "$ROMFS" "$MARKER" "$(lib_path "$MSL_IOS/$MSLDIR")" "$MSLDIR" "$AOC" "$XCODE_DD" "$DM/gfx/nvn/dmsh_chain.h" "$PSO" $RP || die "generate Xcode resource paths"
 fi
 if [ "$PREPARE_XCODE" = YES ]; then
   t "Xcode project: $IOS/DmIOS.xcodeproj"
@@ -343,7 +360,7 @@ if [ -n "$FRAMEWORK_ONLY" ]; then
     MSLDIR=$M0
   fi
   FW_GFX=${GFXAPI:-nvn}
-  PROG_DATA="$PROG_DATA" "$PY" - "$FRAMEWORK_ONLY" "$GAME" "$FW_GFX" "$MSLDIR" "$MSL_IOS" "$LIB" << 'EOF' || die "record shader metadata (.msl-cache)"
+  PROG_DATA="$PROG_DATA" "${DM_PYTHON:-python3}" - "$FRAMEWORK_ONLY" "$GAME" "$FW_GFX" "$MSLDIR" "$MSL_IOS" "$LIB" << 'EOF' || die "record shader metadata (.msl-cache)"
 import json, os, sys, tempfile, shutil
 
 fw_only, game, gfx_api, msldir, msl_root, lib = sys.argv[1:7]
@@ -416,7 +433,7 @@ EOF
   else
     rm -f "$OUTFW/icon.png" "$OUTFW/AppIcon.png"
   fi
-  "$PY" -c 'import json, sys; m = json.load(open(sys.argv[1])); sys.exit(m["framework_executable"] != sys.argv[2])' "$OUTFW/game.manifest.json" "$FW_NAME" \
+  "${DM_PYTHON:-python3}" -c 'import json, sys; m = json.load(open(sys.argv[1])); sys.exit(m["framework_executable"] != sys.argv[2])' "$OUTFW/game.manifest.json" "$FW_NAME" \
     || die "$OUTFW/game.manifest.json does not name $FW_NAME"
   t "done: $OUTFW ($(du -sh "$OUTFW" | cut -f1); build_shell.sh embeds it in the shell)"
   exit 0
@@ -472,7 +489,7 @@ if [ "${DM_COPY_ROMFS:-YES}" = NO ]; then
   # The image's identity (dm/host/romfs_identity.h) goes into the app as romfs.id: main.m then uses only a Documents/romfs.img with the same size and index hash, and says so when it is another version or missing.
   # A RomFS folder has no image to name yet (push_romfs.sh packs it on the Mac), so such a build carries no identity and accepts any complete image
   if [ -f "$ROMFS" ]; then
-    mkdir -p "$O" && "$PY" -I "$DM/tools/romfs_image.py" --identity "$ROMFS" "$GAME" "$DM_APP_VERSION" "${PKG:-}" > "$O/romfs.id" || die "identity of $ROMFS"
+    mkdir -p "$O" && "${DM_PYTHON:-python3}" -I "$DM/tools/romfs_image.py" --identity "$ROMFS" "$GAME" "$DM_APP_VERSION" "${PKG:-}" > "$O/romfs.id" || die "identity of $ROMFS"
     MAPS=("$P/romfs.id=$O/romfs.id"); t "game files identity: $(cat "$O/romfs.id")"
   fi
 elif [ -f "$ROMFS" ]; then MAPS=("$P/romfs.img=$ROMFS"); else MAPS=("$P/romfs=$ROMFS"); fi
@@ -492,8 +509,8 @@ t "pack IPA (already-compressed game files stored, everything else deflated)"
 # The device can enable Metal 4/prebuild at run time even when the profile defaults it off. Without an offline archive, its prebuild needs these pulling vertex libraries just as the hybrid pipelines do.
 # IOS_PULL=0 explicitly omits them; an IPA with an offline archive (pso/) always carries them, whatever IOS_PULL says (an Xcode build copies them always).
 # Keep this array nonempty: macOS Bash 3.2 treats an empty array as unset under set -u.
-ZS=$(gp zip_store); [ -z "${PROGRAMS_TSV:-}" ] || ZS=$(for g in $(prog_rows | cut -f2); do "$PY" "$DM/games/game.py" "$g" zip_store; done | tr ':' '\n' | sort -u | paste -sd: -)   # every program's
+ZS=$(gp zip_store); [ -z "${PROGRAMS_TSV:-}" ] || ZS=$(for g in $(prog_rows | cut -f2); do "${DM_PYTHON:-python3}" "$DM/games/game.py" "$g" zip_store; done | tr ':' '\n' | sort -u | paste -sd: -)   # every program's
 PACK_OPTS=(--store "$ZS"); [ -n "${PSO:-}" ] || [ "${IOS_PULL:-1}" = 1 ] || PACK_OPTS+=(--skip-suffix _bp.metallib)
 [ "${DM_SHADER_FILES:-0}" != 1 ] || PACK_OPTS+=(--shader-files)
-"$PY" tools/pack_ipa.py "$OUT_IPA" "${PACK_OPTS[@]}" "${SKIP[@]}" "${MAPS[@]}" || die "pack_ipa"
+"${DM_PYTHON:-python3}" tools/pack_ipa.py "$OUT_IPA" "${PACK_OPTS[@]}" "${SKIP[@]}" "${MAPS[@]}" || die "pack_ipa"
 t "done: $OUT_IPA ($(du -h "$OUT_IPA" | cut -f1))"

@@ -139,13 +139,13 @@ class Stop(unittest.TestCase):   # Stop on a build: the packing script and the t
 class DataHome(unittest.TestCase):   # the folder of hosts, builds journal, device locks and tools: one for the packing script, the locks and the bench
     def test_linux_follows_xdg_data_home(self):
         with mock.patch.object(data_home.os, 'name', 'posix'), mock.patch.object(data_home.sys, 'platform', 'linux'):
-            self.assertEqual(data_home.data_dir({'XDG_DATA_HOME': '/xdg'}), Path('/xdg/nxnative/android'))
-            self.assertEqual(data_home.data_dir({'XDG_DATA_HOME': 'rel'}), Path.home() / '.local/share/nxnative/android')
-            self.assertEqual(data_home.data_dir({}), Path.home() / '.local/share/nxnative/android')
+            self.assertEqual(data_home.data_dir({'XDG_DATA_HOME': '/xdg'}), Path('/xdg/Karto/android'))
+            self.assertEqual(data_home.data_dir({'XDG_DATA_HOME': 'rel'}), Path.home() / '.local/share/Karto/android')
+            self.assertEqual(data_home.data_dir({}), Path.home() / '.local/share/Karto/android')
 
     def test_a_mac_keeps_its_folder(self):
         with mock.patch.object(data_home.os, 'name', 'posix'), mock.patch.object(data_home.sys, 'platform', 'darwin'):
-            self.assertEqual(data_home.data_dir({'XDG_DATA_HOME': '/xdg'}), Path.home() / '.local/share/nxnative/android')
+            self.assertEqual(data_home.data_dir({'XDG_DATA_HOME': '/xdg'}), Path.home() / 'Library/Application Support/Karto/android')
 
     def test_the_locks_and_the_bench_use_it(self):
         for f in ('dm/android/tools/device_lock.py', 'scripts/bench_android.py', 'scripts/build_android_from_nsp.py'):

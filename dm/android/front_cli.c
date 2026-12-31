@@ -15,7 +15,7 @@ int front_screen_max_fps(void) { return 0; }
 int front_ctrl_support(int min, int max) { (void)min; (void)max; return -1; }   // no controller prompt yet: the applet closes as the player would (hle_hid.c ctrl_support)
 void front_screen_match(int fps) { (void)fps; }
 void front_progress(const char *title, long done, long total) { if (title) LOG("progress: %s %ld / %ld", title, done, total); }
-int front_text_input(const char *title, const char *sub, const char *guide, const char *initial, int max_chars, char *out, int out_cap) {
+int front_text_input(const char *title, const char *sub, const char *guide, const char *initial, int min_chars, int max_chars, char *out, int out_cap) {
     (void)title; (void)sub; (void)guide; (void)initial; (void)max_chars; (void)out; (void)out_cap; return -1; }
 void front_android_present(const tex_t *t, const int crop[4]) { (void)t; (void)crop; }
 uint64_t front_vsync(uint64_t *refresh) { *refresh = 0; return 0; }   // no window: no vsyncs (front_android.c)

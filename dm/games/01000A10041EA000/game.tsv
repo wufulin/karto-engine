@@ -8,9 +8,7 @@ program_id	01000A10041EA000
 name	The Elder Scrolls V: Skyrim
 ipa	TheElderScrollsVSkyrim.ipa
 app_category	public.app-category.role-playing-games
-# after its first frame the render thread waits for a timestamp report's counter field to read 0, as on the GPU; the host writes the time there unless render_cond is on,
-# and the game presented one black frame and no more (seedds/nxnative PR #444 found the same wait on 1.0.12, main+0xb5e808)
-render_cond	on
+# The first-frame timestamp wait is handled by the host for all games (nxnative PR #444).
 
 # ---- Versions ----
 build	v393216	1.1.404.0	main=0c0cac3fcf0f0beb9dcf79cb68e30739	sdk=2aef2cffb104ee7c9e212fd2f4c731e9

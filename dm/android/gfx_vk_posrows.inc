@@ -9,7 +9,7 @@
 // =0 for none
 #define POS_ROWS_SPEC_ID 7401   // spv_android.py POS_ROWS_SPEC
 static int g_pr_mode = -1;   // 0: none, 1: the profile's vertex shaders, 2: every vertex shader
-static const char g_pr_keys[] = DM_GAME_VK_POS_ROWS;   // the profile's vertex shaders, keys joined by commas
+#define g_pr_keys DM_GAME_VK_POS_ROWS   // the profile's vertex shaders, keys joined by commas
 static void pos_rows_init(void) {
     if (g_pr_mode >= 0) return;
     const char *e = getenv("DM_VK_POS_ROWS");

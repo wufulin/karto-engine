@@ -1,4 +1,4 @@
-"""scripts/bug_report.py: only the allow-listed text files go in, the home folder is written as ~, key-like lines are dropped, the size cap holds, a missing log is a note, the exit codes."""
+"""scripts/bug_report.py: only the allow-listed text files go in, the home folder is written as ~, key-like lines are dropped, the size cap holds, a missing log is a note, the run's mods list, the exit codes."""
 import importlib.util
 import os
 import plistlib
@@ -26,11 +26,11 @@ class BugReport(unittest.TestCase):
         self.home = self.root / 'home'
         self.system = self.root / 'system/Library/Logs/DiagnosticReports'
         self.system.mkdir(parents=True)
-        (self.home / 'Library/Logs/nxnative').mkdir(parents=True)
+        (self.home / 'Library/Logs/Karto').mkdir(parents=True)
         (self.home / 'Library/Logs/DiagnosticReports').mkdir(parents=True)
-        (self.home / f'Library/Application Support/nxnative/{TID}').mkdir(parents=True)
-        (self.home / f'Library/Application Support/nxnative/{TID}/env.txt').write_text('DM_FPS_TARGET=60\n')
-        (self.home / f'Library/Logs/nxnative/{TID}.log').write_text(f'start {self.home}/Games/x\ntitle_key = {KEY}\nok\n')
+        (self.home / f'Library/Application Support/Karto/saves/{TID}').mkdir(parents=True)
+        (self.home / f'Library/Application Support/Karto/saves/{TID}/env.txt').write_text('DM_FPS_TARGET=60\n')
+        (self.home / f'Library/Logs/Karto/{TID}.log').write_text(f'start {self.home}/Games/x\ntitle_key = {KEY}\nok\n')
         self.app = self.root / 'Game.app'; (self.app / 'Contents').mkdir(parents=True)
         (self.app / 'Contents/Info.plist').write_bytes(plistlib.dumps({'DMTitleID': TID, 'CFBundleDisplayName': 'Fake Game', 'CFBundleShortVersionString': '1.2.3',
                                                                       'CFBundleExecutable': 'FakeGame', 'DMCommit': 'abc1234'}))
@@ -59,7 +59,7 @@ class BugReport(unittest.TestCase):
     def names(self, out): return set(zipfile.ZipFile(out).namelist())
 
     def test_only_allowed_files(self):
-        (self.home / f'Library/Logs/nxnative/{TID}.prev.log').write_text('prev\n')
+        (self.home / f'Library/Logs/Karto/{TID}.prev.log').write_text('prev\n')
         code, out = self.run_main(str(self.nsp))
         self.assertEqual(code, 0)
         n = self.names(out)
@@ -168,7 +168,7 @@ class BugReport(unittest.TestCase):
         self.assertEqual(br.nsp_apps(self.root / 'missing', TID), [])
 
     def test_runtime_log_provenance_for_title_id_and_nsp_folder(self):
-        log = self.home / f'Library/Logs/nxnative/{TID}.log'
+        log = self.home / f'Library/Logs/Karto/{TID}.log'
         log.write_text(f'[dm] build: commit 786715256f37+dirty, shader chain ded41f8d62ed, profile {TID}\n')
         with mock.patch.object(br, 'git_state', return_value='collector-commit'), mock.patch.object(br, 'chain_version', return_value='collector-chain'):
             code, out = self.run_main(TID)
@@ -188,7 +188,7 @@ class BugReport(unittest.TestCase):
         self.assertIn(f'## Shader chain version\nded41f8d62ed (logged by logs/mac-app/{TID}.log)', report)
         # Falls back to .prev.log only when .log is absent.
         log.unlink()
-        (self.home / f'Library/Logs/nxnative/{TID}.prev.log').write_text(f'[dm] build: commit 111122223333, shader chain 444455556666, profile {TID}\n')
+        (self.home / f'Library/Logs/Karto/{TID}.prev.log').write_text(f'[dm] build: commit 111122223333, shader chain 444455556666, profile {TID}\n')
         with mock.patch.object(br, 'git_state', return_value='collector-commit'), mock.patch.object(br, 'chain_version', return_value='collector-chain'):
             code, out = self.run_main(TID)
         self.assertEqual(code, 0)
@@ -196,8 +196,51 @@ class BugReport(unittest.TestCase):
         self.assertIn(f'## nxnative commit\n111122223333 (logged by logs/mac-app/{TID}.prev.log)', report)
         self.assertIn(f'## Shader chain version\n444455556666 (logged by logs/mac-app/{TID}.prev.log)', report)
 
+    def test_mods_of_the_last_host_start(self):
+        log = self.home / f'Library/Logs/Karto/{TID}.log'
+        log.write_text(f'[dm] build: commit aaaa, shader chain 111111111111, profile {TID}\n[dm] mods: cheat on: Old run\n'
+                       f'[dm] mods: 0 ExeFS patches baked in, 0 RomFS overlays, 0 add-on content overlays, 0 code plugins, 1 cheat on\n'
+                       f'[dm] build: commit bbbb, shader chain 222222222222, profile {TID}\n'
+                       '[dm] mods: ExeFS patch 60fps.pchtxt baked into main (fnv64 0123456789abcdef)\n'
+                       f'[dm] [RED] mods: RomFS overlay {self.home}/mods/gone/romfs is not a folder: nothing is read from it\n'
+                       '[dm] cheats: unrelated line\n[dm] mods: cheat on: Infinite health\n'
+                       '[dm] mods: 1 ExeFS patch baked in, 0 RomFS overlays, 0 add-on content overlays, 0 code plugins, 1 cheat on\n[dm] later: no mods here\n')
+        code, out = self.run_main(TID)
+        self.assertEqual(code, 0)
+        report = zipfile.ZipFile(out).read('report.md').decode()
+        block = report.split(f'Mods in the run (its "mods:" lines, logged by logs/mac-app/{TID}.log):\n```\n', 1)[1].split('\n```', 1)[0].splitlines()
+        self.assertEqual(block, ['[dm] mods: ExeFS patch 60fps.pchtxt baked into main (fnv64 0123456789abcdef)',
+                                 '[dm] [RED] mods: RomFS overlay ~/mods/gone/romfs is not a folder: nothing is read from it',
+                                 '[dm] mods: cheat on: Infinite health',
+                                 '[dm] mods: 1 ExeFS patch baked in, 0 RomFS overlays, 0 add-on content overlays, 0 code plugins, 1 cheat on'])
+        self.assertLess(report.index('## Settings and environment overrides'), report.index('Mods in the run'))
+        self.assertLess(report.index('Mods in the run'), report.index('## Logs and files included'))
+        # A host from before the list
+        log.write_text(f'[dm] build: commit cccc, shader chain 333333333333, profile {TID}\n[dm] cheats: off\n')
+        code, out = self.run_main(TID)
+        report = zipfile.ZipFile(out).read('report.md').decode()
+        self.assertIn(f'Mods in the run: not recorded by logs/mac-app/{TID}.log (a host from before its "mods:" lines, or a run that ended before them)', report)
+        # No run log at all
+        log.unlink()
+        code, out = self.run_main(TID)
+        report = zipfile.ZipFile(out).read('report.md').decode()
+        self.assertIn('Mods in the run: no run log collected', report)
+        # An iPhone log's own list, never the Mac log's
+        log.write_text(f'[dm] build: commit dddd, shader chain 444444444444, profile {TID}\n[dm] mods: cheat on: Mac only\n')
+        ios = self.root / 'log.txt'
+        ios.write_text(f'[dm] build: commit eeee, shader chain 555555555555, profile {TID}\n[dm] mods: none (no ExeFS patch baked in, no RomFS or add-on content overlay, no code plugin, no cheat on)\n')
+        code, out = self.run_main(str(self.nsp), '--ios-log', str(ios))
+        report = zipfile.ZipFile(out).read('report.md').decode()
+        self.assertIn('Mods in the run (its "mods:" lines, logged by logs/ios/log.txt):\n```\n[dm] mods: none (', report)
+        self.assertNotIn('Mac only', report.split('## Logs and files included')[0])
+        # Missing --ios-log: says no run log collected instead of naming an uncollected log
+        code, out = self.run_main(str(self.nsp), '--ios-log', str(self.root / 'missing.txt'))
+        report = zipfile.ZipFile(out).read('report.md').decode()
+        self.assertIn('Mods in the run: no run log collected', report)
+        self.assertNotIn('Mac only', report.split('## Logs and files included')[0])
+
     def test_ios_log_provenance_does_not_use_mac_sources(self):
-        (self.home / f'Library/Logs/nxnative/{TID}.log').write_text(f'[dm] build: commit mac111111111, shader chain aaaaaaaaaaaa, profile {TID}\n')
+        (self.home / f'Library/Logs/Karto/{TID}.log').write_text(f'[dm] build: commit mac111111111, shader chain aaaaaaaaaaaa, profile {TID}\n')
         self.nsp_app('Fake Game.app')
         ios = self.root / 'log.txt'
         ios.write_text(f'[dm] build: commit ios222222222, shader chain bbbbbbbbbbbb, profile {TID}\n')
@@ -256,7 +299,7 @@ class BugReport(unittest.TestCase):
             self.assertEqual(br.redact(line + '\n', '/nope')[1], 1 if bad else 0, line)
 
     def test_size_cap(self):
-        (self.home / f'Library/Logs/nxnative/{TID}.log').write_text('HEAD\n' + 'x' * 100 + '\n' * 1 + ('line\n' * 5000) + 'TAIL\n')
+        (self.home / f'Library/Logs/Karto/{TID}.log').write_text('HEAD\n' + 'x' * 100 + '\n' * 1 + ('line\n' * 5000) + 'TAIL\n')
         b, _ = br.collect(br.resolve(TID), None, home=str(self.home), file_cap=2000)
         t = b.files[f'logs/mac-app/{TID}.log']
         self.assertLess(len(t), 2500); self.assertIn('HEAD', t); self.assertIn('TAIL', t); self.assertIn('bytes cut here', t)
@@ -284,7 +327,7 @@ class BugReport(unittest.TestCase):
                     value = ' ' * 128 + KEY
                     suffix = '\n' + 'x' * (half - len(value) - len('\nTAIL\n') - 1) + '\nTAIL\n'
                     text = 'HEAD\n' + 'x' * br.FILE_CAP + '\ntitle_key =' + value + suffix
-                path = self.home / f'Library/Logs/nxnative/{TID}.log'
+                path = self.home / f'Library/Logs/Karto/{TID}.log'
                 path.write_text(text)
                 code, out = self.run_main(TID)
                 self.assertEqual(code, 0)
@@ -310,7 +353,7 @@ class BugReport(unittest.TestCase):
     def test_report_and_utf8_text_share_hard_caps(self):
         self.mocks[0].return_value = {'launcher.DM_TEST': '\u00e9' * 20000}
         for name in (f'{TID}.log', f'{TID}.prev.log'):
-            (self.home / 'Library/Logs/nxnative' / name).write_text('log\n' * 600)
+            (self.home / 'Library/Logs/Karto' / name).write_text('log\n' * 600)
         code, out = self.run_main(str(self.app))
         self.assertEqual(code, 0)
         b, report = br.collect(br.resolve(str(self.app)), home=str(self.home), total_cap=5000, file_cap=2000)
@@ -329,7 +372,7 @@ class BugReport(unittest.TestCase):
         self.assertNotIn('logs/ios/prod.keys', self.names(out))
 
     def test_missing_log_is_a_note(self):
-        (self.home / f'Library/Logs/nxnative/{TID}.log').unlink()
+        (self.home / f'Library/Logs/Karto/{TID}.log').unlink()
         code, out = self.run_main(TID)
         self.assertEqual(code, 0)
         self.assertIn('not found', zipfile.ZipFile(out).read('report.md').decode())
@@ -359,7 +402,7 @@ class BugReport(unittest.TestCase):
         t = time.time() - age_s; os.utime(p, (t, t)); return p
 
     def _set_run_log(self, name, start_age_s, end_age_s):
-        p = self.home / 'Library/Logs/nxnative' / name
+        p = self.home / 'Library/Logs/Karto' / name
         p.write_text('[RED] command buffer error: Caused GPU Hang Error\n')
         now = time.time()
         # Setting an earlier mtime also moves APFS st_birthtime back; the second call advances only mtime to the run's end.
@@ -402,8 +445,8 @@ class BugReport(unittest.TestCase):
         self.assertEqual(crash, {'crash/gpuEvent-dmhost-current.ips', 'crash/gpuEvent-dmhost-margin.ips', 'crash/gpuEvent-dmhost-prev.ips'})
         self.assertIn("1 from outside this game's last two Mac app runs left out", report)
         # No Mac app logs: fall back to last 7 days, explicitly marked as not matched
-        (self.home / f'Library/Logs/nxnative/{TID}.log').unlink()
-        (self.home / f'Library/Logs/nxnative/{TID}.prev.log').unlink()
+        (self.home / f'Library/Logs/Karto/{TID}.log').unlink()
+        (self.home / f'Library/Logs/Karto/{TID}.prev.log').unlink()
         b, report = br.collect(br.resolve(str(self.app)), home=str(self.home), system_reports=str(self.system))
         self.assertIn('crash/gpuEvent-dmhost-other.ips', b.files)
         self.assertIn('not matched to this game', report)
@@ -419,7 +462,7 @@ class BugReport(unittest.TestCase):
 
     def test_compiler_reports_of_the_host_during_its_runs(self):
         self._set_run_log(f'{TID}.log', 600, 10)
-        user_d, mine, other_app = self.home / 'Library/Logs/DiagnosticReports', f'org.nxnative.{TID.lower()}', 'org.nxnative.0100000000010000'
+        user_d, mine, other_app = self.home / 'Library/Logs/DiagnosticReports', f'app.karto.macgame.{TID.lower()}', 'app.karto.macgame.0100000000010000'
         self._put_compiler(user_d, 'MTLCompilerService-2026-11-16-174859.ips', 'dmhost', age_s=300)
         self._put_compiler(self.system, 'MTLCompilerService-2026-11-16-174900.ips', 'dmhost', age_s=200)
         self._put_compiler(user_d, 'MTLCompilerService-2026-11-16-174900.ips', 'dmhost', age_s=250)            # same name in both folders: the newer once
@@ -443,7 +486,7 @@ class BugReport(unittest.TestCase):
         b, report = br.collect(br.resolve(str(self.app)), home=str(self.home), system_reports=str(self.system))
         self.assertIn('Metal compiler crash reports: 6 more of these runs left out (the newest 5 taken)', report)
         # No Mac app log and no build: those of the last 7 days, this app's coalition matched and the others marked as not matched
-        (self.home / f'Library/Logs/nxnative/{TID}.log').unlink()
+        (self.home / f'Library/Logs/Karto/{TID}.log').unlink()
         comp, outside, more = br.compiler_reports(str(self.home), ['dmhost'], str(self.system), bundle_id=mine)
         self.assertEqual(outside, 0); self.assertEqual(len(comp), 5)
         self.assertTrue(all(not ok for _, ok in comp))

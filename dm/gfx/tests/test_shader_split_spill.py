@@ -31,7 +31,7 @@ def windows_worker(spill_dir):   # pool initializer: this worker can't send a me
         return send(self, buf)
     multiprocessing.connection.Connection._send_bytes = refuse_large
     split.scan_file, split.SPILL = fake_scan, LIMIT // 2
-    split._pool_init(None, {}, {}, spill_dir)
+    split._pool_init(None, {}, {}, (), spool_dir=spill_dir)
 
 
 def pool(spill_dir):

@@ -98,7 +98,8 @@ class SpvBind(unittest.TestCase):
             subprocess.run([bin_ / 'ld.lld.exe', '-flavor', 'link', '-dll', '-noentry', f'-out:{cls.tmp / "b.dll"}', str(cls.tmp / 'b.obj')], check=True, env=env)
             cls.lib = ctypes.CDLL(str(cls.tmp / 'b.dll'))
         else:
-            subprocess.run([bin_ / 'clang', '-shared', '-fPIC', '-O1', '-Wall', '-I', REPO / 'dm/android', src, '-o', cls.tmp / 'b.so'], check=True)
+            cc = ['xcrun', 'clang'] if sys.platform == 'darwin' else [bin_ / 'clang']
+            subprocess.run([*cc, '-shared', '-fPIC', '-O1', '-Wall', '-I', REPO / 'dm/android', src, '-o', cls.tmp / 'b.so'], check=True)
             cls.lib = ctypes.CDLL(str(cls.tmp / 'b.so'))
         cls.lib.make.restype = ctypes.c_int
         cls.lib.make.argtypes = [ctypes.POINTER(ctypes.c_uint32), ctypes.c_int, ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_uint32)]

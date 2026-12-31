@@ -13,8 +13,8 @@
 
 enum { SPV_GMPAGE_FORM = 1, SPV_GMPAGE_ROOM = 2, SPV_GMPAGE_MANY = 3 };   // why a module was left: not the translator's form; out too small; more helpers than fit
 #define SPV_GMPAGE_MAX 16   // helpers rewritten at most in one module
-enum { SPV_GMPAGE_PAGE_SHIFT = 12, SPV_GMPAGE_BITS = 18, SPV_GMPAGE_WORD = 65536 };   // gmem_table.h GMEM_PAGE_SHIFT, GMEM_PAGE_BITS, GMEM_PAGE_WORD
-enum { SPV_GMPAGE_NC = 10 };   // the constants it uses: int 20, 12, the slot mask, the map's first word, 8191, 13, 18, 0; uint 256; and none spare
+enum { SPV_GMPAGE_PAGE_SHIFT = 12, SPV_GMPAGE_BITS = 18, SPV_GMPAGE_WORD = 131084 };   // gmem_table.h GMEM_PAGE_SHIFT, GMEM_PAGE_BITS, GMEM_PAGE_WORD
+enum { SPV_GMPAGE_NC = 10 };   // the constants it uses: int 20, 12, the slot mask, the map's first word, 16383, 14, 18, 0; uint 256; and none spare
 #define SPV_GMPAGE_EXTRA(nf) (4 * SPV_GMPAGE_NC + (size_t)(nf) * 110)   // words a rewrite adds at most for nf helpers: the constants and each helper's lookup and blocks
 
 typedef struct { size_t fn, end, sl, se; uint32_t tab, acty, tabc0, wty, ity, bty, plo, phi, sel, found, sm, sr; } spv_gmpage_fn;   // sl: the search block's OpLabel; se: its
@@ -84,7 +84,7 @@ static size_t spv_gmpage(const uint32_t *w, size_t n, uint32_t *sc, uint32_t *o,
     if (!nf) return 0;
     uint32_t ity = F[0].ity;
     for (int k = 1; k < nf; k++) if (F[k].ity != ity) { *why = SPV_GMPAGE_FORM; return 0; }
-    static const uint32_t cval[SPV_GMPAGE_NC - 1] = {20, SPV_GMPAGE_PAGE_SHIFT, (1u << SPV_GMPAGE_BITS) - 1, SPV_GMPAGE_WORD, 8191, 13, SPV_GMPAGE_BITS, 0, 256};
+    static const uint32_t cval[SPV_GMPAGE_NC - 1] = {20, SPV_GMPAGE_PAGE_SHIFT, (1u << SPV_GMPAGE_BITS) - 1, SPV_GMPAGE_WORD, 16383, 14, SPV_GMPAGE_BITS, 0, 256};
     uint32_t cs[SPV_GMPAGE_NC - 1] = {0}, nb_ = bound;   // the constants: the module's own, else new (the last a uint)
     for (size_t i = 5; i < i_fn; i += w[i] >> 16) { const uint32_t *x = w + i;
         if ((x[0] & 0xffff) == 43 && (x[0] >> 16) == 4) for (int c = 0; c < SPV_GMPAGE_NC - 1; c++) if (!cs[c] && x[1] == (c == SPV_GMPAGE_NC - 2 ? uty : ity) && x[3] == cval[c]) cs[c] = x[2]; }

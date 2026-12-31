@@ -7,6 +7,16 @@ int thread_selfcounts(int type, void *buf, size_t nbytes) { (void)type; memset(b
 void dm_cheats_init(void) {}
 void dm_cheats_present(void) {}
 void dm_cheats_exit(void) {}
+int dm_cheats_found(void) { return 0; }
+int dm_cheats_ncheats(void) { return 0; }
+int dm_cheats_master(void) { return 0; }
+int dm_cheats_safe(void) { return 0; }
+const char *dm_cheat_name_at(int i) { (void)i; return NULL; }
+int dm_cheat_kind_at(int i) { (void)i; return 2; }
+int dm_cheat_on_at(int i) { (void)i; return 0; }
+void dm_sysprof_start(void) {}
+int front_fullscreen_handoff(void) { return -1; }
+int dm_net_is_open(int fd) { (void)fd; return 0; }
 // Frame capture (nvn_capture.inc, included by nvn_mtl.m): DM_NVN_CAPTURE is a Metal replay tool
 #include "nvn_obj.h"
 void nvn_cap_submit(int n, const uint64_t *handles) { (void)n; (void)handles; }

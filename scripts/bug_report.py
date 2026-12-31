@@ -32,8 +32,8 @@ SYSTEM_REPORTS = '/Library/Logs/DiagnosticReports'
 # The allow-list: the only things this script reads into the bundle. Anything else (RomFS, NSO, NSP, NCA, .metallib, .metal, shader .json, saves, pso_*, screenshots, keys)
 # is not on it, so it cannot get in by a new file type turning up.
 ALLOWED = (
-    '~/Library/Logs/nxnative/<title ID>.log and .prev.log (the Mac app\'s log)',
-    '~/Library/Application Support/nxnative/<title ID>/env.txt (the player\'s settings file)',
+    '~/Library/Logs/Karto/<title ID>.log and .prev.log (the Mac app\'s log)',
+    '~/Library/Application Support/Karto/saves/<title ID>/env.txt (the player\'s settings file)',
     'Contents/Resources/dm/env.txt of the app (settings baked in with --env-file)',
     'the app\'s saved choices: launcher.* keys and dataFolder of its preferences domain',
     '<NSP folder>/<title ID>_build/logs/*.log and *.txt (the NSP script\'s step logs; regular text files directly in logs/, nothing else under the build folder)',
@@ -50,6 +50,7 @@ KEY_LINE = re.compile(rf'(?i)key\w*[\s=:"\'\[\],]*{HEX}{{32,}}')
 KEY_LINE2 = re.compile(rf'(?i)(?:title|master|prod|common|aes|kek|rights)[\w ]*[=:]\s*"?{HEX}{{32,}}\b')   # "titlekek_source = <hex>" and the like
 SECRET_NAME = re.compile(r'(?i)(key|secret|token|password)')
 BUILD_LINE = re.compile(r'^\[dm\] build: commit ([^,\r\n]+), shader chain ([0-9a-fA-F]+)(?:, profile ([0-9a-fA-F]{16}))?\s*$', re.M)
+MODS_LINE = re.compile(r'^\[dm\] (?:\[RED\] )?mods: .*$', re.M)   # the host's start-up list of the run's mods (dm/host/hle_mods.c)
 
 
 def redact(text, home):
@@ -246,7 +247,7 @@ def run_windows(home, tid):
     so a report's name does not say which game it is of, and its time is what tells them apart"""
     out = []
     for name in (f'{tid}.log', f'{tid}.prev.log'):
-        w = _log_window(Path(home) / 'Library/Logs/nxnative' / name)
+        w = _log_window(Path(home) / 'Library/Logs/Karto' / name)
         if w: out.append(w)
     return out
 
@@ -294,7 +295,7 @@ COALITION = re.compile(r'"coalitionName"\s*:\s*"([^"]*)"')
 def compiler_reports(home, names, system=None, now=None, windows=(), bundle_id=None):
     """the reports macOS writes when its Metal compiler service crashes compiling for the host (MTLCompilerService-*.ips, from the system's folder and the user's, of the last
     CRASH_DAYS days). The service is a process of its own, so its report is named after it; the body's responsibleProc names the process it compiled for and coalitionName the
-    app that launched it. A report whose coalition is this app (bundle_id) is this game's; one of another packed app (org.nxnative.*) is not; one of the host run another way (a
+    app that launched it. A report whose coalition is this app (bundle_id) is this game's; one of another packed app (app.karto.macgame.*) is not; one of the host run another way (a
     terminal's coalition) counts when written during one of windows, or with no windows at all, of the last CRASH_DAYS days, not matched.
     Returns ([(path, matched)] the newest COMPILER_MAX, how many the windows left out, how many past the cap)"""
     now = datetime.datetime.now().timestamp() if now is None else now
@@ -317,7 +318,7 @@ def compiler_reports(home, names, system=None, now=None, windows=(), bundle_id=N
             m, c = RESPONSIBLE.search(head), COALITION.search(head)
             if not m or m.group(1) not in want: continue   # another process's compile (Xcode, a browser)
             coal = c.group(1).lower() if c else ''
-            if coal.startswith('org.nxnative.') and coal != mine: continue   # another packed game's host
+            if coal.startswith('app.karto.macgame.') and coal != mine: continue   # another packed game's host
             prev = by_name.get(p.name)
             if prev is None or st.st_mtime > prev[0]: by_name[p.name] = (st.st_mtime, p, bool(mine) and coal == mine)
     items = list(by_name.values())
@@ -335,6 +336,14 @@ def log_provenance(text):
     c = matches[-1].group(1).strip()
     commit = None if not c or c.lower() in ('not recorded', 'unknown') else c
     return commit, matches[-1].group(2)
+
+
+def log_mods(text):
+    """The "mods:" lines of the last host start in a collected log (after its "build:" line), or None when that start logged none (a host from before the list)"""
+    if not text: return None
+    starts = list(BUILD_LINE.finditer(text))
+    lines = [m.group(0).rstrip() for m in MODS_LINE.finditer(text, starts[-1].end() if starts else 0)]
+    return lines or None
 
 
 def info_plist(app, b):
@@ -361,17 +370,17 @@ def collect(target, ios_log=None, home=None, total_cap=TOTAL_CAP, file_cap=FILE_
     stamped = app if app else (beside[0] if beside and len(beside) == 1 and not ios_log else None)
     plist = info_plist(app, b) if app else {}
     stamps = info_plist(stamped, b) if stamped and stamped != app else plist
-    bundle_id = plist.get('CFBundleIdentifier') or f'org.nxnative.{tid.lower()}'
+    bundle_id = plist.get('CFBundleIdentifier') or f'app.karto.macgame.{tid.lower()}'
     pname, builds = profile_info(tid, build)
     name = plist.get('CFBundleDisplayName') or plist.get('CFBundleName') or pname or 'unknown'
     version = plist.get('CFBundleShortVersionString') or plist.get('CFBundleVersion')
     vtxt = version or (', '.join(f'{dv} ({v})' for v, dv in builds) + ' (the profile\'s builds; the one you packed is not recorded)' if builds else 'unknown')
 
     # logs
-    lg = Path(home) / 'Library/Logs/nxnative'
+    lg = Path(home) / 'Library/Logs/Karto'
     b.add_file(f'logs/mac-app/{tid}.log', lg / f'{tid}.log', 'Mac app log')
     b.add_file(f'logs/mac-app/{tid}.prev.log', lg / f'{tid}.prev.log', 'Mac app previous log')
-    env = Path(home) / 'Library/Application Support/nxnative' / tid / 'env.txt'
+    env = Path(home) / 'Library/Application Support/Karto/saves' / tid / 'env.txt'
     env_text = read_text(env) if env.exists() else None
     bundled_env = read_text(app / 'Contents/Resources/dm/env.txt') if app else None
     ios_arc = 'logs/ios/' + (Path(ios_log).name or 'log.txt') if ios_log else None
@@ -404,7 +413,9 @@ def collect(target, ios_log=None, home=None, total_cap=TOTAL_CAP, file_cap=FILE_
     pl = [f'{k} = {v}' for k, v in prefs.items()]
     dm_env = [f'{k}={v}' for k, v in sorted(os.environ.items()) if k.startswith('DM_') and not SECRET_NAME.search(k)]
     log_arc = ios_arc if ios_arc else (f'logs/mac-app/{tid}.log' if f'logs/mac-app/{tid}.log' in b.files else f'logs/mac-app/{tid}.prev.log' if f'logs/mac-app/{tid}.prev.log' in b.files else None)
-    log_commit, log_chain = (None, None) if app else log_provenance(b.files.get(log_arc) if log_arc else None)
+    log_text = b.files.get(log_arc) if log_arc else None
+    log_commit, log_chain = (None, None) if app else log_provenance(log_text)
+    mods = log_mods(log_text)
     has_log_stamp = bool(log_commit or log_chain)
     bdirs = shader_dirs(stamped, build)
     source = 'iPhone log' if ios_arc and not app else 'app' if stamped else 'build' if build else 'target'
@@ -423,6 +434,8 @@ def collect(target, ios_log=None, home=None, total_cap=TOTAL_CAP, file_cap=FILE_
     dev = device()
 
     def block(lines): return '```\n' + '\n'.join(lines) + '\n```' if lines else 'none'
+    mods_text = ([f'Mods in the run (its "mods:" lines, logged by {log_arc}):', block(mods)] if mods else
+                 [f'Mods in the run: not recorded by {log_arc} (a host from before its "mods:" lines, or a run that ended before them)' if log_text is not None else 'Mods in the run: no run log collected'])
     kind = 'Mac app (--platform mac-app)' if app else None
     r = ['# nxnative bug report data', '',
          f'Made by scripts/bug_report.py on {datetime.date.today().isoformat()}. Paste the sections into the bug form; attach this file.', '',
@@ -433,7 +446,7 @@ def collect(target, ios_log=None, home=None, total_cap=TOTAL_CAP, file_cap=FILE_
          '## Device and OS'] + [f'{k}: {v}' for k, v in dev.items()] + ['', '## Settings and environment overrides',
          'Player env.txt (Application Support):', block(env_text.splitlines() if env_text else []),
          'Bundled env.txt (Contents/Resources/dm/env.txt):', block(bundled_env.splitlines() if bundled_env else []),
-         'Saved choices:', block(pl), 'DM_* in the terminal this script ran in:', block(dm_env), '',
+         'Saved choices:', block(pl), 'DM_* in the terminal this script ran in:', block(dm_env)] + mods_text + ['',
          '## Logs and files included'] + [f'- {n}' for n in b.notes] + ['', 'Nothing here contains game files or keys.', '']
     text = '\n'.join(r)
     # env.txt and report.md go through the same redaction as the files

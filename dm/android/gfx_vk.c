@@ -2320,7 +2320,7 @@ static void bc_decode(int conv, const uint8_t *src, size_t src_pitch, uint32_t w
 // ---------------- Textures ----------------
 typedef struct {
     uint64_t serial; VkImage img; VkDeviceMemory mem; VkFormat fmt, nvfmt; VkImageAspectFlags aspect; int conv, px;
-    const void *pool; const uint8_t *store; nvn_texdesc desc;   // what it was made from: a serial met again with other storage or another description is made anew
+    const void *pool; const uint8_t *store; uint64_t store_bytes; nvn_texdesc desc;   // what it was made from: a serial met again with other storage or another description is made anew
     uint32_t w, h, d, layers, levels; VkImageType type; VkSampleCountFlagBits samples;
     int pkg; uint64_t stamp, seen; const void *span; uint8_t *edge[2]; uint32_t edge_n[2];
     uint64_t rt_last; uint32_t rt_runs;   // the last present (+1) that drew into it as a pass's target, and in how many presents in a row up to it (gfx_vk_draw.inc rt_note)
@@ -2451,7 +2451,7 @@ static vtex *vt_create(const tex_t *t) {
     if (!(ff & VK_FORMAT_FEATURE_TRANSFER_DST_BIT) && !(ff & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)) { RED_ONCE(14, "format %d not usable as an image on this GPU (NVN format %#x)", f, t->d.format); return NULL; }
     if (rows && (!(ff & VK_FORMAT_FEATURE_TRANSFER_DST_BIT) || !(ff & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT))) { RED_ONCE(197, "buffer texture format %d (NVN %#x) can't be filled and sampled as an image here: its rows read 0", f, t->d.format); return NULL; }
     vtex *v = calloc(1, sizeof *v); if (!v) return NULL;
-    v->serial = t->serial; v->pool = t->pool; v->store = t->mem; v->desc = t->d; v->fmt = f; v->nvfmt = nf; v->conv = conv; v->px = px; v->aspect = aspect_of(f);
+    v->serial = t->serial; v->pool = t->pool; v->store = t->mem; v->store_bytes = t->L.size; v->desc = t->d; v->fmt = f; v->nvfmt = nf; v->conv = conv; v->px = px; v->aspect = aspect_of(f);
     v->rbx = (uint8_t)rb16_shift(m, swz);   // the swizzle's red / blue exchange: in the bits, so what the GPU draws into the image reads as what it uploads
     if (v->rbx && t->d.format >= 0x39 && t->d.format <= 0x3C) {   // once per format: which games take the exchange (a release sweep greps for it)
         static _Atomic uint32_t told; uint32_t bit = 1u << (t->d.format - 0x39); static const char *const nm[4] = {"RGBA4", "RGB5", "RGB5A1", "RGB565"};
@@ -2904,23 +2904,26 @@ static vtex *vt_get_w(const tex_t *ct) {
     return v;
 }
 // A memory pool's Finalize (mtl_alias_drop_pool): the textures made on its storage go, as nvn_mtl.m evicts its shared textures; their serials may be met again on other storage
-void vt_drop_pool(const void *pool) {
+static void vt_drop_range(const void *pool, uintptr_t lo, uintptr_t hi) {
     void vkb_frame_forget(uint64_t serial);
     pthread_mutex_lock(&g_bk);
     for (uint32_t i = 0; i < g_tex.cap; i++) {   // the objects' references, then the sharing table's entries
         vtex *v = g_tex.vals[i];
         if (!v || v->pool != pool) continue;
+        if (hi && ((uintptr_t)v->store >= hi || (uintptr_t)v->store + v->store_bytes <= lo)) continue;
         uint64_t k; memcpy(&k, g_tex.keys + (size_t)i * g_tex.klen, 8); nvn_hm_del(&g_tex, &k); g_vt_gen++; vt_unref(v);
         i = (uint32_t)-1;   // the table may have moved entries on delete: scan again
     }
     for (uint32_t i = 0; i < g_share.cap; i++) {
         vtex *v = g_share.vals[i];
         if (!v || v->pool != pool) continue;
+        if (hi && ((uintptr_t)v->store >= hi || (uintptr_t)v->store + v->store_bytes <= lo)) continue;
         share_key k; memcpy(&k, g_share.keys + (size_t)i * g_share.klen, sizeof k); nvn_hm_del(&g_share, &k); v->shared = 0; if (v->refs <= 0) vt_destroy(v);
         i = (uint32_t)-1;
     }
     pthread_mutex_unlock(&g_bk);
 }
+void vt_drop_pool(const void *pool) { vt_drop_range(pool, 0, 0); }
 #include "gfx_vk_evict.inc"   // images no draw has used for a while, evicted when their content is still in guest memory (vt_evict)
 void mtl_tex_init(const tex_t *t) { (void)t; }
 static void tex_drop(uint64_t serial) {   // g_bk held
@@ -3763,7 +3766,7 @@ int mtl_pso_prebuild_tool(void) { return 0; }
 void mtl_pkg_stats(uint64_t *uploads, uint64_t *reuploads) { *uploads = g_pkg_uploads; *reuploads = g_pkg_reuploads; }
 uint64_t mtl_pkg_edge_skips(void) { return g_pkg_edge_skips; }
 uint64_t mtl_pkg_copy_absorbs(void) { return 0; }   // Metal's packaged-texture copies taken as written (nvn_mtl.m pkg_copy_absorb): none here
-uint64_t mtl_pkg_miss(void) { return 0; }
+int mtl_pkg_miss(uint64_t *missed) { (void)missed; return 0; }
 uint64_t mtl_upload_bytes(void) { return g_up_bytes; }
 void mtl_vbuf_stats(uint64_t *a, uint64_t *b, uint64_t *c, uint64_t *d, uint64_t *e, uint64_t *f) { *a = *b = *c = *d = *e = *f = 0; }
 void mtl_stats(uint64_t *passes, uint64_t *draws) { *passes = g_passes; *draws = g_draws; }
@@ -4118,3 +4121,54 @@ void mtl_warm_stop(void) {}
 void dm_gfx_restop(void) {}   // DM_CTL restop: Metal's residency set
 void *objc_autoreleasePoolPush(void) { return NULL; }   // nvn_queue.inc brackets its Metal work with autorelease pools
 void objc_autoreleasePoolPop(void *pool) { (void)pool; }
+
+#include "replay_shared.inc"
+int mtl_pool_span(uint64_t addr, uint64_t *lo, uint64_t *hi) {
+    const uint8_t *a, *b;
+    if (!mtl_pool_bounds(addr, &a, &b)) return 0;
+    *lo = (uintptr_t)a; *hi = (uintptr_t)b;
+    return 1;
+}
+void mtl_pool_unaddress(const void *mem, uint64_t size) {
+    uintptr_t lo = (uintptr_t)mem, hi = lo + size;
+    pthread_mutex_lock(&g_gm_pl);
+    for (int i = g_ngma - 1; i >= 0; i--) {
+        if (lo < g_gm_addr[i][1] && g_gm_addr[i][0] < hi) {
+            g_ngma--;
+            g_gm_addr[i][0] = g_gm_addr[g_ngma][0];
+            g_gm_addr[i][1] = g_gm_addr[g_ngma][1];
+        }
+    }
+    pthread_mutex_unlock(&g_gm_pl);
+}
+void mtl_alias_drop_range(const void *pool, const void *base, uint64_t off, uint64_t size) {
+    // Unrelated render targets in the same pool may only exist on the GPU.
+    uintptr_t lo = (uintptr_t)base + off;
+    if (base && size) vt_drop_range(pool, lo, lo + size);
+    else if (!base && size) mtl_alias_drop_pool(pool);
+}
+uint64_t mtl_active_fence(void) { return mtl_last_fence() + (t_bk_sub != 0); }
+int mtl_gpu_write_pending_range(uint64_t lo, uint64_t len) {
+    BK_LOCK();
+    int hit = wr_pending(lo, lo + len);
+    BK_UNLOCK();
+    return hit;
+}
+uint64_t mtl_gpu_write_fence_since(uint64_t lo, uint64_t len, uint64_t since) {
+    // A submission may span several chunks. Only its final chunk signals a fence.
+    if (!wr_pending(lo, lo + len)) return 0;
+    if (t_bk_sub) return UINT64_MAX;
+    uint64_t f = mtl_last_fence();
+    return f > since ? f : 0;
+}
+void mtl_gpu_write_wait_fence(uint64_t fence) {
+    if (fence == UINT64_MAX) submit_wait();
+    else while (!mtl_wait(fence, 1000000000ull)) {}
+}
+void mtl_gpu_write_wait_tex(const tex_t *t) {
+    uintptr_t lo = (uintptr_t)t->mem;
+    rd_rng r = {lo, lo + t->L.size};
+    BK_LOCK();
+    ranges_view(&r, 1);
+    BK_UNLOCK();
+}
