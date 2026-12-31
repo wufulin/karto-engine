@@ -249,7 +249,7 @@ HLE_FORCE("_ZN2nn5swkbd14InlineKeyboard4CalcEv", "inline keyboard per-frame upda
     pthread_mutex_lock(&g_ikb_mu); if (g_ikb[i].kb == kb) g_ikb[i].state = 1; pthread_mutex_unlock(&g_ikb_mu);   // the keyboard closes once the text is decided or cancelled
 #ifdef DM_X64
     if (r <= 0) { if (fn) dm_x64_call0((const void *)fn); return 1; }
-    static ikb_str_arg a; memset(&a, 0, sizeof a);
+    memset(&a, 0, sizeof a);
     size_t n = swkbd_u8_to_u16(text, max > 0 ? (size_t)max : 500, a.str, 502);
     a.length = (int32_t)n; a.cursor = (int32_t)n;
     if (changed) dm_x64_call1((const void *)changed, (uint64_t)(uintptr_t)&a);

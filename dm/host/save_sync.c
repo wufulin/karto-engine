@@ -10,6 +10,17 @@
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
+#ifdef DM_WINDOWS_X64
+#define SS_MTIME_SEC(s) ((s).st_mtime)
+#define SS_MTIME_NSEC(s) 0
+#define LOCK_EX 2
+#define LOCK_NB 4
+int dm_win_lock_exclusive(int fd, int nonblocking);
+#define flock(fd, flags) dm_win_lock_exclusive(fd, (flags) & LOCK_NB)
+#else
+#define SS_MTIME_SEC(s) ((s).st_mtimespec.tv_sec)
+#define SS_MTIME_NSEC(s) ((s).st_mtimespec.tv_nsec)
+#endif
 #include <fcntl.h>
 #include <limits.h>
 #include <pthread.h>
@@ -104,7 +115,7 @@ static int read_size_record(const char *path, char *canon, size_t cap, size_t *o
     int w = snprintf(canon, cap, "%lld %lld\n", (long long)s, (long long)j);
     if (w <= 0 || (size_t)w >= cap) { errno = EINVAL; return -1; }
     *out_len = (size_t)w;
-    *mt = st.st_mtimespec.tv_sec;
+    *mt = SS_MTIME_SEC(st);
     return 1;
 }
 
@@ -206,11 +217,7 @@ static int pack_entry(packer *k, const char *abs, const char *rel, const struct 
     size_t pl = strlen(rel); int file = S_ISREG(st->st_mode);
     if (pl > UINT16_MAX) { errno = ENAMETOOLONG; return -1; }
     uint8_t h[ENT] = {(uint8_t)(file ? 2 : 1)}; uint16_t pl16 = (uint16_t)pl, gl16 = (uint16_t)gl;
-#ifdef _WIN32
-    uint64_t size = file ? (uint64_t)st->st_size : 0; int64_t mt = (int64_t)st->st_mtime;
-#else
-    uint64_t size = file ? (uint64_t)st->st_size : 0; int64_t mt = st->st_mtimespec.tv_sec;
-#endif
+    uint64_t size = file ? (uint64_t)st->st_size : 0; int64_t mt = SS_MTIME_SEC(*st);
     memcpy(h + 2, &pl16, 2); memcpy(h + 4, &gl16, 2); memcpy(h + 8, &size, 8); memcpy(h + 16, &mt, 8);
     CC_SHA256_Update(&k->sha, h, 16); CC_SHA256_Update(&k->sha, rel, (CC_LONG)pl); CC_SHA256_Update(&k->sha, guest, (CC_LONG)gl);
     if (k->out && (fwrite(h, 1, ENT, k->out) != ENT || fwrite(rel, 1, pl, k->out) != pl || fwrite(guest, 1, (size_t)gl, k->out) != (size_t)gl)) return -1;
@@ -1276,8 +1283,7 @@ void save_store_release(uint64_t token) { (void)token; }
 void save_store_release_all(void) {}
 #else
 typedef struct {
-    dev_t dev;
-    ino_t ino;
+    uint64_t dev, ino;
     int fd;
     int persistent;
     int temp_refs;
@@ -1318,9 +1324,15 @@ static int store_lock_acquire_impl(const char *base, int persistent, uint64_t *t
     struct stat st;
     if (fstat(fd, &st)) { int e = errno; close(fd); errno = e; return SS_LOCK_ERR; }
     if (!S_ISREG(st.st_mode)) { close(fd); errno = EINVAL; return SS_LOCK_ERR; }
+    uint64_t device = st.st_dev, inode = st.st_ino;
+#ifdef DM_WINDOWS_X64
+    // The MinGW CRT reports zero st_ino even for distinct lock files.
+    int dm_win_file_id(int, uint64_t *, uint64_t *);
+    if (dm_win_file_id(fd, &device, &inode)) { close(fd); errno = EIO; return SS_LOCK_ERR; }
+#endif
     pthread_mutex_lock(&g_store_lock_mu);
     for (size_t i = 0; i < g_store_lock_n; i++) {
-        if (g_store_locks[i].dev == st.st_dev && g_store_locks[i].ino == st.st_ino) {
+        if (g_store_locks[i].dev == device && g_store_locks[i].ino == inode) {
             close(fd);
             if (persistent) g_store_locks[i].persistent = 1;
             else {
@@ -1353,8 +1365,8 @@ static int store_lock_acquire_impl(const char *base, int persistent, uint64_t *t
     }
     uint64_t id = ++g_store_lock_next_id;
     g_store_locks[g_store_lock_n++] = (store_lock_t){
-        .dev = st.st_dev,
-        .ino = st.st_ino,
+        .dev = device,
+        .ino = inode,
         .fd = fd,
         .persistent = persistent,
         .temp_refs = persistent ? 0 : 1,
@@ -1754,7 +1766,7 @@ int ss_fetch_copy(const char *cloud, const char *local, ss_cloud_id *id) {
     int out = open(local, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (out < 0) { int e = errno; close(in); errno = e; return -1; }
     int r = copy_fd(in, out), err = r ? errno : 0;
-    if (!r && id && (fstat(in, &st2) || st2.st_size != st.st_size || st2.st_mtimespec.tv_sec != st.st_mtimespec.tv_sec || st2.st_mtimespec.tv_nsec != st.st_mtimespec.tv_nsec)) {
+    if (!r && id && (fstat(in, &st2) || st2.st_size != st.st_size || SS_MTIME_SEC(st2) != SS_MTIME_SEC(st) || SS_MTIME_NSEC(st2) != SS_MTIME_NSEC(st))) {
         r = -1; err = EAGAIN;
     }
     close(in);
@@ -1764,7 +1776,7 @@ int ss_fetch_copy(const char *cloud, const char *local, ss_cloud_id *id) {
         id->present = 1;
         id->dev = (uint64_t)st.st_dev; id->ino = (uint64_t)st.st_ino;
         id->size = (int64_t)st.st_size;
-        id->mtime_sec = (int64_t)st.st_mtimespec.tv_sec; id->mtime_nsec = (int64_t)st.st_mtimespec.tv_nsec;
+        id->mtime_sec = (int64_t)SS_MTIME_SEC(st); id->mtime_nsec = (int64_t)SS_MTIME_NSEC(st);
     }
     return 1;
 }
@@ -1791,7 +1803,15 @@ int ss_store_conditional(const char *local, const char *cloud, const ss_cloud_id
     if (close(out) && !r) { r = -1; err = errno; }
     if (r) { unlink(part); errno = err; return SS_STORE_ERR; }
 #if !TARGET_OS_IPHONE
+#ifdef DM_WINDOWS_X64
+    char lockfile[PATH_MAX];
+    if (snprintf(lockfile, sizeof lockfile, "%s/.sync.lock", dir) >= (int)sizeof lockfile) {
+        unlink(part); errno = ENAMETOOLONG; return SS_STORE_ERR;
+    }
+    int dirfd = open(lockfile, O_RDWR | O_CREAT, 0600);
+#else
     int dirfd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+#endif
     if (dirfd < 0) { err = errno; unlink(part); errno = err; return SS_STORE_ERR; }
     while (flock(dirfd, LOCK_EX) < 0) {
         if (errno == EINTR) continue;
@@ -1810,8 +1830,8 @@ int ss_store_conditional(const char *local, const char *cloud, const ss_cloud_id
             if (errno == ENOENT) res = SS_STORE_STALE;
             else err = errno;
         } else if (!S_ISREG(cur.st_mode) || (uint64_t)cur.st_dev != expected->dev || (uint64_t)cur.st_ino != expected->ino ||
-                   (int64_t)cur.st_size != expected->size || (int64_t)cur.st_mtimespec.tv_sec != expected->mtime_sec ||
-                   (int64_t)cur.st_mtimespec.tv_nsec != expected->mtime_nsec) {
+                   (int64_t)cur.st_size != expected->size || (int64_t)SS_MTIME_SEC(cur) != expected->mtime_sec ||
+                   (int64_t)SS_MTIME_NSEC(cur) != expected->mtime_nsec) {
             res = SS_STORE_STALE;
         } else if (!rename(part, cloud)) res = SS_STORE_OK;
         else err = errno;

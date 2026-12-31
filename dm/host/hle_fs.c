@@ -915,7 +915,15 @@ static int cache_list_scan(uint16_t **out) {
         const char *s = e->d_name + pl; char *end; struct stat st;
         if (strncmp(e->d_name, prefix, pl) || *s < '0' || *s > '9' || (*s == '0' && s[1])) continue;
         unsigned long i = strtoul(s, &end, 10);
-        if (*end || i > 0xFFFF || fstatat(dirfd(d), e->d_name, &st, 0) || !S_ISDIR(st.st_mode)) continue;
+        if (*end || i > 0xFFFF) continue;
+#ifdef DM_WINDOWS_X64
+        char child[PATH_MAX];
+        int len = snprintf(child, sizeof child, "%s/%s", dir, e->d_name);
+        if (len < 0 || len >= (int)sizeof child || stat(child, &st)) continue;
+#else
+        if (fstatat(dirfd(d), e->d_name, &st, 0)) continue;
+#endif
+        if (!S_ISDIR(st.st_mode)) continue;
         if (n == cap) { uint16_t *v = realloc(*out, (size_t)(cap = cap ? cap * 2 : 16) * sizeof **out); if (!v) break; *out = v; }
         (*out)[n++] = (uint16_t)i;
     }
@@ -1705,7 +1713,9 @@ static void vf_stats(int *ncache, int *nneg, int *nopen, int *nmod_fds) {
 // Deterministic, deduplicated list of overlay directories searched for ARH1 archive members:
 // the mount's own overlay first, then DM_ROMFS_OVERLAY, then DM_AOC_OVERLAY_<index> sorted numerically by index.
 // Trailing slashes are stripped so fts_open paths always yield a clean "/..." relative member path.
+#ifndef _WIN32
 extern char **environ;
+#endif
 typedef struct { char **dirs; size_t n, cap; uint64_t hash; } vf_root_list;
 typedef struct { long idx; const char *val; } vf_aoc_env;
 static int vf_aoc_env_cmp(const void *a, const void *b) {

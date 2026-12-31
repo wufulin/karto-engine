@@ -136,7 +136,9 @@ __attribute__((weak, naked, visibility("hidden"))) void dm_bigstack_enter_n(void
 // The game's call site inside a HLE_FORCE implementation: pass __builtin_return_address(0), which after a stack switch is the entry's own (hle_bigstack.c). The weak one is for the
 // same programs as above
 void *dm_bigstack_caller(void *ra);
+#ifndef DM_WINDOWS_X64
 __attribute__((weak, visibility("hidden"))) void *dm_bigstack_caller(void *ra) { return ra; }
+#endif
 
 // Host service sessions (hle_sf.c): a request on a session the host serves, as its service sees it, and the answer it fills in. The input is the raw CMIF data after the "SFCI"
 // header; the buffers are the client's A (send), B (receive) and X (pointer) descriptors, read and written in place (one address space); the output is the raw data after "SFCO",

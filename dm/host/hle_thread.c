@@ -2119,8 +2119,12 @@ void hle_destroy_system_event(void *ev) {   // Must be called on a guest thread 
     if (!pthread_getspecific(g_keythr)) die("hle_destroy_system_event must be called on a guest thread");
     void (*destroy)(void *) = guest_sym("_ZN2nn2os18DestroySystemEventEPNS0_15SystemEventTypeE");
     if (!destroy) die("nn::os::DestroySystemEvent missing");
+#ifdef DM_X64
+    dm_x64_call1((const void *)destroy, (uintptr_t)ev);
+#else
     if (g_is_arm32) arm32_call((uint32_t)((uintptr_t)destroy - (uintptr_t)g_guest32_base), (uint32_t)((uintptr_t)ev - (uintptr_t)g_guest32_base), 0, 0, 0);
     else destroy(ev);
+#endif
 }
 uint32_t hle_dup_readable_handle(uint32_t h) {   // A second read end of the same kernel event, as a service's handle copied to its client: each end closes on its own (refs); 0 if h is no read end
     g_lock();

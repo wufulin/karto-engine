@@ -1,0 +1,9 @@
+# Windows x64 host
+
+The Windows packer in scripts/build_windows_x64_from_nsp.py passes source, shared output directory and module name to dm/tools/patch_nso.py. DM_GAME identifies the title and DM_TARGET selects x64. Each module contributes a patched binary and a fixup table. The cache key includes the title and is published after all outputs exist. See dm/tools/tests/test_windows_rewrite.py.
+
+At runtime, the x64 host calls guest allocators and NVN memory callbacks through the JIT (dm/host/hle_stack_alloc.c, dm/host/hle_oe.c, dm/gfx/nvn/hle_nvn.c). A native call to a guest address can crash before the first playable frame. The Windows build omits the POSIX local wireless implementation and reports the service unavailable through dm/host/hle_offline.c.
+
+The Win32 adapter in dm/windows_x64/plat_windows.c provides file identity and exclusive locks for dm/host/save_sync.c. Independent DM_SAVE directories must retain independent lock identities. Windows CRT timestamps have second precision. Cloud conflict handling and concurrent clients require separate validation. The archive traversal subset in dm/windows_x64/compat/fts.h skips dot entries and nested reparse points. Shader trailer reads in dm/gfx/msl_mount.h need a writable temporary directory.
+
+On NVIDIA GeForce RTX 4060 Laptop GPU with driver 555.97 on Windows, dm/android/gfx_vk.c defaults external host memory import off after device loss during Sword startup. DM_VK_EXT_HOST_MEM=1 explicitly opts back in. Graphics pipeline library selection is independent. A second NVN queue can still share replay state. Short offscreen sessions cannot establish long-term rendering stability.

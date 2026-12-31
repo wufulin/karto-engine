@@ -135,7 +135,10 @@ static int album_write_png(const char *path, const uint8_t *rgba, size_t w, size
 }
 
 static Result album_errno_result(int err) {
-    return (err == ENOSPC || err == EDQUOT) ? ALBUM_RES_FULL : ALBUM_RES_UNKNOWN;
+#ifdef EDQUOT
+    if (err == EDQUOT) return ALBUM_RES_FULL;
+#endif
+    return err == ENOSPC ? ALBUM_RES_FULL : ALBUM_RES_UNKNOWN;
 }
 
 static int album_publish_unique(const char *tmp, const char *dir, const char *stamp, char *final_path, size_t cap) {
