@@ -20,7 +20,7 @@ static int kind;
 static void *work(void *arg) {
     thr_t *t = arg; pthread_setspecific(g_keythr, t);
     uint64_t r[32] = {0}; uint32_t h = ev[0][1];
-    if (kind == K_START) { pthread_mutex_lock(&G); ready = 1; thr_await_start(t); pthread_mutex_unlock(&G); }
+    if (kind == K_START) { g_lock(); ready = 1; int run = thr_await_start(t); assert(run && t->entered); g_unlock(); }
     else if (kind == K_MUTEX) { r[0] = main_handle; r[1] = (uint64_t)&mutex_word; r[2] = t->handle; svc_thread(0x1A, r); }
     else if (kind == K_COND) { atomic_store(&mutex_word, t->handle); r[0] = (uint64_t)&mutex_word; r[1] = (uint64_t)&cond_key; r[2] = t->handle; r[3] = (uint64_t)-1; svc_thread(0x1C, r); }
     else if (kind == K_ADDR) { r[0] = (uint64_t)&addr_word; r[1] = 2; r[2] = 0; r[3] = (uint64_t)-1; svc_thread(0x34, r); }
@@ -102,7 +102,13 @@ int main(void) {
     setenv("DM_PREEMPT", "0", 1);
     setenv("DM_YIELD_BACKOFF", "0", 1);
     main_handle = svc_thread_main_init();
-    int ok = 1;
+    // Closing before the start must not enter guest code. An already accepted start wins.
+    thr_t closed = {0}; closed.closed = 1;
+    g_lock();
+    int ok = !thr_await_start(&closed) && !closed.entered;
+    closed.started = 1;
+    ok &= thr_await_start(&closed) && closed.entered;
+    g_unlock();
     for (int k = K_START; k <= K_EVENT; k++) for (int how = G_SLEEP; how <= G_SHORT; how++) if (how != G_NEVER) ok &= defer_case(k, how, V_RULE);
     ok &= defer_case(K_EVENT, G_NEVER, V_RULE);
     ok &= defer_case(K_START, G_NEVER, V_RULE);
