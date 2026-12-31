@@ -1,5 +1,8 @@
 """A subprocess in a process group of its own, which the caller owns with every process it starts (the NSP script's run and rewrite, regress.py's run_heavy and modules_for).
 
+Windows packing reads the tool's pipe directly and waits for the child. Cancellation ends its tree with taskkill /T, as in the Android desktop app.
+The process group, pause and post-exit membership checks below are POSIX-specific.
+
 The caller's interrupt does not reach that group by itself: Spyder's interrupt goes to its kernel alone, a front end's SIGTERM to the script alone, and a terminal's Ctrl-C to
 the terminal's foreground group, which this group is not in (a session of its own: no signal from the terminal reaches it, and a member that reads the terminal fails at once
 instead of stopping on SIGTTIN). So the group is stopped here:
@@ -51,7 +54,7 @@ class Group:
     def __init__(self, cmd, grace=None, drain=None, **popen):   # grace, drain: GRACE and DRAIN when None
         self.grace, self.drain = GRACE if grace is None else grace, DRAIN if drain is None else drain
         self.paused, self.stragglers, self.done = False, [], False
-        self.p = subprocess.Popen([str(c) for c in cmd], start_new_session=True, **popen)
+        self.p = subprocess.Popen([str(c) for c in cmd], start_new_session=sys.platform != 'win32', **popen)
         self.pgid = self.p.pid
 
     def __enter__(self): return self
@@ -89,7 +92,7 @@ class Group:
     def finish(self):
         """After the direct child's exit (waits for it): drain seconds for the other members to go, then stop() those left, listed in stragglers. → the child's exit status"""
         self.p.wait(); self.done = True
-        if not self._gone(self.drain):
+        if sys.platform != 'win32' and not self._gone(self.drain):
             self.stragglers += members(self.pgid); self.stop()
         return self.p.returncode
 
@@ -99,6 +102,10 @@ class Group:
         The direct child's exit is seen whether or not output comes; finish() then waits for the rest of the group"""
         out = self.p.stdout
         assert out is not None, 'lines() reads a group started with stdout=PIPE'
+        if sys.platform == 'win32':   # select() accepts sockets only on Windows
+            with io.TextIOWrapper(out, errors='replace') as stream:
+                yield from stream
+            return
         fd = out.fileno()
         dec = io.IncrementalNewlineDecoder(codecs.getincrementaldecoder(locale.getpreferredencoding(False))(errors='replace'), translate=True)
         sel, buf, end, stopped = selectors.DefaultSelector(), '', None, False
@@ -128,8 +135,19 @@ def stop_all(groups, sig=signal.SIGTERM):
     direct child is reaped and no member is left, or REAP seconds after the SIGKILL (a member stuck in the kernel). Re-raises the last interrupt (or SIGTERM, exit) that came while waiting"""
     groups = list(groups)
     if not groups: return
-    late = None
     for g in groups: g.done = True
+    if sys.platform == 'win32':
+        for g in groups:
+            if g.p.poll() is not None: continue
+            try:
+                subprocess.run(['taskkill', '/T', '/F', '/PID', str(g.p.pid)], capture_output=True,
+                               creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0), timeout=GRACE)
+            except (OSError, subprocess.TimeoutExpired) as e:
+                print(f'taskkill failed for build tool {g.p.pid}: {e}', file=sys.stderr)
+            if g.p.poll() is None: g.p.kill()   # use the child handle if the tree could not be stopped
+            g.p.wait()
+        return
+    late = None
     def still_alive(pool):
         out = []
         for g in pool:

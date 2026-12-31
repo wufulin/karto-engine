@@ -138,7 +138,8 @@ class Json(unittest.TestCase):
 class Windows(unittest.TestCase):
     def test_loads_where_python_has_no_fcntl(self):   # Windows: build_ipa_from_nsp.py loads tree_tar.py, which imports fcntl; dm/android/tools/compat's stand-in is found
         code = '\n'.join([
-            'import importlib.machinery, importlib.util, sys',
+            'import importlib.machinery, importlib.util, signal, sys',
+            "if hasattr(signal, 'SIGHUP'): del signal.SIGHUP",
             'class NoFcntl:   # the platform has no fcntl, as on Windows: only a stand-in on the path is found',
             '    def find_spec(self, name, path=None, target=None):',
             "        if name != 'fcntl': return None",
@@ -148,6 +149,7 @@ class Windows(unittest.TestCase):
             "sys.modules.pop('fcntl', None); sys.meta_path.insert(0, NoFcntl())",
             f"spec = importlib.util.spec_from_file_location('build_android_from_nsp', {str(SCRIPT)!r})",
             'ba = importlib.util.module_from_spec(spec); spec.loader.exec_module(ba)',
+            'assert ba.bi.STOPS == (signal.SIGTERM,)',
             'import fcntl, tree_tar',
             'print(fcntl.__file__)',
             'try: fcntl.flock(0, fcntl.LOCK_EX | fcntl.LOCK_NB)',
@@ -158,6 +160,33 @@ class Windows(unittest.TestCase):
         where, lock = r.stdout.splitlines()
         self.assertEqual(Path(where), REPO / 'dm/android/tools/compat/fcntl.py')
         self.assertEqual(lock, 'no lock')
+
+    def test_pack_tool_streams_output_without_posix_process_groups(self):
+        lines = []
+        group = ba.bi.proc_group
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(group, 'sys', SimpleNamespace(platform='win32')), \
+             mock.patch.object(group.selectors, 'DefaultSelector', side_effect=AssertionError('Windows pipes are not sockets')), \
+             mock.patch.object(group, 'members', side_effect=AssertionError('no POSIX process group')):
+            log = Path(tmp) / 'tool.log'
+            cmd = [sys.executable, '-c', 'import sys; print("progress", flush=True); sys.stderr.write("last line"); sys.exit(7)']
+            with self.assertRaisesRegex(ba.BuildError, 'exit code 7'):
+                ba.bi.run(cmd, log, on_line=lines.append)
+            self.assertEqual(lines, ['progress', 'last line'])
+            self.assertEqual(log.read_text(), 'progress\nlast line')
+
+    def test_windows_cancellation_stops_only_running_build_trees(self):
+        group = ba.bi.proc_group
+        running, exited = mock.Mock(), mock.Mock()
+        running.p.pid = 1234
+        running.p.poll.side_effect = [None, 1]
+        exited.p.poll.return_value = 0
+        with mock.patch.object(group, 'sys', SimpleNamespace(platform='win32')), mock.patch.object(subprocess, 'run') as stop:
+            group.stop_all([running, exited])
+        stop.assert_called_once()
+        self.assertEqual(stop.call_args.args[0], ['taskkill', '/T', '/F', '/PID', '1234'])
+        running.p.wait.assert_called_once()
+        running.p.kill.assert_not_called()
+        exited.p.kill.assert_not_called()
 
     def test_packages_are_read_with_this_scripts_nx_extract(self):   # build_ipa_from_nsp.py's package_reader builds its own, which looked for nx_extract, not Windows' nx_extract.exe
         with mock.patch.object(ba, 'build_nx_extract', return_value='nx') as built, mock.patch.object(ba, 'data_dir', return_value=Path('data')):
