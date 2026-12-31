@@ -1,6 +1,7 @@
 # dm/games/game.py's profile-key validation, on a synthetic profile: retired keys (pso_mtl4, pso_gpu) are ignored with a stderr notice without emitting DM_GAME_PSO_MTL4,
 # and a profile without them generates its header cleanly; the game's upscaler shaders (the launcher's Game's upscaler) are the compute shaders its shader map found in an NDSR pack, under any name or container
 from pathlib import Path
+import hashlib
 import os
 import subprocess
 import sys
@@ -224,20 +225,25 @@ class RepositoryProfileTables(unittest.TestCase):
         'bf_want.tsv',
     )
 
-    def test_repository_profiles_omit_generated_shader_tables_and_plain_manifests(self):
-        forbidden = (*self.GENERATED_SPLIT_TABLES, 'pso_manifest.tsv')
-        found = []
-        for d in sorted((REPO / 'dm/games').iterdir()):
+    def test_repository_profiles_have_only_pinned_karto_tables(self):
+        # These registered inputs predate nxnative's per-build split. Forbid
+        # generated tables and plain manifests, and catch lost or altered inputs.
+        games = REPO / 'dm/games'
+        expected = {}
+        for row in (games / 'registered-tables.sha256').read_text().splitlines():
+            digest, path = row.split('  ')
+            self.assertIn(Path(path).name, self.GENERATED_SPLIT_TABLES)
+            self.assertNotIn(path, expected)
+            expected[path] = digest
+        found = {}
+        for d in games.iterdir():
             if not d.is_dir(): continue
-            for name in forbidden:
-                if (d / name).exists():
-                    found.append(f'dm/games/{d.name}/{name}')
-        self.assertEqual(
-            found,
-            [],
-            'generated shader split tables belong in <id>_build/profile/<id>/ and prewarm manifests must be pso_manifest.tsv.gz: '
-            + ', '.join(found),
-        )
+            self.assertFalse((d / 'pso_manifest.tsv').exists(), d)
+            for name in self.GENERATED_SPLIT_TABLES:
+                p = d / name
+                if p.exists():
+                    found[p.relative_to(REPO).as_posix()] = hashlib.sha256(p.read_bytes()).hexdigest()
+        self.assertEqual(found, expected, 'New shader tables belong in <id>_build/profile/<id>/, not the registered profiles')
 
 
 class SnowdropPools(unittest.TestCase):

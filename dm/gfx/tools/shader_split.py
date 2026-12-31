@@ -97,7 +97,7 @@
 #   Prefix the arguments with --json-paths to pass the RomFS, main and DLC path lists as JSON arrays, including paths that contain commas.
 #   Unity type trees need Unity's common string table, which is taken from the first main
 # Pair table: (vertex key, pixel key) of every BNSH variation (every Unity program); dmsh_build uses it to give vertex shaders the outputs their pixel shaders read but they do not write (see dmsh_build.py vs_pad)
-import atexit, pickle, tempfile, base64, collections, concurrent.futures as cf, ctypes, functools, glob, hashlib, io, json, lzma, os, posixpath, re, shutil, struct, subprocess, sys, time, zlib
+import pickle, tempfile, base64, collections, concurrent.futures as cf, ctypes, functools, glob, hashlib, io, json, lzma, os, posixpath, re, shutil, struct, subprocess, sys, time, zlib
 from contextlib import ExitStack, suppress
 from multiprocessing.util import Finalize
 from typing import NoReturn
@@ -5052,6 +5052,33 @@ def forge_entries(f, label):
     try: return forge.entries(f.read(), label)
     except ValueError as e: red(str(e))
 
+def anvil_main(img, label, paths):
+    """The shader objects main embeds when the RomFS holds AnvilNext .forge files of the Oodle generation (versions 25 and 31: The Ezio Collection), laid out as in their entries (anvil_raw):
+    AC2's main holds 224, 153 different, none of them in a forge, which raw_shaders left out (it takes only a 4-aligned control section with a code area some record or adrp points at)
+    with a red line each for the aligned ones. Other mains are not read this way"""
+    import anvil_forge
+    for p in paths:
+        if p.endswith('.forge'):
+            with open(p, 'rb') as f:
+                if anvil_forge.version(f.read(13)) in anvil_forge.OODLE_VERSIONS: return anvil_raw(img, label)
+    return []
+
+def anvil_raw(d, label):
+    """The shaders of an AnvilNext entry block without BNSH (The Ezio Collection's material and shader entries, e.g. AC2_Tex2_PixelLit: 570 in its data), and of its main (anvil_main): each
+    a control section directly followed by its code area (control +0x704 bytes), packed at any byte offset among the object's other fields. A compute code area may have no header (main's 8,
+    SDK 11), which glslc_stage takes by the control's thread group. A control magic that is not so followed, or whose shader fails check, is a chance match in other data and not a shader.
+    Labels: <label>#RAW@<offset of the control section in its block>"""
+    out = []
+    for m in re.finditer(re.escape(CTL_MAGIC), d):
+        c = m.start()
+        if c + 0x760 > len(d): continue
+        n = struct.unpack_from('<I', d, c + 0x20)[0]; nc = struct.unpack_from('<I', d, c + 0x704)[0]
+        if not 0x760 <= n <= 0x880 or c + n + nc > len(d): continue
+        ctl, code = d[c:c + n], d[c + n:c + n + nc]
+        st = glslc_stage(ctl, code)
+        if st and not check(label, st, ctl, code): out.append((f'{label}#RAW@{c:#x}', st, ctl, code))
+    return out
+
 def forge_jobs(files, parts=64):
     """Ubisoft Anvil / Scimitar forges (forge.py), split into jobs in index order (offset order for v28).
     → ([(forge path, rel, (ANVIL_FORGE, version, entries)), …] in about equal stored sizes, plus error jobs for unknown-version / damaged forges; the forges taken)"""
@@ -7496,10 +7523,47 @@ def shadercache_nx(d, label, need=True):
 BSA105 = b'BSA\0i\0\0\0'
 FXP_RECORD = 0x11223344
 
+
+def embedded_fxp_shaders(d, label):
+    """Skyrim's FXP cache: NVN records {control offset, length, code offset,
+    length}, followed by the control and code. Its SDK 3.4 controls are 0x848
+    bytes; some compute code areas have no graphics header. Locate records by
+    their control magic and validate both independent lengths and offsets,
+    rather than interpreting the engine's variable-length permutation metadata.
+    Programs combine at draw time, so separable_pairs supplies their cover.
+    1.1.404 (SDK 14.3) wraps each record in a 0x30-byte header (magic 0x11223344 at +8) and has 0x880-byte controls; main's 53 records have 0x7d1-, 0x838- and 0x848-byte ones.
+    From seedds/nxnative PR #444 (Skyrim 1.0.12).
+    """
+    out = []
+    for match in re.finditer(re.escape(CTL_MAGIC), d):
+        c = match.start()
+        if c < 16 or c + 0x754 > len(d): continue
+        off, nc, ko, nk = struct.unpack_from('<4I', d, c - 16)
+        if off != 16 or nc < 0x760 or ko != off + nc: continue
+        if nc != struct.unpack_from('<I', d, c + 0x20)[0]: continue
+        k = c - off + ko
+        if nk == 0 or nc > len(d) - c or nk > len(d) - k:
+            red(f'{label} FXP @{c:#x}: truncated NVN shader record')
+        ctl, code = d[c:c + nc], d[k:k + nk]
+        st = glslc_stage(ctl, code)
+        if not st: red(f'{label} FXP @{c:#x}: unknown shader stage')
+        why = check(label, st, ctl, code)
+        if why: red(f'{label} FXP @{c:#x}: {why}')
+        out.append((f'{label}#FXP@{c:#x}', st, ctl, code))
+    return out
+
 def fxp_shaders(d, label):
     """Creation Engine Switch shader packs. Groups have one compute count, or vertex and pixel counts followed by each stage's records in order.
     Each record starts with a marker, body length and permutation key, followed by stage-specific metadata and a body with control/code offsets and lengths.
     Switch 2 keeps the same record framing with an NVN2 control section instead of the longer NVN1 section."""
+    if len(d) < 12 or FXP_RECORD not in struct.unpack_from('<II', d, 4):
+        return embedded_fxp_shaders(d, label)
+    # Older packs repeat a group header before each stage instead of
+    # placing the next record marker directly after the previous body.
+    if len(d) >= 16 and struct.unpack_from('<III', d) == (1, 1, FXP_RECORD):
+        end = 0x30 + struct.unpack_from('<I', d, 12)[0]
+        if end == len(d) or (end + 12 <= len(d) and struct.unpack_from('<III', d, end) == (1, 1, FXP_RECORD)):
+            return embedded_fxp_shaders(d, label)
     out, at = [], 0
     while at < len(d):
         count, next_word = field(d, '<II', at, label)
@@ -7970,6 +8034,10 @@ def scan_file_in(args):
                 return rel, uniq_keys(found), var_pairs(found), {}
     if head[:8] == BSA105:
         found = bsa_shaders(path, '/' + rel)
+        return rel, uniq_keys(found), set(), {}
+    if head[:4] == b'BSA\0' and len(head) >= 8 and struct.unpack_from('<I', head, 4)[0] in (103, 104):
+        import bsa
+        found = [row for name, data in bsa.shader_files(path, opener=open) for row in fxp_shaders(data, f'/{rel}/{name}')]
         return rel, uniq_keys(found), set(), {}
     if head[:8] == PPKG2:
         found = ppkg_shaders(path, '/' + rel)
@@ -9386,7 +9454,8 @@ def main():
     files, results, common = [], [], None
     for i, (romfs, mainnso) in enumerate(zip(romfs_v, main_v)):
         tag = os.path.basename(os.path.dirname(os.path.abspath(romfs))) if i else ''
-        files += source_files(romfs, tag)
+        version_files = source_files(romfs, tag)
+        files.extend(version_files)
         img = nso_image(mainnso)
         if not i:
             common = unity_common_strings(img)
@@ -9419,6 +9488,10 @@ def main():
             found += dxlib_glsl_shaders(img, 'main' + ('@' + tag if tag else ''))
         if RGXD in img: found += rgxd_shaders(img, 'main' + ('@' + tag if tag else ''))   # RAGE's built-in effects (Red Dead Redemption: 20 in main's data, 168 shaders that shaders.rpf lacks)
         if CGSB in img: found += cgsb_scan(img, 'main' + ('@' + tag if tag else ''))   # FromSoftware Switch 2 embedded CGSB shaders in main
+        label = 'main' + ('@' + tag if tag else '')
+        if any(r.lower().endswith('.bsa') for _, r in version_files):
+            found += embedded_fxp_shaders(img, label)
+        found += anvil_main(img, label, (p for p, _ in version_files))
         found += raw_shaders(img, 'main' + ('@' + tag if tag else ''),
                              {c if nvn2_ctl(c) else c[:struct.unpack_from('<I', c, 0x20)[0]] for _, _, c, _ in found})
         # NROs the game decodes at run time (Mario Tennis Fever: main is a boot stub, and the real code's data holds 11 shaders the game draws its UI and sky with): scanned like main, as no RomFS file holds them
@@ -9461,7 +9534,8 @@ def main():
     for romfs in sib_roms:
         name = os.path.basename(os.path.normpath(romfs))
         tag = 'program/' + (name.removesuffix('.img') if is_image(romfs) else name)
-        files += source_files(romfs, tag)
+        version_files = list(source_files(romfs, tag))
+        files.extend(version_files)
     if os.environ.get('DM_SPLIT_FROM_MAP'): files = from_map(files, os.environ['DM_SPLIT_FROM_MAP'])   # before the archives' jobs, which are made from this list
     zdicts = {k: v for r in romfs_v + dlc_v for k, v in zs_dicts(r).items()}   # Tears of the Kingdom's zstd dictionaries (zs_dicts)
     mfiles = mod_files(mod_v) if mod_v else []

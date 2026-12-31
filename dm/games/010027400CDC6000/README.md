@@ -85,3 +85,40 @@ The expanded alpha replay passes 1,216 checks (168 failed before the fix), inclu
 ## iPad community report
 
 [Discussion #4230](https://github.com/seedds/nxnative/discussions/4230) reports **60 fps** on an 11-inch M4 iPad Pro (`iPad16,3`, 8 GB, iPadOS 27.2.1) from Dec 12–18 `main` (title, menu or intro only; gameplay remains untested).
+
+## On the Pixel 9 Pro XL
+
+Played by hand on a Google Pixel 9 Pro XL (Mali-G715, Android 16) from `saves/combat`'s `AutoSave_2`, at the foot of the stairs to the top deck (2026-11-10, `main` at `cd1be830` with [#185](https://github.com/enjoyerofslop/droidplay-core/pull/185)'s network clock, adb button and stick events, a private `DM_SAVE` copy):
+
+- The fight: the two Viscous Voidlings, won in four rounds with Dragon's Blaze, Decaying Touch and plain attacks; the second died on its own turn, Burning. The turn order, action points, the cone's aim, targeting (R), surfaces and damage numbers all worked.
+- Quick Save after the fight (`QuickSave_2`, in-game Day 1 14:47), Main Menu, then the app stopped and started again: Continue loaded `QuickSave_2` on the top deck. The Load list dates it 22:47:56 10/11/2026, at the top, above the folder's older saves.
+- 30 fps, as on the Odin 2: over the 47 windows of 300 frames from the top deck's load to the Quick Save the median frame time stayed between 33.0 and 33.6 ms, with a p95 median of 38.9 ms (40.7 at most); the one frame over 100 ms (144 ms) came at the Quick Save. The GPU takes about 26 ms a frame (about 16 on the Odin 2), with 1,692 draws and 24 ms of replay CPU a frame. BC textures are decoded on the CPU, as the Mali-G715 has none (resident 2.4 GB); ASTC is native.
+- Sound: 187 s of AudioOut #0 from the cold start through Continue (`DM_AUDIO_DUMP`): 5 s of silence at boot, then L and R about −33 dBFS, the rear pair about −39, centre −77, LFE silent, no clipping, spectra like music (flatness 0.00–0.01); 0 underruns in the log.
+- Red lines: the same as the Odin 2's, `SetRenderEnableConditional` and the four alpha-test shaders ([Below deck](#below-deck)). 2,254 draws were left out while new pipelines built in the background, over the first launch's 15 minutes of title, menus, two loads and the fight. Nothing Mali-only showed, on screen or in the log.
+
+## On the Moto Razr Plus 2023
+
+- **Resolved: every start crashed** on a Moto Razr Plus 2023 (Adreno 730, Qualcomm's driver V@0615.98, Android 16), about 8 s in, before the title: `CRASH sig=11 addr=0x4 pc=…(vulkan.adreno.so+0x16ff5c)` on the replay thread, in `vkCmdEndRenderPass` (`rp_end`). The pass it ended: one colour slot, empty, a 1152×648 `D32_SFLOAT_S8_UINT` target, and one full-screen draw with every colour channel masked off. Qualcomm's driver crashes on this shape as on the empty colour slot 0 that crashed Mario Kart 8 Deluxe. A pass whose colour slots are all empty is now made with none ([rendering.md](../../../docs/reference/rendering.md#a-render-pass-with-colour-slot-0-empty-hangs-or-crashes-qualcomms-adreno-driver-android)). The game's 1536×1536 shadow-map passes have this shape too ([Shadows](#shadows)).
+- **Played** on 2026-11-13 with the phone's own APK and Divinity's host from `main` 25bcaf95 plus that change, from a private copy of `saves/combat`'s `AutoSave_2`, with `DM_CTL` presses:
+  - at the game's interval: Continue, the walk below deck and the top deck's first fight, about 7 minutes. 30.0 fps below deck (frame p50 33.3 / p95 35.3 ms, GPU 24.9 ms, replay CPU 21.8 ms). 23.4 fps in the fight (42.4 / 48.8 ms, GPU 34 ms, replay CPU 41 ms), as the GPU and the replay both run past 33 ms. The party lost the fight to the blind presses (Game Over), not to the host.
+  - with `DM_PRESENT_INTERVAL=display`, a second launch: 58.7 fps below deck (GPU 13.0 ms).
+  - red lines: the usual `SetRenderEnableConditional` and the four alpha-test shaders ([Below deck](#below-deck)).
+
+## Below deck
+
+Played by hand on the Ayn Odin 2 from `saves/combat`'s `QuickSave_1` (2026-11-10, `main` at `0a33aa37` with [#185](https://github.com/enjoyerofslop/droidplay-core/pull/185)'s network clock, `DM_CTL` button and stick lines, a private `DM_SAVE` copy):
+
+- From the top deck, burning and in rain, forward along the deck to the lifeboat ("A lifeboat! That means there's still a chance…"). A fire there made the Red Prince Warm; he was Wet from the rain, so not Burning. Leave at the lifeboat starts Gil's and Trice's dialogue; the first answer sends him back down for survivors (journal: *Troubled Waters*).
+- The ladder through the hatch near the lifeboat (the one under the tentacles only joins the lifeboat deck to a walkway) comes down below deck. Through the door beside the stairs, "Voidwoken!" starts the second fight: Void Hatchlings, with Lohse and Beast fighting on the player's side.
+- The fight, turn-based: Restoration (8 to 15 vitality, Regenerating), Dragon's Blaze aimed past a tied-up survivor (5 fire damage, Burning), Blood Sucker on the deck's blood, then "Hold B to end turn". Lohse's Electric Discharge and a water skill froze and shattered a Hatchling; the fight ended in its second round (75 XP).
+- The quest marker then lies at the far end of that deck, behind a locked Greasy Door (434 vitality; an Attack took 3). No other way round was found, so the stretch ends there.
+- Quick Saves at the lifeboat, after the fight and at the door read 22:03:26, 22:16:59 and 22:23:54 10/11/2026 in the Load list, newest first; the folder's older saves, made before the fix, keep 18:00:02 31/12/1969 below them. After a cold start, Continue loaded the newest, at the door.
+- 30 fps throughout: 213 windows of 300 frames over two launches (about 26 minutes), median frame time 33.2–33.4 ms in each, p95 about 34–35 ms, GPU 9–16 ms; the longest frames (325 and 506 ms) at loads and saves. 228 and 71 draws were left out while the new areas' pipelines built in the background.
+- Sound: AudioOut #0's six channels, L and R about −35 dBFS, the rear pair about −62, centre and LFE silent (`DM_AUDIO_DUMP`); 2 and 1 underruns, around loads.
+- Red lines: besides `SetRenderEnableConditional`, four fragment shaders (`08733b8aaa14e146`, `278dbcf7be929822`, `b7c32f113d8b0ee8`, `f6361d15a3d1ae5c`): "an alpha test is set, but the shader has no float vec4 colour 0 to test … the draw keeps the shader as it is". Nothing wrong showed on screen.
+
+## Shadows
+
+- **`DM_VK_SKIP_SHADOWS=1` leaves the shadows out** (`env.txt`; off by default), for a cheaper frame on a slower phone: the profile's `vk_shadow_rt square512` names the game's shadow maps, and the replay drops the draws of depth-only passes on a square target of 512 or more (`gfx_vk_shadow.inc`). The game's own clears of the map still run, so every lookup reads "nothing in front" and the scene is lit throughout. A tester asked for it (issue #113): their own patch, which left out square depth passes of 512 or more, ran Fort Joy faster on an Adreno 735, with the battery under 40 °C instead of 47 °C.
+- **Where the game draws them:** a 1536x1536 D16 map (`vk124`), with one empty colour slot beside it: on the title screen and the main menu behind it about 970 draws a frame in four passes, in character creation about 200; the hold and the cabin deck, lit by lanterns below deck, draw none (pass profiles, `files/prof_now`). Fort Joy's maps are not measured yet: with the switch on, the log's `shadow map … set as the target` lines name each shape caught.
+- **Measured on the title screen** (`boot`, uncapped with `DM_PRESENT_INTERVAL=display`, OnePlus Pad 3, Adreno 830, two runs each in turn, 2026-11-10): the shadow passes are 915 of the frame's 2,094 draws and 3.4 ms of its 11.4–11.6 ms of pass time on the GPU (one profiled frame each). Left out: 1,123–1,132 draws a frame, the replay's CPU time 8.6–9.0 ms a frame instead of 10.0–10.4, GPU p50 9.75–9.9 ms instead of 10.2–10.5; 60 fps both ways (the display's rate). Every surface is lit instead of shaded; nothing else in the picture changed.

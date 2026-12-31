@@ -111,16 +111,19 @@ def _libcrypto():
     return _dec
 
 
+def load_backend():
+    if sys.platform == 'darwin':
+        return _common_crypto()
+    if sys.platform == 'win32':
+        return _cng()
+    return _libcrypto()
+
+
 def decrypt(key, data, iv=None):
     """AES ECB without an IV, CBC with a 16-byte IV; neither mode removes padding."""
     if len(key) not in (16, 24, 32) or len(data) % 16 or (iv is not None and len(iv) != 16):
         raise ValueError('invalid AES key, data or IV length')
     global _backend
     if _backend is None:
-        if sys.platform == 'darwin':
-            _backend = _common_crypto()
-        elif sys.platform == 'win32':
-            _backend = _cng()
-        else:
-            _backend = _libcrypto()
+        _backend = load_backend()
     return _backend(key, data, iv)

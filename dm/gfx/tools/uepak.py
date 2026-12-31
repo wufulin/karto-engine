@@ -53,7 +53,24 @@ PAK_MAGIC, ARCHIVE_VERSION = 0x5A6F12E1, 2
 JOB_MAGIC, OUT_MAGIC = 0x4a4f4d44, 0x524f4d44   # "DMOJ", "DMOR" (hle_oodle.c)
 FREQ = {0: 'vs', 1: 'hs', 2: 'ds', 3: 'ps', 4: 'gs', 5: 'cs'}   # EShaderFrequency (the archive's frequency census: 0 vertex, 3 pixel, 5 compute)
 
-from aes import decrypt as aes_decrypt
+from aes import load_backend as AES_BACKEND
+
+AES_SLICE = 1 << 30   # OpenSSL takes an int length and CNG a ULONG; ECB's blocks are independent, so a longer buffer goes in slices
+
+_aes = None
+def aes_decrypt(key, data):
+    """AES-256 ECB decryption of whole 16-byte blocks without padding (Unreal's pak and container encryption) through the platform's own library (AES_BACKEND)"""
+    global _aes
+    key, data = bytes(key), bytes(data)
+    if len(key) != 32 or len(data) % 16: raise ValueError(f'AES-256 ECB takes a 32-byte key and whole 16-byte blocks, not a {len(key)}-byte key and {len(data)} bytes')
+    if _aes is None:
+        # ValueError, as for a damaged pak, so the NSP scripts stop with it as the build's error rather than a traceback
+        try: _aes = AES_BACKEND()
+        except (OSError, AttributeError) as e:
+            raise ValueError(f'an Unreal pak or container is AES-encrypted, and no AES library could be loaded to read it ({e}): Karto uses CommonCrypto on a Mac, CNG on Windows and '
+                             'OpenSSL\'s libcrypto on Linux (libcrypto.so.3, in the libssl3 or openssl package)') from e
+    if len(data) <= AES_SLICE: return _aes(key, data) if data else b''
+    return b''.join(_aes(key, data[i:i + AES_SLICE]) for i in range(0, len(data), AES_SLICE))
 
 _M, _K0, _K1, _K2 = (1 << 64) - 1, 0xc3a5c85c97cb3127, 0xb492b66fbe98f273, 0x9ae16a3b2f90404f
 def _rot(v, s): return ((v >> s) | (v << (64 - s))) & _M if s else v

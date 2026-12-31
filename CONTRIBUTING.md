@@ -4,7 +4,7 @@ Issues and pull requests are welcome. This page says how a change gets in; what 
 
 ## <a id="droidnative"></a>DroidPlay Core
 
-DroidPlay Core (droidnative until 2026-11-09) is nxnative with an Android port ([README](README.md#droidplay-core)). The rest of this page is nxnative's and holds here too; this section adds what is
+DroidPlay Core (droidnative until 2026-11-09) is nxnative with an Android port ([README](README.md#branch-strategy)). The rest of this page is nxnative's and holds here too; this section adds what is
 particular to the port.
 
 - **Where a change goes.** Android code lives in `dm/android`: the Vulkan replay of NVN (`gfx_vk.c`, `gfx_vk_draw.inc`), the front end and Java app, the Darwin

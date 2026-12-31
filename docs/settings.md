@@ -405,3 +405,11 @@ A line like `DM_PRESENT_SNAP=0` in `Documents/env.txt` (in the Files app, under 
 | Performance HUD | `DM_METAL_HUD` | `1`, `0` |
 
 `DM_LAUNCHER=0` skips the settings screen; the choices you saved there still apply. `DM_SAVED_CHOICES=0` starts with the tested defaults and keeps your saved choices for later. How the settings are listed for each game: [dm/games/settings.tsv](../dm/games/settings.tsv).
+
+### Touch control size
+
+Android. How large the on-screen controls are, from 60 to 140 %. Above 100 % they stop growing where the stick, the D-pad or the buttons would meet the shoulder buttons or each other, so on a phone they grow to about 125 %.
+
+### Controller face buttons
+
+Android. How a controller's A, B, X and Y become the Switch's. **By position**, the default, puts the Switch's A on the right-hand button, B at the bottom, X at the top and Y on the left, wherever the controller's own letters are: right for an Xbox-style controller, whose A sits at the bottom. **By label** maps each letter to the same letter, for a controller that already gives its buttons Nintendo's layout, such as a Retroid Pocket in its Retro layout, where by position swaps A with B and X with Y. The game's log says which button each one became the first time it's pressed.

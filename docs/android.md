@@ -1,6 +1,6 @@
 # DroidPlay on Android
 
-The [README](../README.md#droidplay-core) has the short path: install DroidPlay for Windows or Linux, build a game, play it. This page has the rest: every
+The [README](https://github.com/enjoyerofslop/droidplay-core/blob/f9c4792/README.md) has the short path: install DroidPlay for Windows or Linux, build a game, play it. This page has the rest: every
 page of the desktop app, the app on the phone, game apps, another Vulkan driver, games that compile their shaders while they run, the command line and the files that
 ask a running game for diagnostics.
 

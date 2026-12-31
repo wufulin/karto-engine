@@ -1,7 +1,7 @@
 # nxnative macOS GUI
 
 > [!NOTE]
-> This GUI is provided as a **bare-minimum alternative to the CLI** (`scripts/build_ipa_from_nsp.py` and launching built Mac apps). It intentionally stays simple and single-page; for richer libraries, device sideloading, or advanced management features, see the [community front ends](../README.md#community-front-ends).
+> This GUI is provided as a **bare-minimum alternative to the CLI** (`scripts/build_ipa_from_nsp.py` and launching built Mac apps). It intentionally stays simple and single-page; for richer libraries, device sideloading, or advanced management features, see the [community front ends](https://github.com/seedds/nxnative/blob/28ae8bfb/README.md#community-front-ends).
 
 Single-page native SwiftUI macOS app for checking/repairing your build environment, building Switch / Switch 2 games into Mac apps or iOS IPAs, and organizing/launching your built Mac games. Built against [`docs/frontends.md`](../docs/frontends.md) and [`docs/launcher.schema.json`](../docs/launcher.schema.json).
 

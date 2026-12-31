@@ -85,3 +85,22 @@ General host changes first needed here; each applies to every game:
 - **Known:** once in two runs, the frames that begin the new game's load bind 2D textures where a base pass shader declares 3D ones (red `texture type mismatch` lines, under a black screen). The host now binds the zero 3D texture there ([A 2D texture in a 3D slot binds the zero 3D texture](../../../docs/reference/rendering.md#a-2d-texture-in-a-3d-slot-binds-the-zero-3d-texture)); not run on this game since.
 - 11 shaders do not build (3 geometry, 8 compute with 3D image atomics); none met so far.
 - **Resolved: the image-atomic guards of `c3a0880` (2026-10-25) broke the opening.** 842 more compute shaders did not translate (`MSL 2.3 image atomics require IGN with a discarded result`; `41b20b5f09269ad8` is dispatched in the opening), and a new game aborted the host at the opening cutscene (`FATAL [RED] image atomics: unsupported or overflowing IMG extent`, compute shader `f3c5ced35cb619d0`, image slot 2, texture ID 2142). Since `2e655b7` translates image atomics whose result is used, chain `39e4d9585b1d` builds all but the 8 listed above, and a new game from an empty save plays the opening cutscene: both shaders run their atomics directly on their buffer textures (target 10, 8 KB). Checked on the Mac on 2026-10-26.
+
+## Android: a new game by hand on the Odin 2
+
+Played by hand on an Ayn Odin 2 (SM8550, Adreno 740, Qualcomm's driver 0x802a4000, Android 13) on 2026-11-11, adb gamepad and stick input, main `793535a0` (`ANDROID_CHAIN` 6) swapped into the device's own APK, a private `DM_SAVE`:
+
+- **The stretch:** the brightness screen, New Game on Normal, the crystal legend and the real-time opening, the tutorials, the first field (Battlefield) and its autosave, then three battles:
+  - three soldiers, by Attack;
+  - two Magitek Armor, by Thundaga on all (Attack does nothing in that tutorial battle), then the machine that follows, by a Limit Burst;
+  - after the canyon past the field, the armoured giant, by summoning Bahamut.
+
+  Then the story scenes after it, up to the knights by the crystal.
+- **Shaders:** the opening, the field and the first two battles ran on chain 5's shaders, where the field's flames are missing. Then the 91,906 files chain 6 changes were copied over, and the rest ran on chain 6. After a cold start the log names `vk_pos_rows`, and the field's flames are drawn.
+- **Save:** the game saves only by autosave (its System Menu has Load, Help, Options and Return to Title). It autosaved on entering the field and again after the second battle. After a cold start the title offered Continue, which loaded the second save at the spot it was made.
+- **Frame rate** (target 60, the profile's `fps_target`), from the log's frame counter in windows of about 30 s, loads and the first minute left out:
+  - chain 6 (the field, the canyon, the third battle, the story scenes): median 52.1 fps, the lowest window 43.1; the story scenes at 60;
+  - chain 5 (the opening, the field, the first two battles): median 44.4, the lowest window 38.3.
+- **Sound:** `DM_AUDIO_DUMP` of the game's 6-channel output through the chain-6 session, 773 s: −24 to −41 dBFS RMS in every 30 s window, no window silent, none at full scale. The second dumped output (2 channels) was silent throughout. 10 underruns in the session's 262 callback reports.
+- **Red lines:** `unbound ND / cube image slot: a ND array stand-in` and `image of format … bound where the shader declares format …: skipped`, once each. No crash or hang.
+- **Cosmetic, not yet compared with the Mac:** the flames nearest the camera drawn as coarse blocks, a herringbone stripe on the canyon's rock textures, and faint horizontal lines across the picture.

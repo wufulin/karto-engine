@@ -37,7 +37,13 @@ class Profile:   # the parts of game.py's profile that build_shaders reads
 class BuildShaders(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp()); self.work = self.tmp / 'work'; self.logs = self.work / 'logs'; self.logs.mkdir(parents=True)
-        self.registered = Profile(REPO / 'dm/games' / GID)
+        self.registered = Profile(self.tmp / 'repo/dm/games' / GID)
+        self.registered.dir.mkdir(parents=True)
+        self.registered.table('shader_map.tsv').touch()
+        translator = mock.patch.object(ba, 'find_dmsh_xlate', return_value='dmsh_xlate')
+        translator.start(); self.addCleanup(translator.stop)
+        repo = mock.patch.object(ba, 'REPO', self.tmp / 'repo')
+        repo.start(); self.addCleanup(repo.stop)
         self.provisional = Profile(self.tmp / 'profile' / GID)
         self.ran = []; self.translation_stops = False; self.log_text = 'IndexError: list index out of range\n'; self.printed = []
         def run(cmd, log, env=None, on_line=None):   # spv_build.py: its output folder and its last line, or what bi.run raises for its exit code
@@ -178,6 +184,16 @@ class BuildShaders(unittest.TestCase):
     def test_a_registered_profile_whose_tables_match_keeps_its_profile(self):
         (out, g), sp = self.build(self.registered, lambda *a, **k: None, lambda r: self.fail('derived without a difference'))
         self.assertIs(g, self.registered); self.assertIn(str(self.registered.table('shader_facts.tsv')), self.ran[0])
+
+    def test_registered_profile_without_tables_writes_only_to_work(self):
+        self.registered.table('shader_map.tsv').unlink()
+        derived = Profile(self.work / 'profile' / GID)
+        (_, g), sp = self.build(self.registered, lambda *a, **kw: None, lambda reason: derived)
+        self.assertIs(g, derived)
+        self.assertTrue(sp.call_args.kwargs['write_tables'])
+        self.assertFalse(sp.call_args.kwargs['targeted'])
+        self.assertIsNone(sp.call_args.kwargs['derive_compute'])
+        self.assertFalse(self.registered.table('shader_map.tsv').exists())
 
     def test_a_provisional_profile_gets_no_derive_hooks(self):   # its split takes the tables as they come
         _, sp = self.build(self.provisional, lambda *a, **k: None, lambda r: self.fail('derived a provisional profile'))
@@ -358,11 +374,18 @@ class RunTimeShaders(unittest.TestCase):
 
     def main(self, *args, plat='linux', tid=None, fam=None):   # → what main raised; the folder's game is Three Houses 1.5.0 (v327680), or tid's
         fam = fam or {'base': self.nsp / 'base.nsp', 'updates': [(327680, self.nsp / 'update.nsp')], 'dlc': []}
-        with mock.patch.object(ba, 'scan', return_value=(self.nsp, int(tid or self.TID, 16), fam, None)), \
+        for source in [fam['base'], *(f for _, f in fam['updates'])]:
+            source.touch()
+        with mock.patch.object(ba.bi, 'run', side_effect=Reached), mock.patch.object(ba, 'scan', return_value=(self.nsp, int(tid or self.TID, 16), fam, None)), \
              mock.patch.object(ba.bi.NszDecompressor, 'ensure', side_effect=lambda *paths, **kw: paths) as self.nsz, \
-             mock.patch.object(ba, 'build_nx_extract', side_effect=Reached) as self.nx, mock.patch.object(ba.sys, 'platform', plat):
+             mock.patch.object(ba, 'build_nx_extract', return_value='nx_extract') as self.nx, mock.patch.object(ba.sys, 'platform', plat):
             with self.assertRaises((ba.BuildError, Reached)) as cm: ba.main([str(self.nsp), '-k', str(self.keys), '--progress', 'off', *args])
         return cm.exception
+
+    def test_capture_names_stay_inside_the_capture_folder(self):
+        with mock.patch.object(self.g, 'words', return_value=['../123456789abcdef0.glslc']):
+            with self.assertRaisesRegex(ba.BuildError, 'glslc_captures'):
+                ba.bi.glslc_wanted(self.g)
 
     def test_the_profiles_tables_name_nine_captures(self):
         self.assertEqual(len(self.want), 9)

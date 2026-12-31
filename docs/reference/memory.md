@@ -1199,3 +1199,37 @@ The guest address space, heaps, pools, virtual address memory and the allocators
 - **Reading the logs.** The memory and upload lines count objects tracked in both the persistent and transient sets. The system memory and pressure lines add the last committed sizes of those two sets before converting to MB. Snapshots appear separately. The object count can change before Metal commits a queued addition or removal.
 - **Check:** `t_gpu_only_addr` (`interleaved 3-pool dedup`, `mtl_pool_del` dead-marking, `gsb_tmp_drain` retirement, end-to-end GPU `swz` sub-region writeback at non-zero `dst_off`, and block-row-crossing 2-band split in `g_tmp_res` with untouched gap pages), `t_res_commit` (independent `g_tmp_res` add/commit/remove), `t_res_cb` (every command buffer names `g_res`, `g_tmp_res`, and `g_snap_res`), `t_readback`, `t_upload_src`, and `t_mem_census`.
 - **Found on:** [HOT WHEELS INFINITE RUSH](../../dm/games/0400DBB02626E000/README.md#found-on-this-game) (`v0` / `1.0.9`, Switch 2, Unreal Engine 5.7.4, 16 GB Apple M6): eliminated the 25%-load Metal GPU OOM (`shared buffers 12,836 → 320 MB`, `residency set 14,276 → 1,834 MB`), sub-range `gsb_temp_dst` cut idle/load residency adds `96,999 → 285–651 MB` (`−99.3%`), and block-row band splitting + `g_tmp_res` lifted active 60 fps Hot Wheels City driving (`35.8–38.8` VT tiles/frame) from `45.4–46.6` to `59.5–60.0 fps`, cutting `gsb_temp_dst` wired bytes `37.3–38.0 → 2.42–2.45 GB` per 300 frames (`−93.5%`), residency commit time `814.8–848.5 → 193.8–199.1 ms` (`−76.5%`), `NVN submit+present` p50 `23.84–24.05 → 9.02–9.62 ms` (`−61%`), submit CPU `19.65–20.11 → 8.44–8.46 ms/frame` (`−58%`, instructions `247–252M → 66.4–66.5M`), and CPU energy `141.6–144.6 → 82.6–83.6 mJ/frame` (`−42%`).
+
+## Android integration
+
+### The guest block 32 MB-aligned (Android)
+
+- **Symptom:** Android only. Metroid Prime Remastered crashes on its main thread right after `nnMain`'s first `oe` calls, before it opens its RomFS: `CRASH sig=11 addr=0x6aaac0 pc=sdk+0x53c48c lr=main+0x1c0c4`, a 0x800-byte write. The registers hold small values beside it (0x6aa2c0, 0x6aaa40, 0x6ab2c0). The Mac runs the same steps and opens the RomFS next.
+- **Cause:** the host reserves the guest block with `mmap(NULL, …)`. macOS gave the Mac a 32 MB-aligned block (heap at 0x7cf2000000 in that run). Linux aligns it to a page, so on a Pixel 9 Pro XL the heap, 256 MB into the block, started at 0x6658488000: 32 KB-aligned, where Horizon's heap is at least 2 MB-aligned. How the game turns its heap into the address it wrote through was not traced: aligning the block was enough.
+- **Fix:** on Android the block is reserved 32 MB larger, aligned up to 32 MB and its ends given back (`hle_svc.c` `mem_init_once`, under `DM_ANDROID`), so the heap, stacks and alias region start as aligned as on the Mac. It is address space only. The Mac and the iPhone keep their single `mmap`.
+- **Check:** Metroid Prime Remastered 1.0.0, through a DroidPlay with its host alone.
+  - On the Pixel the heap starts at 0x6656000000 and the game opens its RomFS and runs to its title. The one start before the change crashed.
+  - On a Moto Razr Plus 2023 (Adreno 730) it runs into control on the Frigate Orpheon.
+  - Not checked with it: other games on Android.
+- **Found on:** [Metroid Prime Remastered](../../dm/games/010012101468C000/README.md).
+
+### Modules back to back, as Horizon maps them (Android)
+
+- **Symptom:** Android only: a crash in game code at boot that some devices get on every launch, others now and then and others never, at an address a few MB past the end of a module's mapping (`addr=` minus the log's `main: base` line is more than its `size`), the registers showing an index or offset far out of range.
+- **Cause:** Horizon's loader maps a process's modules back to back in load order (rtld, main, subsdk0–9, sdk), each one where the last ends, 4 KB aligned, so a read a little past one module's end lands in the next module's code, and a game can carry such a read without ever noticing. `loader.c` maps each module with `mmap(NULL)`, and Android places mappings top down wherever the kernel finds room: what lay past a module was whatever happened to be mapped there, often the hole its freed file buffer (`slurp`) had left, which other threads' mappings filled sooner or later.
+- **Fix:** on Android the profile's modules are mapped in one reservation, in load order, each one's base where the last one's image ends (`dm/android/module_pack.c`, through the weak hooks `dm_modules_reserve` and `dm_module_slot` in `loader.c`); a front patch area lies between the two. The log says `modules: N back to back at …`. NROs are left where `mmap` puts them, as `nn::ro` maps them at random on a Switch, and a [served JIT image's layout](services.md#nnjit-served-from-an-image-on-ios) takes precedence. Past the last module the address space is still whatever follows. The modules are longer than on a Switch by their patch areas, so such a read reads other bytes of the next module than a Switch does. Test: `dm/android/tests/t_module_pack.c`.
+- **Found on:** [The Legend of Zelda: Link's Awakening](../../dm/games/01006BB00C6F0000/README.md#android) 1.1.0, whose camera constructor reads entry 0xFFFF of a table in main, 5.5 MB past main's end, on every boot (`main+0x1c180`, `addr` = `main+0x214c889`): every boot of a Retroid Pocket 5, about one in three of a OnePlus Pad 3, none of an Ayn Odin 2.
+
+### A guest thread attached to the Java VM (Android)
+
+- **Symptom:** Android only: `CRASH sig=11` in a Unity game's conservative GC mark loop (`prfum pldl1strm` then `ldr x24, [x20, #0x10]`), seconds after the software keyboard closed, at the first page of the range the host reported as the main thread's stack (the page above its guard page). The main thread's own registers point into that range.
+- **Cause:** `front_text_input` (`front_android.c`) attached the guest thread that asked, the main thread, to the Java VM to show the Android text box. Attaching makes ART protect the page above bionic's guard at the bottom of the thread's stack (its implicit stack-overflow check), and the page stays protected after `DetachCurrentThread`. The SDK had recorded the whole range as the main thread's stack at start (`svcQueryMemory`, the entry above), so the GC's next collection read the protected page.
+- **Fix:** the Java call runs on a host thread of its own, which `front_text_input` waits for; no guest thread attaches to the VM.
+- **Found on:** [Pokémon Brilliant Diamond](../../dm/games/0100000011D90000/README.md) 1.3.0, `main+0x2944c0`, 17 s after the rival's name entry, on an Ayn Odin 2 (Snapdragon 8 Gen 2, Adreno 740, Android 13).
+
+### A guest thread's exit on its own small stack
+
+- **Symptom:** SIGSEGV inside the libc's `pthread_exit` (Android: bionic, jemalloc under a key destructor), at an address just below `sp`, some seconds into a game, when one of its threads exits.
+- **Cause:** `ExitThread` called `pthread_exit` on the guest thread's stack, which the game sizes (some are a few KiB); the libc runs the thread's key destructors and frees its memory there, and bionic's path is deep enough to run off a small stack.
+- **Fix:** `thr_main` records the top of the host thread's own stack (its frame, never returned to) before entering the guest, and `thread_exit` moves `sp` there before calling `pthread_exit` (`hle_thread.c`, arm64).
+- **Found on:** [Super Mario 3D World + Bowser's Fury](../../dm/games/010028600EBDA000/README.md), on Android.
