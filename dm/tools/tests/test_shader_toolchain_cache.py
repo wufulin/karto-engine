@@ -592,6 +592,21 @@ def metal_version(target='air64-apple-darwin27.0.0', installed='/private/var/run
     return f'Apple metal version {version}\nTarget: {target}\nThread model: posix\nInstalledDir: {installed}\n'
 
 
+class CacheCopy(unittest.TestCase):
+    def test_windows_packing_imports_cache_and_copies_without_clonefile(self):
+        spec = importlib.util.spec_from_file_location('windows_mtlcache', TOOLS / 'dmsh_mtlcache.py')
+        assert spec and spec.loader
+        cache = importlib.util.module_from_spec(spec)
+        with mock.patch.object(sys, 'platform', 'win32'), mock.patch.object(sys, 'path', sys.path.copy()), \
+             mock.patch('ctypes.CDLL', side_effect=AssertionError('unexpected POSIX lookup')):
+            spec.loader.exec_module(cache)
+        with tempfile.TemporaryDirectory() as tmp:
+            src, dst = Path(tmp) / 'input', Path(tmp) / 'output'
+            src.write_bytes(b'compiled library')
+            cache.clone(src, dst)
+            self.assertEqual(dst.read_bytes(), src.read_bytes())
+
+
 class CompilerIdentity(unittest.TestCase):
     """compiler_id (the per-shader keys' Metal fingerprint and the compile cache's ident) is the compiler and SDK, not the machine: Target names the build Mac's macOS (the default
     triple, which no compile here uses: each names both its deployment target and its SDK explicitly) and InstalledDir the toolchain's mount. Another Metal, linker or SDK must still key apart"""
