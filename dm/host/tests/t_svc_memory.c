@@ -1427,12 +1427,14 @@ static void monolith_region_gate(void) {
     atomic_store(&g_monolith_calls, 0); atomic_store(&g_monolith_reserved, 0); g_nrgn = 0;
     monolith_region(regs, 2);
     uint64_t a1 = regs[0];
-    assert(a1 == UINT64_C(0x7f6000000) && a1 > UINT64_C(0x240000000));
+    assert(a1 == UINT64_C(0x7f6000000));
+    assert(a1 > UINT64_C(0x240000000));
     r1.off = 0x3e00000; r1.size = a1;
     g_rgn = &r1; g_nrgn = 1; g_rgn_cap = 1;
     monolith_region(regs, 2);
     uint64_t a2 = regs[0];
-    assert(a2 == UINT64_C(0x7f6000000) && a2 > UINT64_C(0x240000000));
+    assert(a2 == UINT64_C(0x7f6000000));
+    assert(a2 > UINT64_C(0x240000000));
     assert(0x3e00000 + a1 + a2 + 0x10000000 <= g_alias_cap);
     g_rgn = saved_rgn; g_nrgn = 0; g_rgn_cap = saved_rgn_cap;
 
